@@ -18,7 +18,8 @@ const pluginVersion = createRequire(import.meta.url)('../package.json').version;
 export const name = 'dsh-chrome-use';
 export const inject = ['tools'];
 
-export { bridgeOptions } from './bridge-options.js';
+import { bridgeOptions } from './bridge-options.js';
+export { bridgeOptions };
 
 // Diagnostics stay available even in a narrowed deployment: without them a
 // harness cannot explain why a tool is missing.
