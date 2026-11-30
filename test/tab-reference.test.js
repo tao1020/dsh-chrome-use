@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mentionSerializeText } from '../src/mention.js';
-import { TAB_REFERENCE_MENU_ID, TAB_REFERENCE_MENU_TITLE, tabReferenceText } from '../extension/tab-reference.js';
+import { TAB_REFERENCE_MENU_ID, TAB_REFERENCE_MENU_TITLE, createTabReferenceMenu, tabReferenceText } from '../extension/tab-reference.js';
 
 test('the copied reference matches what the @ tab source serializes', () => {
   const cases = [
@@ -26,4 +26,40 @@ test('a reference without a usable tab id is rejected instead of copied', () => 
 test('the menu entry names the extension and the copy action', () => {
   assert.equal(TAB_REFERENCE_MENU_ID, 'dsh-chrome-use-copy-reference');
   assert.equal(TAB_REFERENCE_MENU_TITLE, '复制 DSH Chrome Use 引用');
+});
+
+test('the menu is created with the tab context when the browser supports it', () => {
+  const calls = [];
+  globalThis.chrome = {
+    runtime: { lastError: undefined },
+    contextMenus: { create: (options) => { calls.push(options); } },
+  };
+  try {
+    createTabReferenceMenu();
+  } finally {
+    delete globalThis.chrome;
+  }
+  assert.deepEqual(calls.map(options => options.contexts), [['tab']]);
+  assert.equal(calls[0].id, TAB_REFERENCE_MENU_ID);
+  assert.equal(calls[0].title, TAB_REFERENCE_MENU_TITLE);
+});
+
+test('a browser without the tab context gets a page-level menu instead of a dead service worker', () => {
+  const calls = [];
+  globalThis.chrome = {
+    runtime: { lastError: undefined },
+    contextMenus: {
+      create: (options) => {
+        // Chrome 143 and older reject "tab" with a synchronous TypeError.
+        if (options.contexts.includes('tab')) throw new TypeError("Error in invocation of contextMenus.create(...): Value must be one of action, all, page, selection, link, editable, image, video, audio, launcher, browser_action, page_action, frame.");
+        calls.push(options);
+      },
+    },
+  };
+  try {
+    createTabReferenceMenu();
+  } finally {
+    delete globalThis.chrome;
+  }
+  assert.deepEqual(calls.map(options => options.contexts), [['page']]);
 });

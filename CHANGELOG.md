@@ -1,5 +1,12 @@
 # 更新日志
 
+## [0.19.1] - 2026-11-30
+
+### 修复
+
+- 插件加载失败：`src/index.js` 用 `export { bridgeOptions } from './bridge-options.js'` 转出口，但 `apply()` 里直接调用 `bridgeOptions(...)`，本地作用域没有这个名字，0.19.0 一加载就抛 `ReferenceError: bridgeOptions is not defined`，所有 `chrome_*` 工具随之消失（#74）。改为显式 `import` 后再 `export`，并新增 `test/index.test.js` 直接调用 `apply()` 覆盖这条路径——以前所有测试都绕过 `apply()`，所以没抓到。
+- 老版本浏览器 Service Worker 启动失败：`chrome.contextMenus.create()` 用了 `contexts: ['tab']`，这个枚举值 Chrome 148 才支持，143 及更早版本（含同内核的 Edge）会同步抛 `TypeError`，导致后台脚本一启动就崩、弹窗「连接」无反应（#75）。现在先按 `tab` 创建，抛错时回退到 `page`，右键菜单在页面右键里仍可复制标签页引用；`test/tab-reference.test.js` 用会抛错的假 `chrome.contextMenus` 覆盖回退分支。
+
 ## [0.19.0] - 2026-11-29
 
 ### 新增

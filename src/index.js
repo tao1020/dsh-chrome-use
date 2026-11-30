@@ -10,6 +10,7 @@ import { TOOLS, validateArgs } from '../extension/protocol.js';
 import { failureFromError, formatFailure } from '../extension/failures.js';
 import { buildIssueReport } from './report.js';
 import { createKeepAwake } from './keep-awake.js';
+import { bridgeOptions } from './bridge-options.js';
 import { createRequire } from 'node:module';
 
 // The issue report quotes the version the user is actually running.
@@ -18,7 +19,9 @@ const pluginVersion = createRequire(import.meta.url)('../package.json').version;
 export const name = 'dsh-chrome-use';
 export const inject = ['tools'];
 
-export { bridgeOptions } from './bridge-options.js';
+// Re-exporting keeps the module's public surface; the browser options are also
+// needed inside apply(), which is why the import above cannot rely on this line.
+export { bridgeOptions };
 
 // Diagnostics stay available even in a narrowed deployment: without them a
 // harness cannot explain why a tool is missing.
