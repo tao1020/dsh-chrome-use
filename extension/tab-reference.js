@@ -76,13 +76,21 @@ export async function copyTabReference(tab) {
 }
 
 export function createTabReferenceMenu() {
-  chrome.contextMenus.create({
+  const create = (contexts) => chrome.contextMenus.create({
     id: TAB_REFERENCE_MENU_ID,
     title: TAB_REFERENCE_MENU_TITLE,
-    contexts: ['tab'],
+    contexts,
   }, () => {
     // The item survives service-worker restarts, so creating it again is
     // expected; reading lastError keeps that out of the extension console.
     void chrome.runtime.lastError;
   });
+  try {
+    // "tab" (right-click on the tab strip) only exists from Chrome 148.
+    create(['tab']);
+  } catch {
+    // Older browsers throw on the unknown enum value, which used to abort the
+    // service worker at startup. A page-level item keeps the copy action usable.
+    create(['page']);
+  }
 }
