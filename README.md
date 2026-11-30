@@ -128,6 +128,17 @@ Let DeepSeek Harness read, operate and debug the Google Chrome on your machine.
 
 The same extension and data channel also work for Codex, OpenCode, Workbody and other harnesses: this package targets DeepSeek Harness, and other harnesses attach to the same bridge through the standalone JSON runner, with identical permissions, ports and tab rules.
 
+### 9. 空闲标签页自动关闭（默认开启）
+
+Agent 用 `chrome_open` 打开的标签页，在任务结束、连接断开后可能一直留着。现在默认会在空闲超时后自动关闭：
+
+- 默认 30 分钟，弹窗里可以改成 1 秒到 600 分钟。
+- 只处理 Agent 打开、已经不在调试、也没有被占用的标签页；你自己开的标签页、正在调试的、被 claim/lease 的、固定（pinned）的都不会被关。
+- 连接断开（Harness 退出或崩溃）时，该连接打开过的标签页仍会立刻关闭，不用等超时。
+- 弹窗的「空闲标签页」一栏会显示正在跟踪几个标签页、最早什么时候到期，便于确认清理确实在跑。
+- 不想要就取消弹窗里的勾选，设置会保存下来，清理由 `chrome_cleanup` 手动做。
+- 自动关闭始终直接关，不弹网页的「离开此网站？」确认（清扫等不了人工点击）；手动 `chrome_close` 仍按「关闭时不再确认」的开关执行。
+
 ## Install
 
 > **Install the Harness plugin first, then the Chrome extension, then pair them.** The plugin can be installed in three ways; pick one and copy the command.
@@ -243,3 +254,15 @@ ssh -L 18791:127.0.0.1:18791 user@server
 - `npm run smoke` loads the unpacked extension in headless Chrome and checks that its service worker registers; the `Real Chrome smoke` CI job runs the same script.
 - `npm run publish:store` uploads `dist/dsh-chrome-use-<version>.zip` to the Chrome Web Store and submits it for review. It reads `CWS_CLIENT_ID`, `CWS_CLIENT_SECRET`, `CWS_REFRESH_TOKEN` and `CWS_APP_ID` from the environment only. `.github/workflows/publish-store.yml` keeps those secrets in the `chrome-web-store` environment and requires the `release-v<version>` tag to point at main.
 - The store build and the npm package share `package.json`'s `version`; run `npm run package` before publishing and add the matching row to the version table in `CHROMEWEBSTORE.md`.
+
+### 9. Idle tabs close automatically (on by default)
+
+Tabs an agent opened with `chrome_open` used to outlive the task and pile up. They are now closed once idle:
+
+- 30 minutes by default; the popup accepts anything from 1 second to 600 minutes.
+- Only tabs this extension opened, with no debugger attached and no lease, are closed. Your own tabs, tabs under the debugger, claimed/leased tabs and pinned tabs are never closed.
+- When a connection drops (Harness exits or crashes), the tabs that connection opened are still closed immediately rather than waiting for the timeout.
+- The popup shows how many tabs are tracked and when the oldest one is due, so cleanup is visible.
+- Clear the checkbox in the popup to keep tabs instead; that choice is stored, and `chrome_cleanup` remains available for manual cleanup.
+- The sweep always closes without the page's "Leave site?" prompt (nobody is there to answer it); manual `chrome_close` still follows the "close without confirming" setting.
+

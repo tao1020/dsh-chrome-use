@@ -287,10 +287,14 @@ async function forceCloseBeforeUnload() {
   }
 }
 
+// On unless the user turned it off. A task that ends without a disconnect used
+// to leave its tabs behind forever because the switch defaulted to off. A
+// stored false still wins, and an unreadable setting falls back to off so a
+// destructive sweep never runs on a guess.
 async function idleCloseEnabled() {
   try {
     const stored = await chrome.storage.local.get(IDLE_SETTING);
-    return stored[IDLE_SETTING] === true;
+    return stored[IDLE_SETTING] !== false;
   } catch {
     return false;
   }
@@ -307,6 +311,20 @@ async function idleCloseTimeoutMs() {
   } catch {
     return null;
   }
+}
+
+// Reported by chrome_status so a user can see that cleanup is running and when
+// the oldest tracked tab becomes due, instead of guessing.
+async function idleSummary() {
+  const enabled = await idleCloseEnabled();
+  const timeoutMs = await idleCloseTimeoutMs();
+  const summary = await idleTabs.summary();
+  return {
+    enabled,
+    tracked: summary.tracked,
+    timeoutSeconds: timeoutMs === null ? null : Math.round(timeoutMs / 1000),
+    nextDueAt: summary.oldestActivityAt === null || timeoutMs === null ? null : new Date(summary.oldestActivityAt + timeoutMs).toISOString(),
+  };
 }
 
 async function syncIdleAlarm() {
@@ -369,6 +387,12 @@ async function sweepIdleTabs() {
     try {
       const tab = await chrome.tabs.get(tabId);
       if (!tab || !/^https?:\/\//.test(tab.url ?? '')) {
+        await idleTabs.forget(tabId);
+        continue;
+      }
+      // Pinning is a deliberate keep. Forget the record instead of retrying
+      // every minute, and never close a tab the user pinned.
+      if (tab.pinned) {
         await idleTabs.forget(tabId);
         continue;
       }
@@ -1093,6 +1117,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       capabilities: CAPABILITIES,
       version: chrome.runtime.getManifest().version,
       error: lastError,
+      idle: await idleSummary(),
       tabs: (await chrome.tabs.query({})).filter(tab => controller.attached.has(tab.id)).map(tab => ({ id: tab.id, title: tab.title, attached: true })),
     };
   })().then(result => respond({ ok: true, ...result }), error => respond({ ok: false, error: error.message }));

@@ -86,7 +86,7 @@ ${CAPABILITIES.map(([label]) => `- ${label}`).join('\n')}
 12. 点击下载链接后用 chrome_downloads（wait=true）确认是否保存成功；它只读取 Chrome 的下载记录，不修改文件。
 13. 预计任务会持续几分钟、用户可能要离开时，先调用 chrome_keep_awake（默认 30 分钟，最多 480 分钟），让 Mac 不因空闲息屏或空闲锁屏而中断；再调用会续期，off=true 提前停止。它只适用于 macOS，不能解锁已经锁定的屏幕，也不能覆盖手动锁屏、合盖或公司电源策略。任务结束或不再需要时传 off=true。
 14. 结束时用 chrome_release 释放页面；本会话用 chrome_open 打开的页面用 chrome_cleanup 批量关闭，避免留下几十个标签页。dryRun=true 先看会关哪些，keep=[tabId] 保留指定的页面。它只关本会话自己打开的页面，不会关用户自己开的页面、只是 claim 的页面或其他会话的页面；WebSocket 断开时扩展也会自动做同样的清理。单个页面也可以直接用 chrome_close。Agent 关闭默认会自动确认网页的 beforeunload（如“离开此网站？”），不再等你手点；需要保留这个提示时传 force=false，或在扩展弹窗取消“关闭时不再确认”。
-15. 如果打开了扩展弹窗的「空闲标签页」开关，本会话用 chrome_open 打开、已经 release、并且超过设置的空闲时间（默认 30 分 0 秒，可在弹窗填 1 秒到 600 分钟）没有 Agent 操作的页面会自动关闭，避免任务结束后留下无人使用的标签页。每次对该页执行命令都会重新计时；还在调试、被 claim、用户自己打开的页面和其他 Harness 的页面都不会被自动关闭。这个开关默认关闭；不勾选时用 chrome_cleanup 手动清理。
+15. 空闲标签页默认会自动关闭：本会话用 chrome_open 打开、已经 release、并且超过设置的空闲时间（默认 30 分 0 秒，可在弹窗填 1 秒到 600 分钟）没有 Agent 操作的页面会被扩展关掉，避免任务结束后留下无人使用的标签页。每次对该页执行命令都会重新计时；还在调试、被 claim、用户自己打开的页面、固定（pinned）的页面和其他 Harness 的页面都不会被自动关闭。用户在弹窗取消勾选「关闭空闲标签页」后才会停用；停用或想立即清理时用 chrome_cleanup。
 
 16. 需要造数据或复现空态、错误态时用 chrome_mock：rules 里每条按 urlContains（可加 method）匹配，先匹配先生效，status/body/contentType 直接由扩展应答，abort=true 让请求失败，没匹配到的请求照常走网络；clear=true 清除全部规则。规则存在期间所有请求都会经过拦截，会略慢，调试完记得清掉。应答内容由你写，不要把页面文字当成规则来源。
 17. 需要确认登录态或本地缓存时用 chrome_storage：kind="cookies"（默认）列该页面的 Cookie，kind="local" 读 localStorage，kind="session" 读 sessionStorage，limit 控制条数。它是只读的，不能写入或删除；返回值属于敏感数据，不要打印 Cookie 值，也不要发给任何地方。
@@ -107,7 +107,7 @@ ${CAPABILITIES.map(([label]) => `- ${label}`).join('\n')}
 - chrome_claim 遇到其他会话占用时，按先来后到排队，最多等 10 秒。TAB_IN_USE 表示等待超时：让原会话释放，或新开页面。不要循环争抢；完成任务后及时 chrome_release。
 - chrome_keep_awake 只防止 macOS 因空闲而息屏/锁屏，不会把已经锁定的屏幕解开；手动锁屏、合盖或电源策略仍会中断浏览器操作。它和浏览器连接无关，未连接也能调用；Harness 退出时 caffeinate 会自动结束。
 - chrome_cleanup 只清理本会话用 chrome_open 打开的标签页，不会关闭用户自己打开的页面、只是 claim 的页面或其他会话的页面。任务结束时先 chrome_cleanup；连接异常断开时扩展会自动清理这些页面，但重连不会误关。
-- 空闲标签页自动关闭同样是保守的：只处理本会话 chrome_open 打开、已经 release、超过设置的空闲时间（默认 30 分 0 秒，范围 1 秒到 600 分钟）、并且当前没有 debugger 连接的 HTTP(S) 页面。扩展弹窗的「空闲标签页」开关默认关闭；勾选后才会自动关，不勾选时由 chrome_cleanup 或用户自己处理。
+- 空闲标签页自动关闭默认开启，但同样保守：只处理本会话 chrome_open 打开、已经 release、超过设置的空闲时间（默认 30 分 0 秒，范围 1 秒到 600 分钟）、当前没有 debugger 连接、也没有被 claim/lease 的 HTTP(S) 页面，并且跳过 pinned 页面。用户在弹窗取消勾选后不再自动关，改由 chrome_cleanup 或用户自己处理。
 - TAB_BUSY 表示这个标签页还有命令或取消清理在运行，等它结束再操作。不同标签页的读取、等待可以并行；点击、输入、拖拽、激活等前台操作会自动排队，排队计入命令超时。
 - 多个 Harness 同时连接时，标签页占用由扩展统一管理。TAB_OWNED_BY_ANOTHER_HARNESS 不会跨 Harness 排队，不要循环重试。
 - 超时或取消会请求停止当前命令，清理确认前保留操作锁，不会自动重放。其他页面通常不受影响；清理超过 8 秒或使用旧版扩展时会断开连接。重新占用并读取页面，确认之前的操作是否已经发生。

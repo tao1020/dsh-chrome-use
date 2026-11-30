@@ -1334,7 +1334,7 @@ test('a tab still under the debugger is never closed as idle', async t => {
   await until(() => !tabUrls.has(9));
 });
 
-test('idle closing is off by default and starts only after the setting is enabled', async t => {
+test('idle closing is on by default and only a stored false turns it off', async t => {
   const { api, commandOn, socketFor, listeners, session, stored, tabUrls, alarms } = await fixture(t, {
     connections: [{ port: 18791, token: 'a'.repeat(64) }],
     enabled: true,
@@ -1345,19 +1345,79 @@ test('idle closing is off by default and starts only after the setting is enable
   assert.equal(resultOf(socketFor(18791), 'a-open').result.tabId, 9);
   await until(() => session.openedTabActivity?.length === 1);
   await commandOn(18791, 'a-release', 'release', { tabId: 9 });
-  assert.equal(alarms.has('idle-tabs'), false, 'no alarm while the switch is off');
+  await until(() => alarms.has('idle-tabs'));
 
   const old = Date.now() - IDLE_CLOSE_MS - 1;
   await api.storage.session.set({ openedTabActivity: [{ tabId: 9, port: 18791, lastActivityAt: old }] });
+  stored.autoCloseIdleTabs = false;
+  listeners.storageChanged({ autoCloseIdleTabs: { newValue: false } }, 'local');
+  await until(() => !alarms.has('idle-tabs'));
   listeners.alarm({ name: 'idle-tabs' });
   await new Promise(resolve => setImmediate(resolve));
-  assert.ok(tabUrls.has(9), 'must not close while the switch is off');
+  assert.ok(tabUrls.has(9), 'an explicit false must keep overdue tabs open');
 
   stored.autoCloseIdleTabs = true;
   listeners.storageChanged({ autoCloseIdleTabs: { newValue: true } }, 'local');
   await until(() => alarms.has('idle-tabs'));
   listeners.alarm({ name: 'idle-tabs' });
   await until(() => !tabUrls.has(9));
+});
+
+test('a pinned agent tab is never closed as idle and drops out of tracking', async t => {
+  const { api, commandOn, socketFor, listeners, session, tabUrls } = await twoHarnesses(t);
+  const get = api.tabs.get;
+  api.tabs.get = async id => {
+    const tab = await get(id);
+    return id === 9 ? { ...tab, pinned: true } : tab;
+  };
+  await commandOn(18791, 'a-open', 'open', { url: 'https://example.com/a', group: 'idle' });
+  assert.equal(resultOf(socketFor(18791), 'a-open').result.tabId, 9);
+  await until(() => session.openedTabActivity?.length === 1);
+  await commandOn(18791, 'a-release', 'release', { tabId: 9 });
+
+  const old = Date.now() - IDLE_CLOSE_MS - 1;
+  await api.storage.session.set({ openedTabActivity: [{ tabId: 9, port: 18791, lastActivityAt: old }] });
+  listeners.alarm({ name: 'idle-tabs' });
+  await until(() => (session.openedTabActivity ?? []).length === 0);
+  assert.ok(tabUrls.has(9), 'a pinned tab must stay open');
+});
+
+test('a tracked tab that no longer exists is forgotten without an error', async t => {
+  const { api, commandOn, socketFor, listeners, session, tabUrls } = await twoHarnesses(t);
+  await commandOn(18791, 'a-open', 'open', { url: 'https://example.com/a', group: 'idle' });
+  assert.equal(resultOf(socketFor(18791), 'a-open').result.tabId, 9);
+  await until(() => session.openedTabActivity?.length === 1);
+  await commandOn(18791, 'a-release', 'release', { tabId: 9 });
+
+  const get = api.tabs.get;
+  api.tabs.get = async id => {
+    if (id === 9) throw new Error('No tab with id: 9.');
+    return get(id);
+  };
+  const old = Date.now() - IDLE_CLOSE_MS - 1;
+  await api.storage.session.set({ openedTabActivity: [{ tabId: 9, port: 18791, lastActivityAt: old }] });
+  listeners.alarm({ name: 'idle-tabs' });
+  await until(() => (session.openedTabActivity ?? []).length === 0);
+  assert.ok(tabUrls.has(9), 'the fake removal must not touch other tabs');
+});
+
+test('chrome_status reports how many tabs are tracked and when the next one closes', async t => {
+  const { api, commandOn, socketFor, listeners, session } = await twoHarnesses(t);
+  await commandOn(18791, 'a-open', 'open', { url: 'https://example.com/a', group: 'idle' });
+  assert.equal(resultOf(socketFor(18791), 'a-open').result.tabId, 9);
+  await until(() => session.openedTabActivity?.length === 1);
+  await commandOn(18791, 'a-release', 'release', { tabId: 9 });
+  const old = Date.now() - 60_000;
+  await api.storage.session.set({ openedTabActivity: [{ tabId: 9, port: 18791, lastActivityAt: old }] });
+
+  const status = await new Promise(resolve => {
+    listeners.message({ action: 'status' }, { id: chrome.runtime.id, url: chrome.runtime.getURL('popup.html') }, resolve);
+  });
+  assert.equal(status.ok, true);
+  assert.equal(status.idle.enabled, true);
+  assert.equal(status.idle.tracked, 1);
+  assert.equal(status.idle.timeoutSeconds, 1800);
+  assert.equal(status.idle.nextDueAt, new Date(old + 30 * 60 * 1000).toISOString());
 });
 
 test('idle closing honors the configured timeout in seconds', async t => {

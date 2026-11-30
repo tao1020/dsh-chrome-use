@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createIdleTabs, IDLE_CLOSE_MS, IDLE_STORAGE_KEY } from '../extension/idle-tabs.js';
+import { createIdleTabs, normalizeActivity, IDLE_CLOSE_MS, IDLE_STORAGE_KEY } from '../extension/idle-tabs.js';
 
 function storage(initial = {}) {
   const data = { ...initial };
@@ -71,4 +71,40 @@ test('concurrent notes are serialized instead of losing a tab', async () => {
   const idle = createIdleTabs(storage());
   await Promise.all([idle.note(18791, 9), idle.note(18793, 10), idle.note(18791, 11)]);
   assert.equal(await idle.count(), 3);
+});
+
+test('normalizeActivity keeps one valid record per tab and drops malformed rows', () => {
+  const rows = normalizeActivity([
+    { tabId: 9, port: 18791, lastActivityAt: 10 },
+    { tabId: 9, port: 18793, lastActivityAt: 20 },
+    { tabId: 10, port: 18791, lastActivityAt: 15 },
+    { tabId: 'bad', port: 18791, lastActivityAt: 20 },
+    { tabId: 11, port: 80, lastActivityAt: 20 },
+    { tabId: 12, port: 18791 },
+    null,
+  ]);
+  assert.deepEqual(rows.sort((a, b) => a.tabId - b.tabId), [
+    { tabId: 9, port: 18793, lastActivityAt: 20 },
+    { tabId: 10, port: 18791, lastActivityAt: 15 },
+  ]);
+  assert.deepEqual(normalizeActivity(undefined), []);
+  assert.deepEqual(normalizeActivity({ tabId: 9 }), []);
+});
+
+test('summary reports the tracked count and the oldest activity for diagnostics', async () => {
+  const fake = storage({
+    [IDLE_STORAGE_KEY]: [
+      { tabId: 9, port: 18791, lastActivityAt: 500 },
+      { tabId: 10, port: 18793, lastActivityAt: 100 },
+    ],
+  });
+  const idle = createIdleTabs(fake, { now: () => 1000 });
+  assert.deepEqual(await idle.summary(), { tracked: 2, oldestActivityAt: 100 });
+  await idle.forget(10);
+  assert.deepEqual(await idle.summary(), { tracked: 1, oldestActivityAt: 500 });
+});
+
+test('summary is empty when nothing is tracked', async () => {
+  const idle = createIdleTabs(storage());
+  assert.deepEqual(await idle.summary(), { tracked: 0, oldestActivityAt: null });
 });

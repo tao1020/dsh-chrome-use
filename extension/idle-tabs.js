@@ -14,7 +14,10 @@ const isPort = value => Number.isSafeInteger(value) && value >= 1024 && value <=
 const isTabId = value => Number.isSafeInteger(value) && value >= 0;
 const isTimestamp = value => Number.isFinite(value) && value > 0;
 
-function normalize(value) {
+// Records live in session storage as a plain array. A malformed or older row
+// must never make the sweep treat a tab as freshly opened, so keep only rows
+// with a usable tab id, port and timestamp, one per tab, newest activity wins.
+export function normalizeActivity(value) {
   const rows = Array.isArray(value) ? value : [];
   const byTab = new Map();
   for (const row of rows) {
@@ -34,7 +37,7 @@ export function createIdleTabs(storage, { now = Date.now } = {}) {
   };
   const read = async () => {
     const stored = await storage.get(IDLE_STORAGE_KEY);
-    return normalize(stored?.[IDLE_STORAGE_KEY]);
+    return normalizeActivity(stored?.[IDLE_STORAGE_KEY]);
   };
   const write = rows => storage.set({ [IDLE_STORAGE_KEY]: rows });
 
@@ -77,6 +80,15 @@ export function createIdleTabs(storage, { now = Date.now } = {}) {
     },
     count() {
       return run(async () => (await read()).length);
+    },
+    // Diagnostics for chrome_status: how many tabs are tracked and when the
+    // oldest one is due, so a user can confirm cleanup is actually running.
+    summary() {
+      return run(async () => {
+        const rows = await read();
+        const oldest = rows.reduce((min, row) => (min === null || row.lastActivityAt < min ? row.lastActivityAt : min), null);
+        return { tracked: rows.length, oldestActivityAt: oldest };
+      });
     },
   };
 }
