@@ -45,16 +45,21 @@ test('popup offers a checked close-without-confirmation switch', async () => {
   assert.match(html, /由你选择离开或取消/);
 });
 
-test('popup offers an unchecked idle-tab close switch with a configurable timeout', async () => {
+test('popup offers an idle-tab close switch that defaults on in the popup script', async () => {
   const html = await readFile(new URL('../extension/popup.html', import.meta.url), 'utf8');
+  // The markup stays unchecked so the stored choice wins; the default lives in
+  // popup.js, which is what makes "unset means on" work without a migration.
   assert.match(html, /<input type="checkbox" id="idle-close">/);
   assert.doesNotMatch(html, /id="idle-close" checked/);
+  assert.match(html, /关闭空闲标签页（默认开启）/);
   assert.match(html, /id="idle-minutes"[^>]*min="0"[^>]*max="600"[^>]*value="30"/);
   assert.match(html, /id="idle-seconds"[^>]*min="0"[^>]*max="59"[^>]*value="0"/);
   assert.match(html, /默认 30 分 0 秒/);
   assert.match(html, /1 秒到 600 分钟/);
   assert.match(html, /只处理 Agent 打开的页面/);
   assert.match(html, /chrome_cleanup/);
+  const script = await readFile(new URL('../extension/popup.js', import.meta.url), 'utf8');
+  assert.match(script, /autoCloseIdleTabs !== false/);
 });
 
 test('popup links to the pairing help right below the code input', async () => {

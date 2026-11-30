@@ -38,11 +38,11 @@
       <h2>关闭行为</h2>
       <label class="mode-row"><input type="checkbox" id="force-close" checked> <span>关闭时不再确认</span></label>
       <p class="help">开：Agent 关闭标签页时直接关掉，不再弹出网页的“离开此网站？”提示，页面未保存的修改会丢弃。</p>
-      <p class="help">关：保留这个提示，由你选择离开或取消。改完立即生效。</p>
+      <p class="help">关：保留这个提示，由你选择离开或取消。改完立即生效。空闲标签页的自动关闭不受这里影响：它始终直接关闭，避免清扫卡在弹窗上。</p>
     </section>
     <section aria-label="空闲标签页">
       <h2>空闲标签页</h2>
-      <label class="mode-row"><input type="checkbox" id="idle-close"> <span>关闭空闲标签页</span></label>
+      <label class="mode-row"><input type="checkbox" id="idle-close"> <span>关闭空闲标签页（默认开启）</span></label>
       <div class="duration-row">
         <span>空闲超过</span>
         <input class="duration-input" id="idle-minutes" type="number" min="0" max="600" step="1" value="30" inputmode="numeric" aria-label="空闲分钟" aria-describedby="idle-error">
@@ -51,8 +51,9 @@
         <span>秒后自动关闭</span>
       </div>
       <p id="idle-error" class="help error" role="alert"></p>
-      <p class="help">默认 30 分 0 秒，可设置 1 秒到 600 分钟。勾选后：Agent 打开、已经不在调试，并且超过这个时间没有操作的标签页会自动关闭。只处理 Agent 打开的页面，不会关用户自己的页面。</p>
-      <p class="help">不勾选：保留这些标签页，需要时手动用 chrome_cleanup 清理。改完立即生效。</p>
+      <p id="idle-tracking" class="help"></p>
+      <p class="help">默认 30 分 0 秒，可设置 1 秒到 600 分钟。开启时：Agent 打开、已经不在调试，并且超过这个时间没有操作的标签页会自动关闭。只处理 Agent 打开的页面；你自己开的、正在调试的、被占用的、固定（pinned）的标签页都不会被关。</p>
+      <p class="help">取消勾选：保留这些标签页，需要时手动用 chrome_cleanup 清理。改完立即生效。</p>
     </section>
     <button id="disconnect" class="secondary">断开全部连接</button>
   </main>

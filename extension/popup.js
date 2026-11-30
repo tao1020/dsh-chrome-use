@@ -3,6 +3,16 @@ import { DEFAULT_HOST, normalizeServerHost } from './host.js';
 import { IDLE_CLOSE_SECONDS, MAX_IDLE_CLOSE_SECONDS, IDLE_TIMEOUT_SETTING } from './idle-tabs.js';
 
 const $ = id => document.getElementById(id);
+// Idle tracking is otherwise invisible: show how many tabs are waiting and when
+// the oldest one is due, so "nothing is being cleaned up" is diagnosable.
+function idleTrackingText(idle) {
+  if (!idle) return '';
+  if (!idle.enabled) return '自动关闭已关闭，Agent 打开的标签页会一直保留。';
+  if (!idle.tracked) return '当前没有跟踪中的标签页。';
+  const due = idle.nextDueAt ? new Date(idle.nextDueAt) : null;
+  const clock = due ? `${String(due.getHours()).padStart(2, '0')}:${String(due.getMinutes()).padStart(2, '0')}` : '';
+  return `正在跟踪 ${idle.tracked} 个标签页${clock ? `，最早 ${clock} 到期` : ''}。`;
+}
 function connectionItem(row) {
   const li = document.createElement('li');
   li.className = `conn ${row.state}`;
@@ -72,6 +82,7 @@ async function act(action, extra = {}) {
       li.textContent = `${tab.attached ? '正在调试 · ' : ''}${tab.title || `标签页 ${tab.id}`}`;
       $('tabs').append(li);
     }
+    $('idle-tracking').textContent = idleTrackingText(result.idle);
     if (result.error && !result.connected) $('error').textContent = result.error;
     return result;
   } catch (error) {
@@ -122,8 +133,9 @@ chrome.storage.local.get(IDLE_TIMEOUT_SETTING).then(
 );
 for (const input of [idleMinutes, idleSeconds]) input.addEventListener('change', saveIdleTimeout);
 chrome.storage.local.get('autoCloseIdleTabs').then(
-  ({ autoCloseIdleTabs }) => { idleClose.checked = autoCloseIdleTabs === true; },
-  () => {}, // Keep the default (idle cleanup off) when settings cannot be read.
+  // On unless the user cleared it: a fresh install cleans up after tasks.
+  ({ autoCloseIdleTabs }) => { idleClose.checked = autoCloseIdleTabs !== false; },
+  () => { idleClose.checked = true; }, // Match the default when settings cannot be read.
 );
 idleClose.addEventListener('change', () => { chrome.storage.local.set({ autoCloseIdleTabs: idleClose.checked }); });
 // Show the saved address so the popup always says which machine it dials.
