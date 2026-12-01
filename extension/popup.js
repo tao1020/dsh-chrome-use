@@ -67,10 +67,31 @@ function connectionItem(row) {
   if (detail) li.append(detail);
   return li;
 }
+// When the service worker fails to start (an unsupported API throws at its
+// top level), sendMessage resolves with nothing or rejects, and the popup used
+// to show a generic "no response". Probe the worker first so the user gets the
+// version and the actual fix instead of a dead end.
+const WORKER_DOWN_MESSAGE = `扩展后台脚本没有启动（v${chrome.runtime.getManifest().version}）。请打开 chrome://extensions，看这张卡片有没有红色「错误」按钮；有就先禁用再启用扩展，仍不行请到 https://github.com/tao1020/dsh-chrome-use/issues 报告版本号。`;
+// Any answer, including {ok:false, error}, proves the worker is running; only a
+// missing channel does not. Reading result.ok here used to call a live worker
+// with a failing status handler "not started" and hid the real error.
+async function workerAvailable() {
+  try {
+    const result = await chrome.runtime.sendMessage({ action: 'status' });
+    return result !== undefined;
+  } catch {
+    return false;
+  }
+}
 async function act(action, extra = {}) {
   $('error').textContent = '';
   try {
-    const result = await chrome.runtime.sendMessage({ action, ...extra });
+    // A dead worker usually rejects ("Receiving end does not exist") instead of
+    // resolving undefined, so both paths have to run the probe.
+    const result = await chrome.runtime.sendMessage({ action, ...extra }).catch(() => undefined);
+    // The dead worker's real message ("extension is not running yet", an English
+    // lastError string) must not win over the version-specific hint.
+    if (result === undefined && !(await workerAvailable())) throw new Error(WORKER_DOWN_MESSAGE);
     if (!result?.ok) throw new Error(result?.error ?? '扩展没有响应，请重新打开。');
     const show = popupState(result);
     $('status').textContent = show.statusText;
@@ -139,6 +160,8 @@ chrome.storage.local.get('autoCloseIdleTabs').then(
 );
 idleClose.addEventListener('change', () => { chrome.storage.local.set({ autoCloseIdleTabs: idleClose.checked }); });
 // Show the saved address so the popup always says which machine it dials.
+const version = chrome.runtime.getManifest().version;
+$('version').textContent = `v${version}`;
 chrome.storage.local.get('serverHost').then(
   ({ serverHost }) => { $('server-host').value = serverHost ?? ''; },
   () => {}, // Keep the loopback placeholder when storage cannot be read.
