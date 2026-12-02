@@ -1,6 +1,10 @@
 name: Check and package
 on:
+  # A push to a branch with an open pull request fires both events, which ran the
+  # matrix twice and let a superseded duplicate mask the run that actually passed.
+  # Branches are covered by pull_request; main keeps its own run after the merge.
   push:
+    branches: [main]
   pull_request:
 permissions:
   contents: read
