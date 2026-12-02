@@ -16,7 +16,7 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 
 **Detailed Description**：
 
-操纵你正在使用的 Chrome 浏览器：让模型读取页面、点击、填写、拖拽页面元素、滚动、截图，新建标签页并分组、关闭本会话打开的标签页，查看控制台与网络日志、按需读取单条响应体、查看下载记录，调试浏览器等。多个 Agent 会话可以同时操作不同的标签页，同一标签页会排队执行。扩展从 Chrome 应用商店安装，用 8 位配对码连接；配对码可能含字母，并包含实际端口。
+操纵你正在使用的 Chrome 浏览器：让模型读取页面、点击、填写、拖拽页面元素、滚动、截图，新建标签页并分组、关闭本会话打开的标签页，查看控制台与网络日志、按需读取单条响应体及其请求头/响应头（凭据类头部值已脱敏）、查看下载记录，调试浏览器等。多个 Agent 会话可以同时操作不同的标签页，同一标签页会排队执行。扩展从 Chrome 应用商店安装，用 8 位配对码连接；配对码可能含字母，并包含实际端口。
 
 它把 Chrome 接到本机 DeepSeek Harness，不用复制链接，也不用重复登录；首次配对后保存连接凭据，后续自动重连。
 
@@ -139,7 +139,8 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
-| 0.20.1 | 2026-12-02 | 弹窗底部显示扩展版本号；Service Worker 未启动时明确提示「扩展后台脚本没有启动」并指向 `chrome://extensions`；README 增加安装后最小自检；新增 `npm run check:store` 校验 npm 与商店版本漂移。权限清单不变（#78）。 | 待上传商店 |
+| 0.21.0 | 2026-12-02 | 新增 `chrome_cdp` 原始协议通道（带禁止清单）、`chrome_wait changed=true`、`chrome_network headers=true` 与耗时字段。权限清单不变。 | 待上传商店 |
+| 0.20.1 | 2026-12-02 | 弹窗底部显示扩展版本号；Service Worker 未启动时明确提示「扩展后台脚本没有启动」并指向 `chrome://extensions`；README 增加安装后最小自检；新增 `npm run check:store` 校验 npm 与商店版本漂移。权限清单不变（#78）。 | Published |
 | 0.20.0 | 2026-11-30 | 空闲标签页自动关闭改为默认开启（显式存 `false` 才关）；标签页右键菜单创建失败时回退到 `page` 上下文，避免旧版 Chrome 直接崩掉后台脚本；插件启动时加载 bridgeOptions。权限清单不变。 | Published（商店从 0.20.0 起替代 0.19.0） |
 | 0.19.0 | 2026-11-29 | 快照分页（`region`/`maxElements`/`offset`）、失效 ref 自动重绑、`chrome_network` 过滤、`chrome_mock` 请求模拟、`chrome_storage` 只读存储查看、同站跨源 iframe 读取与点击、能力协商（`capabilities`/`missingCapabilities`）。权限清单不变。 | Superseded（在架 11-29 至 12-02，Chrome <148 会崩，#78） |
 | 0.18.0 | 2026-11-28 | 进阶可选项：弹窗新增「服务器地址」，可连同一内网的另一台机器；只接受环回和内网 IP，默认仍是 `127.0.0.1`。CSP 的 `connect-src` 从固定回环放宽为任意 `ws:` 目标，因为 CSP 无法表达网段；实际可用地址由弹窗校验和 Harness 侧的 `DSH_CHROME_USE_BIND_HOST` 限制。 | Draft（未上传商店） |

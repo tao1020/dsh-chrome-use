@@ -10,6 +10,15 @@ export const INPUT_ACTIONS = new Set([
   'click', 'fill', 'key', 'hover', 'select', 'upload', 'drag', 'scroll', 'scroll_to', 'activate', 'close', 'navigate',
 ]);
 
+// Raw CDP is only input when the method says so: chrome_cdp is mostly a read
+// channel (DOM.getBoxModel, Network.getResponseBody), and treating every call as
+// input would both queue it behind clicks and claim a timeout may have acted.
+export const CDP_INPUT_METHOD = /^(?:Input\.|Page\.(?:handleJavaScriptDialog|dispatchKeyEvent|dispatchMouseEvent))/;
+
+export function needsInputLock(action, args) {
+  return INPUT_ACTIONS.has(action) || (action === 'cdp' && CDP_INPUT_METHOD.test(String(args?.method ?? '')));
+}
+
 // retry: snapshot  - the page must be read again before the next action
 //        claim     - the tab session is gone; claim it again
 //        other-tab - this tab is busy or owned elsewhere; pick another one
@@ -59,7 +68,10 @@ const HINTS = {
   OPTION_NOT_FOUND: { retry: 'fix-page', hint: 'The option does not exist; read the options in a fresh snapshot.' },
   NO_DIALOG: { retry: 'none', hint: 'No alert/confirm/prompt is open; snapshot reports a pending dialog when there is one.' },
   WAIT_TIMEOUT: { retry: 'snapshot', hint: 'The condition never became true; inspect the page and adjust the condition or timeout.' },
-  WAIT_CONDITION: { retry: 'fix-args', hint: 'Give exactly one of ref, selector, text, urlContains, predicate or networkIdle.' },
+  WAIT_CONDITION: { retry: 'fix-args', hint: 'Give exactly one of ref, selector, text, urlContains, predicate or networkIdle; changed=true needs selector or ref and cannot be combined with gone.' },
+  WAIT_CHANGED_SOURCE_MISSING: { retry: 'snapshot', hint: 'Nothing matched when chrome_wait was called, so there was no text to compare against; wait for the element first.' },
+  WAIT_CHANGED_ERROR: { retry: 'fix-args' },
+  CDP_METHOD_BLOCKED: { retry: 'fix-args', hint: 'That protocol method would break the debugger domains, the emulation state or the mock layer; use the matching chrome_* tool instead.' },
   WAIT_PREDICATE_ERROR: { retry: 'fix-args' },
   ASSERT_FAILED: { retry: 'inspect', hint: 'The assertion did not hold; the page may not have finished updating.' },
   CHALLENGE_DETECTED: { retry: 'user', hint: 'The page shows a bot/captcha challenge; ask the user to complete it in Chrome, then continue.' },

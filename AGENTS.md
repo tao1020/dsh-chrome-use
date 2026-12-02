@@ -60,6 +60,8 @@ information in the new Developer Dashboard ... enter this information on the Pri
 4. 日志出现 `publish-store: submitted for review`；
 5. 之后再跑 `npm run check:store`，线上版本落后 <= 1 视为正常在审。
 
+推 tag 还会触发 `Old Chrome smoke`，用 Chrome for Testing 120 加载扩展。它守的是 `minimum_chrome_version` 这条底线：0.19.0 就是用了 148 才有的枚举值，在老版本上后台脚本直接崩溃，而成天用新版 Chrome 的冒烟测试永远看不见。这个 job 固定 `ubuntu-22.04`（库名和 user-namespace 限制都对得上 120 的构建环境），品牌 Google Chrome 从 137 起忽略 `--load-extension`（Chromium 和 Chrome for Testing 仍然认），脚本按版本统一切到 DevTools 的 `Extensions` 域是为了不依赖这个差异；升级 `OLD_CHROME_VERSION` 时不用改代码，但改了就要重新确认冒烟能跑通。
+
 审核最多 14 个工作日。期间不必反复提交，每次重提都要重新排队。
 
 ## 发布到 npm

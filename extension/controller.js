@@ -2,7 +2,7 @@
 // from dsh-chrome-bridge (MIT, Copyright (c) 2026 OrderG-X). See THIRD_PARTY_NOTICES.md.
 import { validateArgs } from './protocol.js';
 import { CHALLENGE_FN, DEEP_SELECTOR_HELPER, MARKDOWN_FN, TEXT_EXPRESSION } from './page-content.js';
-import { failureFromError, failureSummary } from './failures.js';
+import { CDP_INPUT_METHOD, failureFromError, failureSummary } from './failures.js';
 
 export function pageUrl(value) {
   const url = new URL(value);
@@ -12,6 +12,58 @@ export function pageUrl(value) {
 const clip = (value, limit = 1000) => String(value ?? '').slice(0, limit);
 function safeUrl(value) {
   try { const u = new URL(value); return ['http:', 'https:'].includes(u.protocol) ? `${u.origin}${u.pathname}`.slice(0, 2000) : ''; } catch { return ''; }
+}
+// Chrome hands us every header value, including credentials. Network records
+// are kept for the whole session, so strip the values that are secrets: the
+// name still tells a caller that the header was present.
+// Substring matching, not an enumeration: header names are site-specific
+// (`x-access-token`, `x-csrftoken`, `x-client-secret`, `x-amz-credential`...) and
+// a missed one is a leaked credential, while an over-redacted debug header only
+// costs a second look at the page.
+const CREDENTIAL_HEADER = /token|secret|passw|api[-_]?key|credential|session|cookie|jwt|bearer|signature|authorization/;
+// The raw channel exists for debugging methods this extension does not wrap, so
+// it must not be able to undo the invariants the wrapper relies on.
+const CDP_BLOCKED = [
+  [/^(?:Target|Browser|Debugger|HeapProfiler)\./, 'that domain can close targets, pause execution or control other tabs'],
+  [/\.disable$/, 'disabling a domain would break attach, snapshots and network records this extension keeps enabled'],
+  [/^Emulation\.(?:set|clear)(?:DeviceMetricsOverride|TouchEmulationEnabled|UserAgentOverride)$/, 'use chrome_emulate so the reported viewport stays in sync'],
+  [/^Network\.(?:setUserAgentOverride|emulateNetworkConditions)$/, 'use chrome_emulate so the override can be cleared again'],
+  [/^Page\.(?:crash|addScriptToEvaluateOnNewDocument|removeScriptToEvaluateOnNewDocument)$/, 'no cleanup API exists for these: they would kill the tab or keep injecting into every later document after this chat released it'],
+  [/^Storage\./, 'that domain can wipe the site data of the user\'s profile'],
+  [/^Network\.(?:clearBrowserCookies|deleteCookies|setCookies?)$/, 'that changes the login state the user is still using'],
+  [/^Fetch\./, 'chrome_mock owns the Fetch domain'],
+];
+function blockedCdpMethod(method) {
+  for (const [pattern, reason] of CDP_BLOCKED) if (pattern.test(method)) return reason;
+  return undefined;
+}
+
+// Timings are measured when the bridge receives the events, not inside Chrome:
+// they answer "how long did this take from here", and a busy event loop inflates
+// them. A request still in flight has no total, one that never got a response has
+// no time to first byte, so absent values stay absent.
+function timings(request) {
+  return {
+    ...(Number.isFinite(request.ttfbMs) ? { ttfbMs: request.ttfbMs } : {}),
+    ...(Number.isFinite(request.durationMs) ? { durationMs: request.durationMs } : {}),
+  };
+}
+// Returns undefined when Chrome sent no headers at all, so "no headers" and
+// "all headers dropped" stay distinguishable in the reply.
+function redactHeaders(headers, limit = 40) {
+  if (!headers || typeof headers !== 'object') return undefined;
+  const values = {};
+  let kept = 0;
+  for (const [rawName, rawValue] of Object.entries(headers)) {
+    if (kept >= limit) break;
+    const name = String(rawName).toLowerCase();
+    if (CREDENTIAL_HEADER.test(name)) values[name] = '[redacted]';
+    else if (name === 'referer') values[name] = safeUrl(String(rawValue));
+    else values[name] = clip(rawValue, 300);
+    kept += 1;
+  }
+  // A silently dropped header is a header the caller cannot ask for again.
+  return { values, truncated: Object.keys(headers).length > limit };
 }
 
 // Chrome reports an attach failure as a bare reason and never names the tab it
@@ -128,14 +180,30 @@ export const POINT_FN = `function() {
   const outerFrame = chain.length ? chain[chain.length - 1] : null;
   const reachable = hit && (hit === this || this.contains(hit) || (host && (hit === host || host.contains(hit))) || (outerFrame && (hit === outerFrame || outerFrame.contains(hit))));
   if (!reachable) throw new Error('ELEMENT_OBSCURED_OR_IN_FRAME');
-  const marker = topDoc.createElement('div');
-  marker.setAttribute('aria-hidden', 'true');
-  marker.textContent = '➤';
-  Object.assign(marker.style, {position:'fixed',left:x+'px',top:y+'px',color:'#185adb',font:'24px sans-serif',zIndex:'2147483647',pointerEvents:'none',transform:'rotate(-30deg)',textShadow:'0 0 3px white'});
-  topDoc.documentElement.append(marker);
-  setTimeout(() => marker.remove(), 650);
+  // One arrow per document: repeat clicks move the existing node instead of
+  // stacking a new absolutely-positioned element behind the page's own content.
+  let marker = topDoc.getElementById('__dsh_point_marker__');
+  if (!marker) {
+    marker = topDoc.createElement('div');
+    marker.id = '__dsh_point_marker__';
+    marker.setAttribute('aria-hidden', 'true');
+    marker.textContent = '➤';
+    Object.assign(marker.style, {position:'fixed',color:'#185adb',font:'24px sans-serif',zIndex:'2147483647',pointerEvents:'none',transform:'rotate(-30deg)',textShadow:'0 0 3px white'});
+    topDoc.documentElement.append(marker);
+  }
+  marker.style.left = x + 'px';
+  marker.style.top = y + 'px';
+  clearTimeout(marker.__dshPointTimer);
+  marker.__dshPointTimer = setTimeout(() => marker.remove(), 650);
   return {x, y, tag:this.tagName, type:this.type, readOnly:Boolean(this.readOnly), editable:Boolean(this.isContentEditable), frame: chain.length > 0};
 }`;
+// chrome_wait changed=true compares the whole element, not a fixed prefix: a log
+// panel that appends at the bottom, or a paragraph that rewrites its middle, must
+// still look different. A 32-bit FNV-1a over the text keeps the poll payload at
+// one short string; above 100000 characters it hashes the two ends instead, so a
+// huge element cannot stall the page's main thread every 250 ms.
+export const TEXT_DIGEST_JS = 'const t = String(el.innerText ?? el.textContent ?? ""); const seen = t.length > 100000 ? t.slice(0, 50000) + t.slice(-50000) : t; let h = 2166136261; for (let i = 0; i < seen.length; i += 1) { h ^= seen.charCodeAt(i); h = Math.imul(h, 16777619); } const digest = t.length + ":" + (h >>> 0).toString(36);';
+const TEXT_FN = `function() { const el = this; ${TEXT_DIGEST_JS} return { connected: el.isConnected, digest, preview: t.slice(0, 500) }; }`;
 const VISIBLE_FN = `function() {
   if (!this.isConnected) return false;
   const r = this.getBoundingClientRect();
@@ -326,10 +394,13 @@ export class BrowserController {
     if (method === 'Network.requestWillBeSent') {
       state.networkRequests.set(params.requestId, params.request?.url ?? '');
       state.networkInFlight = state.networkRequests.size;
-      // A redirect reuses the requestId, so update the existing entry instead of listing it twice.
-      const record = { requestId: params.requestId, method: clip(params.request?.method, 16), url: safeUrl(params.request?.url ?? ''), status: null, type: params.type ?? '', mimeType: '', failed: false, errorText: '', at: Date.now() };
+      const sent = redactHeaders(params.request?.headers);
+      const record = { requestId: params.requestId, method: clip(params.request?.method, 16), url: safeUrl(params.request?.url ?? ''), status: null, type: params.type ?? '', mimeType: '', failed: false, errorText: '', at: Date.now(), requestHeaders: sent?.values, requestHeadersTruncated: sent?.truncated };
       const existing = state.requests.find(item => item.requestId === params.requestId);
-      if (existing) Object.assign(existing, record);
+      // A redirect reuses the requestId: keep the original start time so the
+      // reported duration covers the whole chain, but take the final request's
+      // method and headers.
+      if (existing) Object.assign(existing, { ...record, at: existing.at });
       else {
         state.requests.push(record);
         if (state.requests.length > 200) state.requests.shift();
@@ -337,11 +408,24 @@ export class BrowserController {
     }
     if (method === 'Network.responseReceived') {
       const request = state.requests.find(item => item.requestId === params.requestId);
-      if (request) { request.status = params.response?.status ?? null; request.type = params.type ?? request.type; request.mimeType = clip(params.response?.mimeType, 200); request.responseAt = Date.now(); }
+      if (request) {
+        request.status = params.response?.status ?? null;
+        request.type = params.type ?? request.type;
+        request.mimeType = clip(params.response?.mimeType, 200);
+        request.responseAt = Date.now();
+        request.ttfbMs = request.responseAt - request.at;
+        const received = redactHeaders(params.response?.headers);
+        request.responseHeaders = received?.values;
+        request.responseHeadersTruncated = received?.truncated;
+      }
     }
     if (method === 'Network.loadingFailed') {
       const request = state.requests.find(item => item.requestId === params.requestId);
-      if (request) { request.failed = true; request.errorText = clip(params.errorText, 300); }
+      if (request) { request.failed = true; request.errorText = clip(params.errorText, 300); request.durationMs = Date.now() - request.at; }
+    }
+    if (method === 'Network.loadingFinished') {
+      const request = state.requests.find(item => item.requestId === params.requestId);
+      if (request) request.durationMs = Date.now() - request.at;
     }
     if (method === 'Network.loadingFinished' || method === 'Network.loadingFailed') { state.networkRequests.delete(params.requestId); state.networkInFlight = state.networkRequests.size; }
     if (method === 'Page.loadEventFired' && state.loadResolve) { const resolve = state.loadResolve; state.loadResolve = null; resolve(true); }
@@ -980,6 +1064,22 @@ export class BrowserController {
     };
   }
 
+  // Text snapshot used by chrome_wait's changed=true; null when nothing matches,
+  // so a selector that never appears is reported instead of waiting silently.
+  async text(tabId, args, signal, cdp, objectId) {
+    if (objectId) {
+      const result = await cdp('Runtime.callFunctionOn', { objectId, returnByValue: true, functionDeclaration: TEXT_FN });
+      if (result.exceptionDetails) return null;
+      return result.result?.value ?? null;
+    }
+    const result = await cdp('Runtime.evaluate', {
+      returnByValue: true,
+      expression: `(() => { ${DEEP_SELECTOR_HELPER} const el = queryDeep(document, ${JSON.stringify(args.selector)}); if (!el) return null; ${TEXT_DIGEST_JS} return { connected: true, digest, preview: t.slice(0, 500) }; })()`,
+    });
+    if (result.exceptionDetails) throw new Error(`WAIT_CHANGED_ERROR: ${clip(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text, 2000)}`);
+    return result.result?.value ?? null;
+  }
+
   // One condition evaluation shared by chrome_wait and chrome_assert.
   async condition(tabId, args, signal, cdp, objectId) {
     if (args.urlContains) {
@@ -1557,6 +1657,8 @@ export class BrowserController {
       return { tabId, type: dialog.type, accepted: args.accept };
     }
     if (action === 'wait') {
+      if (args.changed && args.gone) throw new Error('WAIT_CONDITION: changed and gone cannot be combined');
+      if (args.changed && !args.selector && !args.ref) throw new Error('WAIT_CONDITION: changed needs selector or ref to know what to watch');
       const conditions = [args.ref, args.selector, args.text, args.urlContains, args.predicate, args.networkIdle ? 'network' : undefined].filter(value => value !== undefined);
       if (conditions.length !== 1) throw new Error('WAIT_CONDITION: give exactly one of ref, selector, text, urlContains, predicate or networkIdle');
       const timeout = args.timeoutMs ?? 5000;
@@ -1564,20 +1666,71 @@ export class BrowserController {
       const deadline = started + timeout;
       const gone = Boolean(args.gone);
       const state = this.attached.get(tabId);
+      const timeoutError = () => new Error(`WAIT_TIMEOUT: ${timeout}ms (inFlight=${state?.networkInFlight}, quiet=${Date.now() - (state?.lastNetworkActivity ?? 0)}, urls=${[...(state?.networkRequests?.values() ?? [])].join(',')})`);
       let objectId;
       try {
         if (args.ref) {
           try { objectId = await this.element(tabId, args.ref, signal); }
           catch (error) {
-            if (gone && /STALE_ELEMENT/.test(error.message)) return { tabId, waitedMs: 0, gone: true };
+            if ((gone || args.changed) && /STALE_ELEMENT/.test(error.message)) {
+              if (args.changed) throw new Error('WAIT_CHANGED_SOURCE_MISSING: the ref is no longer attached to the page');
+              return { tabId, waitedMs: 0, gone: true };
+            }
             throw error;
+          }
+        }
+        if (args.changed) {
+          // "changed" compares against a snapshot taken when the call arrives, so
+          // a page that is merely slow looks the same as one that never updates.
+          const before = await this.text(tabId, args, signal, cdp, objectId);
+          if (!before) throw new Error('WAIT_CHANGED_SOURCE_MISSING: nothing matched when chrome_wait was called; wait for the element with chrome_wait first');
+          while (true) {
+            signal.throwIfAborted();
+            const after = await this.text(tabId, args, signal, cdp, objectId);
+            if (after && after.connected === false) {
+              // A detached node keeps answering callFunctionOn with its old text, and
+              // DOM.resolveNode hands that same node straight back, so element() cannot
+              // follow a re-render. Only a unique role+name in the accessibility tree
+              // can find the node that replaced this one.
+              const saved = state?.refs.get(args.ref);
+              await this.command(tabId, 'Runtime.releaseObject', { objectId }, AbortSignal.timeout(1000)).catch(() => {});
+              objectId = undefined;
+              const rebound = await this.healRef(tabId, args.ref, saved ?? {}, signal).catch(error => {
+                if (/^STALE_ELEMENT/.test(error.message)) return null;
+                throw error;
+              });
+              if (!rebound) throw new Error('WAIT_CHANGED_SOURCE_MISSING: the page replaced this element and it could not be re-bound; pass a selector instead of a ref');
+              objectId = rebound;
+              const fresh = await this.text(tabId, args, signal, cdp, objectId);
+              if (!fresh || fresh.connected === false) throw new Error('WAIT_CHANGED_SOURCE_MISSING: the page replaced this element and the replacement is already detached; pass a selector instead of a ref');
+              // A replacement with the same text is not a change: keep watching it,
+              // with the same deadline check and pause as an ordinary poll so a page
+              // that re-renders on every poll cannot spin here past timeoutMs.
+              if (fresh.digest === before.digest) {
+                if (Date.now() >= deadline) throw timeoutError();
+                await sleep(Math.min(250, deadline - Date.now()), signal);
+                continue;
+              }
+              return {
+                tabId, waitedMs: Date.now() - started, changed: true, before: before.preview, after: fresh.preview,
+                changeNote: 'The page replaced the element, so after comes from the new node.',
+              };
+            }
+            if (after && after.digest !== before.digest) {
+              return {
+                tabId, waitedMs: Date.now() - started, changed: true, before: before.preview, after: after.preview,
+                ...(after.preview === before.preview ? { changeNote: 'The text changed outside the returned preview; read the element with chrome_content to see it.' } : {}),
+              };
+            }
+            if (Date.now() >= deadline) throw timeoutError();
+            await sleep(Math.min(250, deadline - Date.now()), signal);
           }
         }
         while (true) {
           signal.throwIfAborted();
           const matched = await this.condition(tabId, args, signal, cdp, objectId);
           if (matched !== gone) return { tabId, waitedMs: Date.now() - started, gone };
-          if (Date.now() >= deadline) throw new Error(`WAIT_TIMEOUT: ${timeout}ms (inFlight=${state?.networkInFlight}, quiet=${Date.now() - (state?.lastNetworkActivity ?? 0)}, urls=${[...(state?.networkRequests?.values() ?? [])].join(',')})`);
+          if (Date.now() >= deadline) throw timeoutError();
           await sleep(Math.min(250, deadline - Date.now()), signal);
         }
       } finally {
@@ -1827,6 +1980,25 @@ export class BrowserController {
       const serialized = JSON.stringify(result.result.value ?? result.result.description ?? null);
       return serialized.length > 100000 ? { truncated: true, preview: serialized.slice(0, 100000) } : { value: JSON.parse(serialized), type: result.result.type };
     }
+    if (action === 'cdp') {
+      const method = String(args.method ?? '');
+      const reason = blockedCdpMethod(method);
+      if (reason) throw new Error(`CDP_METHOD_BLOCKED: ${method} is not available — ${reason}`);
+      let result;
+      try {
+        result = await cdp(method, args.params ?? {});
+      } catch (error) {
+        // A dispatch that timed out may still have reached the page; saying
+        // otherwise would make a caller retry a click that already happened.
+        if (CDP_INPUT_METHOD.test(method) && /^CHROME_TIMEOUT/.test(error.message)) error.failure = { code: 'CHROME_TIMEOUT', actionSent: true };
+        throw error;
+      }
+      // Raw results can be arbitrarily large (a full accessibility tree, a heap
+      // snapshot); keep the call from blowing the bridge message limit.
+      const serialized = JSON.stringify(result ?? null);
+      if (serialized.length > 100000) return { tabId, method, truncated: true, result: serialized.slice(0, 100000) };
+      return { tabId, method, result: result ?? null };
+    }
     if (action === 'mock') {
       if (args.clear) return this.setMocks(tabId, [], signal);
       const rules = (args.rules ?? []).slice(0, 20).map(rule => ({
@@ -1873,12 +2045,27 @@ export class BrowserController {
       if (args.requestId) {
         const request = state.requests.find(item => item.requestId === args.requestId);
         if (!request) throw new Error('REQUEST_NOT_FOUND: only the latest 200 requests are kept; list them again');
+        // Headers come from the recorded event, so this needs no live call and
+        // still works after Chrome evicts the body.
+        if (args.headers) {
+          return {
+            tabId, requestId: request.requestId, url: request.url, status: request.status, mimeType: request.mimeType || null,
+            ...timings(request),
+            requestHeaders: request.requestHeaders ?? {},
+            responseHeaders: request.responseHeaders ?? {},
+            ...(request.requestHeadersTruncated || request.responseHeadersTruncated ? { headersTruncated: true } : {}),
+            headersNote: 'Credential header values are redacted; referer is reduced to origin and path.',
+          };
+        }
         let body;
         try { body = await cdp('Network.getResponseBody', { requestId: args.requestId }); }
         catch (error) { throw new Error(`NETWORK_BODY_UNAVAILABLE: ${clip(error.message, 300)}`); }
         const raw = String(body?.body ?? '');
         const base64Encoded = Boolean(body?.base64Encoded);
-        const base = { tabId, requestId: request.requestId, url: request.url, status: request.status, mimeType: request.mimeType || null, base64Encoded, bytes: base64Encoded ? Math.floor(raw.length * 3 / 4) : raw.length };
+        const base = {
+          tabId, requestId: request.requestId, url: request.url, status: request.status, mimeType: request.mimeType || null, base64Encoded, bytes: base64Encoded ? Math.floor(raw.length * 3 / 4) : raw.length,
+          ...timings(request),
+        };
         const textual = !request.mimeType || /^(text\/|application\/(json|javascript|xml|x-www-form-urlencoded|graphql)|image\/svg)/.test(request.mimeType);
         if (!textual) return { ...base, binary: true, note: 'Response body is not text; only metadata is returned.' };
         let text = raw;
@@ -1894,8 +2081,8 @@ export class BrowserController {
         .filter(item => args.status === undefined || item.status === args.status)
         .filter(item => !args.method || String(item.method ?? '').toUpperCase() === String(args.method).toUpperCase())
         .slice(-limit)
-        .map(item => ({ requestId: item.requestId, method: item.method, url: item.url, status: item.status, type: item.type, failed: item.failed, ...(item.errorText ? { error: item.errorText } : {}) }));
-      return { tabId, requests, total: state.requests.length, note: 'URLs omit query strings. Use requestId to read one response body; bodies are kept only while the tab stays claimed.' };
+        .map(item => ({ requestId: item.requestId, method: item.method, url: item.url, status: item.status, type: item.type, failed: item.failed, ...timings(item), ...(item.errorText ? { error: item.errorText } : {}) }));
+      return { tabId, requests, total: state.requests.length, note: 'URLs omit query strings. Use requestId with headers=true to read the request and response headers, or without it to read the body; records are kept only while the tab stays claimed.' };
     }
     if (action === 'logs') {
       const state = this.attached.get(tabId);
