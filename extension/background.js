@@ -4,7 +4,7 @@ import { TabLeases } from './leases.js';
 import { PORT, MAX_MESSAGE, CAPABILITIES, MESSAGE_UNREAD_MAX, validateArgs } from './protocol.js';
 import { classifyPairingCode } from './pairing-code.js';
 import { DEFAULT_HOST, bridgeUrl, normalizeServerHost } from './host.js';
-import { classifyFailure } from './failures.js';
+import { classifyFailure, needsInputLock } from './failures.js';
 import { TAB_REFERENCE_MENU_ID, copyTabReference, createTabReferenceMenu } from './tab-reference.js';
 
 // One Chrome extension can drive several harnesses at once. Each connection
@@ -35,11 +35,11 @@ const portIntents = new Map();
 const forgottenPorts = new Set();
 let restoring;
 
-// These actions make their tab the current tab of its window, and Chrome only
-// delivers synthesized input to the current tab. Queue them across tabs so two
-// commands cannot switch the same window underneath each other. They do not
-// touch window focus, so the user keeps typing in whichever app is in front.
-const inputActions = new Set(['activate', 'cleanup', 'close', 'click', 'fill', 'key', 'hover', 'select', 'upload', 'drag', 'scroll_to', 'scroll']);
+// needsInputLock decides what queues here: the actions that make their tab the
+// current tab of its window (Chrome only delivers synthesized input to the
+// current tab), plus the raw CDP methods that can dispatch Input.* events or
+// answer a dialog. They do not touch window focus, so the user keeps typing in
+// whichever app is in front. A read-only chrome_cdp call stays out of the queue.
 const inputQueue = [];
 let inputBusy = false;
 function acquireInput(signal) {
@@ -923,7 +923,9 @@ async function handleCommand(client, message) {
   let openedTabId;
   let cleanupFailed = false;
   try {
-    if (inputActions.has(action)) {
+    // Raw CDP takes the lock only when it can dispatch input or answer a dialog;
+    // a read-only method must not sit behind a click for its whole deadline.
+    if (needsInputLock(action, args)) {
       try { await applyMode(); }
       catch (error) { lastError = error.message; }
       releaseInput = await acquireInput(cancellation.signal);

@@ -1,0 +1,67 @@
+name: Old Chrome smoke
+
+# Guards the floor that extension/manifest.json declares through
+# minimum_chrome_version: an API added in a later Chrome can kill the service
+# worker at startup on older browsers, which the evergreen-Chrome smoke job
+# cannot catch. Not on pull requests on purpose — the download is ~150 MB, so
+# this runs on demand and on the tag that starts a release.
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'release-v*'
+
+permissions:
+  contents: read
+
+env:
+  # The only place the floor lives; keep it <= the manifest's
+  # minimum_chrome_version.
+  OLD_CHROME_VERSION: 120.0.6099.109
+
+jobs:
+  smoke:
+    # 22.04 ships the library names Chrome 120 was built against and predates the
+    # AppArmor restriction on unprivileged user namespaces that later Ubuntu
+    # images apply to downloaded browsers.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Download Chrome for Testing ${{ env.OLD_CHROME_VERSION }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o /tmp/chrome-for-testing.zip \
+            "https://storage.googleapis.com/chrome-for-testing-public/${OLD_CHROME_VERSION}/linux64/chrome-linux64.zip"
+          unzip -q /tmp/chrome-for-testing.zip -d /tmp/chrome-for-testing
+
+      - name: Install the runtime libraries Chrome 120 expects
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libnss3 libdrm2 libgbm1 libxcomposite1 libxdamage1 libxfixes3 \
+            libxkbcommon0 libxrandr2 libpango-1.0-0 libcairo2 libcups2 \
+            libatk1.0-0 libatk-bridge2.0-0 libasound2
+
+      - name: Check the binary resolves every library
+        run: |
+          missing=$(ldd /tmp/chrome-for-testing/chrome-linux64/chrome | awk '/not found/ { print $1 }')
+          if [ -n "$missing" ]; then
+            echo "Chrome 120 is missing libraries: $missing"
+            exit 1
+          fi
+          /tmp/chrome-for-testing/chrome-linux64/chrome --version
+
+      - name: Load the unpacked extension in Chrome ${{ env.OLD_CHROME_VERSION }}
+        env:
+          CHROME_BIN: /tmp/chrome-for-testing/chrome-linux64/chrome
+        run: node scripts/smoke-extension.mjs

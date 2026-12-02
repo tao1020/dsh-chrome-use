@@ -20,7 +20,7 @@ dsh-chrome-use 用于让你配置的 DeepSeek Harness 操作本机 Chrome。扩�
 
 配对信息保存在 Chrome 扩展存储，以及 Harness 所在机器的 `~/.dsh/dsh-chrome-use/pairing.json`。使用自定义端口或自动选择到非 18791 端口时，配对信息在 `~/.dsh/dsh-chrome-use/port-<端口>/pairing.json`；上次成功端口记录在 `~/.dsh/dsh-chrome-use/port.json`。截图保存在 `~/.dsh/dsh-chrome-use/screenshots/`，导出文件在 `~/.dsh/dsh-chrome-use/exports/`；这两个目录不随端口变化，需要你自行删除。Harness 可能保存会话历史。
 
-网页快照不直接返回控件的 `value` 字段，但页面中的可见文字仍会返回。截图可能包含可见的私人内容，`chrome_evaluate` 也可以读取页面数据。网络日志只记录方法、URL、状态和类型，不采集请求头、Cookie、请求体或响应体；`chrome_network` 只在明确按 `requestId` 请求时读取一条响应体，不同步保存到磁盘，标签页释放后不再保留。URL 会去除查询参数和片段。控制台文字仍可能包含网站输出的敏感信息。截图默认只保存到本机；传 `inline=true` 时图片会进入 Harness 会话，并可能发送给模型提供方。
+网页快照不直接返回控件的 `value` 字段，但页面中的可见文字仍会返回。截图可能包含可见的私人内容，`chrome_evaluate` 也可以读取页面数据。网络日志记录方法、URL、状态、类型和耗时，并保留请求头与响应头；名字里带 `token`、`secret`、`passw`、`api-key`、`credential`、`session`、`cookie`、`jwt`、`bearer`、`signature`、`authorization` 的头部，值在记录时就被换成 `[redacted]`（按名字子串匹配，站点自造的 `X-Access-Token`、`X-CSRFToken` 这类也覆盖），`referer` 只留来源和路径。请求体不采集。`chrome_network` 只在明确按 `requestId` 请求时返回一条响应体，头部也只在 `headers=true` 时返回；这些都不同步保存到磁盘，标签页释放后不再保留。URL 会去除查询参数和片段。控制台文字仍可能包含网站输出的敏感信息。`chrome_cdp` 是原始协议通道，不受上面这些摘要限制：它可以读取请求体、修改页面状态，也会拒绝会破坏会话或你已保存数据的做法（关闭标签页、暂停执行、禁用域、清站点数据、写 Cookie、在标签页释放后继续注入脚本）。它跑到的每个方法都是你自己发起的调试步骤。截图默认只保存到本机；传 `inline=true` 时图片会进入 Harness 会话，并可能发送给模型提供方。
 
 ## 停止使用
 

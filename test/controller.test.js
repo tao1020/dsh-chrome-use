@@ -413,6 +413,78 @@ test('networkIdle forgets requests that belong to the previous document', async 
   assert.ok(quiet.waitedMs < 2000);
 });
 
+test('network records redacted headers and timings without storing the query string', async () => {
+  const { controller, listeners } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  listeners.event({ tabId: 7 }, 'Network.requestWillBeSent', {
+    requestId: 'r9', type: 'Fetch',
+    request: { method: 'POST', url: 'https://example.com/api?token=leak', headers: { Authorization: 'Bearer secret', Referer: 'https://example.com/page?q=1', 'Content-Type': 'application/json' } },
+  });
+  listeners.event({ tabId: 7 }, 'Network.responseReceived', {
+    requestId: 'r9', type: 'Fetch',
+    response: { status: 201, mimeType: 'application/json', headers: { 'Set-Cookie': 'sid=abc', 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } },
+  });
+  listeners.event({ tabId: 7 }, 'Network.loadingFinished', { requestId: 'r9' });
+
+  const list = await controller.execute('network', { tabId: 7 });
+  assert.equal(list.requests[0].url, 'https://example.com/api');
+  assert.equal(list.requests[0].status, 201);
+  assert.ok(Number.isFinite(list.requests[0].ttfbMs));
+  assert.ok(Number.isFinite(list.requests[0].durationMs));
+  assert.equal(list.requests[0].requestHeaders, undefined);
+
+  const detail = await controller.execute('network', { tabId: 7, requestId: 'r9', headers: true });
+  assert.equal(detail.requestHeaders.authorization, '[redacted]');
+  assert.equal(detail.requestHeaders.referer, 'https://example.com/page');
+  assert.equal(detail.requestHeaders['content-type'], 'application/json');
+  assert.equal(detail.responseHeaders['set-cookie'], '[redacted]');
+  assert.equal(detail.responseHeaders['access-control-allow-origin'], '*');
+  assert.equal(detail.text, undefined);
+});
+
+test('header redaction covers credential names it was never told about', async () => {
+  const { controller, listeners } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  listeners.event({ tabId: 7 }, 'Network.requestWillBeSent', {
+    requestId: 'r1', request: {
+      method: 'GET', url: 'https://example.com/api',
+      headers: {
+        'X-Access-Token': 'leak-1', 'X-CSRFToken': 'leak-2', 'X-Session-Token': 'leak-3',
+        'X-Client-Secret': 'leak-4', 'X-Amz-Credential': 'leak-5', 'Authorization': 'leak-6',
+        'X-Request-Id': 'keep-me', 'Content-Type': 'application/json',
+      },
+    },
+  });
+  const detail = await controller.execute('network', { tabId: 7, requestId: 'r1', headers: true });
+  for (const name of ['x-access-token', 'x-csrftoken', 'x-session-token', 'x-client-secret', 'x-amz-credential', 'authorization']) {
+    assert.equal(detail.requestHeaders[name], '[redacted]', `${name} leaked`);
+  }
+  assert.equal(detail.requestHeaders['x-request-id'], 'keep-me');
+  assert.equal(detail.requestHeaders['content-type'], 'application/json');
+});
+
+test('a request with more headers than the cap says so instead of dropping them silently', async () => {
+  const { controller, listeners } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const headers = {};
+  for (let i = 0; i < 45; i += 1) headers[`x-h${i}`] = 'v';
+  listeners.event({ tabId: 7 }, 'Network.requestWillBeSent', { requestId: 'r1', request: { method: 'GET', url: 'https://example.com/', headers } });
+  const detail = await controller.execute('network', { tabId: 7, requestId: 'r1', headers: true });
+  assert.equal(detail.headersTruncated, true);
+  assert.equal(Object.keys(detail.requestHeaders).length, 40);
+});
+
+test('a redirect keeps one entry, the final request headers and the original start time', async () => {
+  const { controller, listeners } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  listeners.event({ tabId: 7 }, 'Network.requestWillBeSent', { requestId: 'r2', request: { method: 'GET', url: 'https://example.com/old', headers: { Authorization: 'a' } } });
+  listeners.event({ tabId: 7 }, 'Network.requestWillBeSent', { requestId: 'r2', request: { method: 'GET', url: 'https://example.com/new', headers: { Authorization: 'b' } } });
+  const list = await controller.execute('network', { tabId: 7 });
+  assert.deepEqual(list.requests.map(r => r.url), ['https://example.com/new']);
+  const detail = await controller.execute('network', { tabId: 7, requestId: 'r2', headers: true });
+  assert.equal(detail.requestHeaders.authorization, '[redacted]');
+});
+
 test('select sets the option through the page and reports its label', async () => {
   const { controller } = fixture();
   await controller.execute('claim', { tabId: 7 });
@@ -455,6 +527,139 @@ test('wait requires exactly one condition and returns as soon as it is visible',
   const result = await controller.execute('wait', { tabId: 7, selector: '#ready', timeoutMs: 1000 });
   assert.equal(result.gone, false);
   assert.ok(result.waitedMs >= 0);
+});
+
+test('the text digest notices a same-length change in the middle', async () => {
+  const { TEXT_DIGEST_JS } = await import('../extension/controller.js');
+  const digestOf = text => new Function('el', `${TEXT_DIGEST_JS} return digest;`)({ innerText: text, isConnected: true });
+  const padded = middle => `${'x'.repeat(300)}${middle}${'y'.repeat(300)}`;
+  // Sampling only the two ends, the way the first cut did, misses this change.
+  assert.notEqual(digestOf(padded('AAA')), digestOf(padded('BBB')));
+  assert.equal(digestOf(padded('AAA')), digestOf(padded('AAA')));
+});
+
+test('wait changed returns as soon as the watched text differs', async () => {
+  const { controller, api } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const seen = ['Loading', 'Loading', 'Done'];
+  let index = 0;
+  api.debugger.sendCommand = async (target, method) => (method === 'Runtime.evaluate' ? { result: { value: { digest: seen[Math.min(index++, seen.length - 1)], preview: seen[Math.max(0, index - 1)] } } } : {});
+  const result = await controller.execute('wait', { tabId: 7, selector: '#status', changed: true, timeoutMs: 3000 });
+  assert.equal(result.changed, true);
+  assert.equal(result.before, 'Loading');
+  assert.equal(result.after, 'Done');
+  assert.equal(result.changeNote, undefined);
+});
+
+test('wait changed keeps watching a replacement that carries the same text', async () => {
+  const { controller, api } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  const base = api.debugger.sendCommand;
+  let originalCalls = 0;
+  let freshCalls = 0;
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === 'Runtime.callFunctionOn' && String(params.functionDeclaration).includes('innerText')) {
+      if (params.objectId === 'remote-2') {
+        freshCalls += 1;
+        // The node that replaced the old one starts with the same text.
+        return { result: { value: freshCalls === 1 ? { connected: true, digest: 'old', preview: 'old' } : { connected: true, digest: 'new', preview: 'new' } } };
+      }
+      originalCalls += 1;
+      return { result: { value: originalCalls === 1 ? { connected: true, digest: 'old', preview: 'old' } : { connected: false, digest: 'old', preview: 'old' } } };
+    }
+    return base(target, method, params);
+  };
+  controller.element = async () => 'remote-1';
+  controller.healRef = async () => 'remote-2';
+  const result = await controller.execute('wait', { tabId: 7, ref: snapshot.elements[0].ref, changed: true, timeoutMs: 3000 });
+  assert.equal(result.changed, true);
+  assert.equal(result.after, 'new');
+  // The text really changed on the new node, so this is not the rebind shortcut.
+  assert.equal(result.changeNote, undefined);
+  assert.ok(freshCalls >= 2);
+});
+
+test('wait changed reports the text carried by the replacement node', async () => {
+  const { controller, api } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  const base = api.debugger.sendCommand;
+  let calls = 0;
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === 'Runtime.callFunctionOn' && String(params.functionDeclaration).includes('innerText')) {
+      if (params.objectId === 'remote-2') return { result: { value: { connected: true, digest: 'new', preview: 'new' } } };
+      calls += 1;
+      return { result: { value: calls === 1 ? { connected: true, digest: 'old', preview: 'old' } : { connected: false, digest: 'old', preview: 'old' } } };
+    }
+    return base(target, method, params);
+  };
+  controller.element = async () => 'remote-1';
+  controller.healRef = async () => 'remote-2';
+  const result = await controller.execute('wait', { tabId: 7, ref: snapshot.elements[0].ref, changed: true, timeoutMs: 3000 });
+  assert.equal(result.changed, true);
+  assert.equal(result.after, 'new');
+  assert.match(result.changeNote, /replaced the element/);
+});
+
+test('wait changed says why it gave up when the replaced ref cannot be re-bound', async () => {
+  const { controller, api } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  const base = api.debugger.sendCommand;
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === 'Runtime.callFunctionOn') return { result: { value: { connected: false, digest: 'gone', preview: 'gone' } } };
+    return base(target, method, params);
+  };
+  controller.element = async () => 'remote-1';
+  controller.healRef = async () => null;
+  await assert.rejects(
+    () => controller.execute('wait', { tabId: 7, ref: snapshot.elements[0].ref, changed: true, timeoutMs: 3000 }),
+    error => /WAIT_CHANGED_SOURCE_MISSING/.test(error.message) && /pass a selector/.test(error.message),
+  );
+});
+
+test('wait changed reports a change that happened past the visible preview', async () => {
+  const { controller, api } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const head = 'log line\n'.repeat(200);
+  const seen = [
+    { digest: `${head.length}:${head}`, preview: head.slice(0, 500) },
+    { digest: `${head.length + 4}:${head}`, preview: head.slice(0, 500) },
+  ];
+  let index = 0;
+  api.debugger.sendCommand = async (target, method) => (method === 'Runtime.evaluate' ? { result: { value: seen[Math.min(index++, seen.length - 1)] } } : {});
+  const result = await controller.execute('wait', { tabId: 7, selector: '#log', changed: true, timeoutMs: 3000 });
+  assert.equal(result.changed, true);
+  assert.equal(result.before, result.after);
+  assert.match(result.changeNote, /outside the returned preview/);
+});
+
+test('wait changed rejects a missing watch target and a contradictory gone', async () => {
+  const { controller, api } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  await assert.rejects(controller.execute('wait', { tabId: 7, changed: true, text: 'Ready' }), /WAIT_CONDITION: changed needs selector or ref/);
+  await assert.rejects(controller.execute('wait', { tabId: 7, changed: true, gone: true, selector: '#a' }), /WAIT_CONDITION: changed and gone/);
+  api.debugger.sendCommand = async (target, method) => (method === 'Runtime.evaluate' ? { result: { value: null } } : {});
+  await assert.rejects(controller.execute('wait', { tabId: 7, selector: '#missing', changed: true, timeoutMs: 500 }), /WAIT_CHANGED_SOURCE_MISSING/);
+});
+
+test('wait changed compares the ref text through callFunctionOn', async () => {
+  const { controller, api } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  const seen = ['a', 'b'];
+  let index = 0;
+  const base = api.debugger.sendCommand;
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === 'Runtime.callFunctionOn' && String(params.functionDeclaration).includes('innerText')) {
+      const value = seen[Math.min(index++, seen.length - 1)];
+      return { result: { value: { digest: value, preview: value } } };
+    }
+    return base(target, method, params);
+  };
+  const result = await controller.execute('wait', { tabId: 7, ref: snapshot.elements[0].ref, changed: true, timeoutMs: 3000 });
+  assert.deepEqual([result.changed, result.before, result.after], [true, 'a', 'b']);
 });
 
 test('upload sends the checked file paths to the file input', async () => {
@@ -982,6 +1187,29 @@ test('evaluate awaits a promise result instead of returning an empty object', as
   assert.equal(params.returnByValue, true);
 });
 
+test('cdp refuses methods that would break the session and passes the rest through', async () => {
+  const { controller, calls } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const blocked = [
+    'Target.closeTarget', 'Browser.close', 'Debugger.enable', 'Network.disable', 'Emulation.setDeviceMetricsOverride', 'Fetch.enable',
+    'Network.setCookies', 'Network.clearBrowserCookies', 'Page.crash', 'Page.addScriptToEvaluateOnNewDocument', 'Storage.clearDataForOrigin',
+  ];
+  for (const method of blocked) await assert.rejects(controller.execute('cdp', { tabId: 7, method }), /CDP_METHOD_BLOCKED/, method);
+  assert.equal(calls.filter(([method]) => method === 'Browser.close').length, 0);
+  const result = await controller.execute('cdp', { tabId: 7, method: 'DOM.getBoxModel', params: { backendNodeId: 42 } });
+  assert.deepEqual(result, { tabId: 7, method: 'DOM.getBoxModel', result: {} });
+  assert.deepEqual(calls.find(([method]) => method === 'DOM.getBoxModel'), ['DOM.getBoxModel', { backendNodeId: 42 }]);
+});
+
+test('cdp truncates a result that would exceed the bridge message limit', async () => {
+  const { controller } = fixture({ 'DOM.getDocument': () => ({ root: { nodeValue: 'x'.repeat(200000) } }) });
+  await controller.execute('claim', { tabId: 7 });
+  const result = await controller.execute('cdp', { tabId: 7, method: 'DOM.getDocument' });
+  assert.equal(result.truncated, true);
+  assert.equal(typeof result.result, 'string');
+  assert.ok(result.result.length <= 100000);
+});
+
 test('a failed attach names the tab and keeps the Chrome reason', async () => {
   const { controller, api } = fixture();
   api.debugger.attach = async () => { throw new Error('Cannot access a chrome-extension:// URL of different extension'); };
@@ -1227,6 +1455,8 @@ test('the click point is translated from a same-origin frame into top-level coor
     elementFromPoint: () => null,
     documentElement: { append(target) { target.appended = true; } },
     createElement: () => marker,
+    // The arrow is looked up before creating one so repeat clicks reuse it.
+    getElementById: () => null,
   };
   const style = { visibility: 'visible', display: 'block', opacity: '1', paddingLeft: '0px', paddingTop: '0px' };
   const topWindow = { getComputedStyle: () => style };
