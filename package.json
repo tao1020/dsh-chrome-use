@@ -1,6 +1,6 @@
 {
   "name": "dsh-chrome-use",
-  "version": "0.20.0",
+  "version": "0.20.1",
   "description": "Control Google Chrome tabs from DeepSeek Harness.",
   "type": "module",
   "main": "./src/index.js",
@@ -47,7 +47,8 @@
     "build:client": "node scripts/build-client.mjs",
     "prepack": "npm run build:client",
     "smoke": "node scripts/smoke-extension.mjs",
-    "publish:store": "node scripts/publish-store.mjs"
+    "publish:store": "node scripts/publish-store.mjs",
+    "check:store": "node scripts/store-version.mjs"
   },
   "dependencies": {
     "ws": "8.22.0"
@@ -60,5 +61,8 @@
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org"
+  },
+  "devDependencies": {
+    "undici": "^6.29.1"
   }
 }

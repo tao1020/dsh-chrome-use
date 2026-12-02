@@ -40,6 +40,8 @@ dsh plugin --profile desktop add dsh-chrome-use
 
 **https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc**
 
+装好后先做一步自检：打开 `chrome://extensions`，找到 dsh-chrome-use，确认**这张卡片没有红色的“错误”按钮**，并核对**版本号**与弹窗底部显示的一致。扩展后台脚本没启动时，弹窗会在点“连接”后直接说明“扩展后台脚本没有启动”，按提示禁用再启用即可。
+
 ### 3. 配对连接
 
 在 Harness 设置 → dsh-chrome-use 点“生成配对码”；在 Chrome 工具栏打开 dsh-chrome-use 扩展，粘贴 8 位配对码（可能含字母，已包含端口，不用手填），点“连接”。也可以在对话里说：“请用 chrome_pair 连接浏览器。”
@@ -174,6 +176,8 @@ dsh plugin --profile desktop add dsh-chrome-use
 The extension lives in the Chrome Web Store. Open the link below and click "Add to Chrome":
 
 **https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc**
+
+Then check it once: open `chrome://extensions`, find dsh-chrome-use, and make sure **the card has no red "Errors" button** and that its **version matches the one at the bottom of the popup**. If the background script does not start, the popup now says so when you click "Connect"; disable and re-enable the extension as it tells you.
 
 ### 3. Pair
 
