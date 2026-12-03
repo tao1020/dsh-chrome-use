@@ -35,12 +35,24 @@ export function compareVersions(a, b) {
   return 0;
 }
 
-// Releases between two versions: a patch counts once, a minor bump counts 100
-// and a major bump 10000, so a skipped release is never mistaken for a smaller
-// one. Counting only minor and patch turned 0.20.x -> 1.0.0 into -2001, which
-// read as "store is ahead" and skipped the check on a major release.
+// Releases between two versions when only the two numbers are known: a major
+// bump counts 1000, a minor bump 1, and patches within one minor 1 each. A minor
+// bump used to count 100, so 0.20.1 -> 0.21.0 read as 99 releases behind and
+// failed the check on exactly the case it exists for: a fresh minor in review.
 export function lagFrom(store, latest) {
-  return (latest[2] - store[2]) + (latest[1] - store[1]) * 100 + (latest[0] - store[0]) * 10000;
+  if (latest[0] !== store[0]) return (latest[0] - store[0]) * 1000;
+  if (latest[1] !== store[1]) return latest[1] - store[1];
+  return latest[2] - store[2];
+}
+
+// With npm's full version list, count the releases published after the one the
+// store serves: that is what the threshold is about, and it stays right when a
+// release skips several patches or numbers a minor bump without a release.
+export function versionsAfter(published, store) {
+  return (published ?? []).filter(version => {
+    const parts = parseVersion(version);
+    return parts !== null && compareVersions(parts, store) > 0;
+  }).length;
 }
 
 // The update service names the CRX after the extension id and the deployed
@@ -63,7 +75,7 @@ export function parseMaxLag(raw) {
   return { maxLag: 1, invalid: trimmed };
 }
 
-export function evaluate({ latest, store, maxLag }) {
+export function evaluate({ latest, store, maxLag, published }) {
   const latestParts = parseVersion(latest);
   const storeParts = parseVersion(store);
   if (!latestParts || !storeParts) return { status: 'error', message: `unparseable version: npm ${latest}, store ${store}` };
@@ -71,12 +83,14 @@ export function evaluate({ latest, store, maxLag }) {
   const order = compareVersions(storeParts, latestParts);
   if (order > 0) return { status: 'ahead', message: `store ${store} is ahead of npm latest ${latest}; publish npm first` };
   if (order === 0) return { status: 'ok', message: `store and npm are both ${latest}` };
-  const lag = lagFrom(storeParts, latestParts);
+  const lag = Array.isArray(published) ? versionsAfter(published, storeParts) : lagFrom(storeParts, latestParts);
   if (lag > maxLag) return { status: 'reviewing', message: `store ${store} is ${lag} release(s) behind npm latest ${latest} (allowed ${maxLag}); the submission is probably still in review or the store upload was never run` };
   return { status: 'ok', message: `store is ${lag} release(s) behind npm latest ${latest}, within the allowed ${maxLag}` };
 }
 
-export async function npmLatest() {
+// The registry answers the whole packument anyway, so read the published list
+// from it: it is what turns "how far behind" into a count of real releases.
+export async function npmReleases() {
   let response;
   try {
     response = await fetch('https://registry.npmjs.org/dsh-chrome-use', { signal: AbortSignal.timeout(TIMEOUT_MS) });
@@ -86,9 +100,9 @@ export async function npmLatest() {
   }
   if (!response.ok) throw new Error(`registry.npmjs.org answered ${response.status}`);
   const body = await response.json();
-  const version = body['dist-tags']?.latest;
-  if (!version) throw new Error('registry.npmjs.org returned no dist-tags.latest');
-  return version;
+  const latest = body['dist-tags']?.latest;
+  if (!latest) throw new Error('registry.npmjs.org returned no dist-tags.latest');
+  return { latest, published: Object.keys(body.versions ?? {}) };
 }
 
 // Ask the update service the way a browser does, then read the version out of
@@ -180,11 +194,12 @@ if (isMain) {
       process.exit(0);
     }
     await useProxyFromEnvironment();
-    const [latest, store, local] = await Promise.all([npmLatest(), storeVersion(), localVersion()]);
+    const [releases, store, local] = await Promise.all([npmReleases(), storeVersion(), localVersion()]);
+    const { latest, published } = releases;
     console.log(`npm latest ${latest} · store deployed ${store} · local ${local}`);
     const { maxLag, invalid } = parseMaxLag(process.env.DSH_CHROME_USE_STORE_MAX_LAG);
     if (invalid !== null) console.error(`check-store-version: DSH_CHROME_USE_STORE_MAX_LAG=${JSON.stringify(invalid)} is not a non-negative integer; using ${maxLag}`);
-    const result = evaluate({ latest, store, maxLag });
+    const result = evaluate({ latest, store, maxLag, published });
     if (result.status === 'ok') console.log(result.message);
     else {
       console.error(result.message);
