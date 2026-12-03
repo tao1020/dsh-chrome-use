@@ -1,0 +1,34 @@
+name: Action chain integration
+
+# The smoke workflow only proves that the extension installs and its service
+# worker starts. This one drives claim -> fill -> click -> wait -> assert
+# against a real headless Chrome, so a fill that rich-text editors ignore (or a
+# React-controlled input that quietly reverts) fails here instead of in a bug
+# report. It uses no secrets: the fixture server is local and offline.
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts
+      - name: Find Chrome
+        # Branded Google Chrome ignores --load-extension from 137 on, and the
+        # runner image ships google-chrome-stable; the script switches to the
+        # DevTools Extensions domain for those versions itself.
+        run: |
+          CHROME_BIN="$(command -v google-chrome-stable || command -v google-chrome || command -v chromium)"
+          test -n "$CHROME_BIN"
+          echo "CHROME_BIN=$CHROME_BIN" >> "$GITHUB_ENV"
+      - run: node scripts/integration.mjs

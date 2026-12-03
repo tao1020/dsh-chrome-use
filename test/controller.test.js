@@ -36,6 +36,11 @@ function fixture(overrides = {}) {
         if (method === 'Runtime.callFunctionOn') {
           if (params.functionDeclaration.includes('HTMLSelectElement')) return { result: { value: { value: 'b', label: 'B' } } };
           if (params.functionDeclaration.includes('window.scrollX')) return { result: { value: { x: 10, y: 20, top: 120, left: 30, width: 100, height: 50, pageHeight: 3000 } } };
+          // fill reads the value back; report that a typed text stuck.
+          if (params.functionDeclaration.includes('JSON.stringify({ value:')) {
+            const typed = calls.some(([name]) => name === 'Input.insertText');
+            return { result: { value: JSON.stringify({ value: typed ? 'typed' : '', type: 'text' }) } };
+          }
           return { result: { value: params.functionDeclaration.includes('getBoundingClientRect') ? { x: 20, y: 30, tag: 'INPUT', type: 'text' } : true } };
         }
         if (method === 'Runtime.evaluate') return { result: { value: true } };
@@ -1139,6 +1144,10 @@ test('wait accepts a page predicate and reports a broken expression', async () =
 test('fill types into contenteditable elements', async () => {
   const { controller, calls } = fixture({ 'Runtime.callFunctionOn': params => {
     if (params.functionDeclaration.includes('getBoundingClientRect')) return { result: { value: { x: 5, y: 6, tag: 'DIV', readOnly: false, editable: true } } };
+    if (params.functionDeclaration.includes('JSON.stringify({ value:')) {
+      const typed = calls.some(([method]) => method === 'Input.insertText');
+      return { result: { value: JSON.stringify({ value: typed ? 'rich text' : '', type: '' }) } };
+    }
     return { result: { value: true } };
   } });
   await controller.execute('claim', { tabId: 7 });
@@ -1147,6 +1156,72 @@ test('fill types into contenteditable elements', async () => {
   assert.ok(calls.some(([method, params]) => method === 'Input.insertText' && params.text === 'rich text'));
   const select = calls.find(([method, params]) => method === 'Runtime.callFunctionOn' && params.functionDeclaration.includes('selectNodeContents'));
   assert.ok(select, 'contenteditable selection uses a Range');
+});
+
+test('fill reports INPUT_SYNTHETIC_REJECTED when the editor drops both the keystroke and the paste', async () => {
+  const { controller, calls } = fixture({ 'Runtime.callFunctionOn': params => {
+    if (params.functionDeclaration.includes('getBoundingClientRect')) return { result: { value: { x: 5, y: 6, tag: 'DIV', readOnly: false, editable: true } } };
+    // The editor re-renders from its own model, so the text never sticks.
+    if (params.functionDeclaration.includes('JSON.stringify({ value:')) return { result: { value: JSON.stringify({ value: '', type: '' }) } };
+    return { result: { value: true } };
+  } });
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  await assert.rejects(controller.execute('fill', { tabId: 7, ref: snapshot.elements[0].ref, text: 'hello' }), /INPUT_SYNTHETIC_REJECTED/);
+  assert.ok(calls.some(([method, params]) => method === 'Runtime.callFunctionOn' && params.functionDeclaration.includes('execCommand')), 'the paste fallback is attempted before giving up');
+});
+
+test('fill fails when a field that already held text drops the keystroke', async () => {
+  const { controller } = fixture({ 'Runtime.callFunctionOn': params => {
+    if (params.functionDeclaration.includes('getBoundingClientRect')) return { result: { value: { x: 5, y: 6, tag: 'INPUT', type: 'text', readOnly: false, editable: false } } };
+    // The value never changes, so a "non-empty therefore typed" check would pass.
+    if (params.functionDeclaration.includes('JSON.stringify({ value:')) return { result: { value: JSON.stringify({ value: 'already here', type: 'text' }) } };
+    return { result: { value: true } };
+  } });
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  await assert.rejects(controller.execute('fill', { tabId: 7, ref: snapshot.elements[0].ref, text: 'new text' }), /INPUT_SYNTHETIC_REJECTED/);
+});
+
+test('fill accepts whitespace-only text when the browser inserted it', async () => {
+  const { controller, calls } = fixture({ 'Runtime.callFunctionOn': params => {
+    if (params.functionDeclaration.includes('getBoundingClientRect')) return { result: { value: { x: 5, y: 6, tag: 'INPUT', type: 'text', readOnly: false, editable: false } } };
+    if (params.functionDeclaration.includes('JSON.stringify({ value:')) {
+      const typed = calls.some(([method]) => method === 'Input.insertText');
+      return { result: { value: JSON.stringify({ value: typed ? '   ' : '', type: 'text' }) } };
+    }
+    return { result: { value: true } };
+  } });
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  await controller.execute('fill', { tabId: 7, ref: snapshot.elements[0].ref, text: '   ' });
+  assert.ok(calls.some(([method, params]) => method === 'Input.insertText' && params.text === '   '));
+});
+
+test('a date input is filled through the native setter instead of typing', async () => {
+  const { controller, calls } = fixture({ 'Runtime.callFunctionOn': params => {
+    if (params.functionDeclaration.includes('getBoundingClientRect')) return { result: { value: { x: 5, y: 6, tag: 'INPUT', type: 'date', readOnly: false, editable: false } } };
+    if (params.functionDeclaration.includes('JSON.stringify({ value:')) return { result: { value: JSON.stringify({ value: '2000-01-01', type: 'date' }) } };
+    if (params.functionDeclaration.includes('descriptor.set.call')) return { result: { value: '2026-12-03' } };
+    return { result: { value: true } };
+  } });
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  await controller.execute('fill', { tabId: 7, ref: snapshot.elements[0].ref, text: '2026-12-03' });
+  assert.ok(!calls.some(([method]) => method === 'Input.insertText'), 'a date input cannot take typing');
+  assert.ok(calls.some(([method, params]) => method === 'Runtime.callFunctionOn' && params.functionDeclaration.includes('descriptor.set.call') && params.functionDeclaration.includes('2026-12-03')));
+});
+
+test('a date input that rejects the value says so instead of pretending to type', async () => {
+  const { controller } = fixture({ 'Runtime.callFunctionOn': params => {
+    if (params.functionDeclaration.includes('getBoundingClientRect')) return { result: { value: { x: 5, y: 6, tag: 'INPUT', type: 'date', readOnly: false, editable: false } } };
+    if (params.functionDeclaration.includes('JSON.stringify({ value:')) return { result: { value: JSON.stringify({ value: '', type: 'date' }) } };
+    if (params.functionDeclaration.includes('descriptor.set.call')) return { result: { value: '' } };
+    return { result: { value: true } };
+  } });
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  await assert.rejects(controller.execute('fill', { tabId: 7, ref: snapshot.elements[0].ref, text: '03/12/2026' }), /INPUT_VALUE_REJECTED/);
 });
 
 test('downloads lists recent items and can wait for one to settle', async () => {
@@ -1193,6 +1268,7 @@ test('cdp refuses methods that would break the session and passes the rest throu
   const blocked = [
     'Target.closeTarget', 'Browser.close', 'Debugger.enable', 'Network.disable', 'Emulation.setDeviceMetricsOverride', 'Fetch.enable',
     'Network.setCookies', 'Network.clearBrowserCookies', 'Page.crash', 'Page.addScriptToEvaluateOnNewDocument', 'Storage.clearDataForOrigin',
+    'DOM.setAttributeValue', 'DOM.setOuterHTML', 'DOM.removeNode', 'DOM.setFileInputFiles', 'CSS.setStyleTexts', 'Page.setDocumentContent', 'Network.setExtraHTTPHeaders',
   ];
   for (const method of blocked) await assert.rejects(controller.execute('cdp', { tabId: 7, method }), /CDP_METHOD_BLOCKED/, method);
   assert.equal(calls.filter(([method]) => method === 'Browser.close').length, 0);
@@ -1595,6 +1671,8 @@ test('storage defaults to cookies for the tab origin and refuses another origin'
   const listed = await controller.execute('storage', { tabId: 7 });
   assert.equal(listed.kind, 'cookies');
   assert.equal(listed.cookies[0].name, 'sid');
+  assert.equal(listed.cookies[0].value, '[redacted]');
+  assert.equal(listed.valuesRedacted, true);
   await assert.rejects(controller.execute('storage', { tabId: 7, kind: 'cookies', url: 'https://evil.test/' }), /tab origin/);
 });
 
@@ -1604,9 +1682,13 @@ test('storage reads localStorage and sessionStorage without writing', async () =
   });
   await controller.execute('claim', { tabId: 7 });
   const local = await controller.execute('storage', { tabId: 7, kind: 'local' });
-  assert.deepEqual(local.entries, { theme: 'dark', token: 'abc' });
+  assert.deepEqual(local.entries, { theme: '[redacted]', token: '[redacted]' });
+  assert.equal(local.valuesRedacted, true);
   assert.equal(local.total, 2);
-  assert.match(local.note, /untrusted/);
+  assert.match(local.note, /redacted/);
+  const revealed = await controller.execute('storage', { tabId: 7, kind: 'local', includeValues: true });
+  assert.deepEqual(revealed.entries, { theme: 'dark', token: 'abc' });
+  assert.equal(revealed.valuesRedacted, false);
   const evaluate = calls.find(([method]) => method === 'Runtime.evaluate');
   assert.match(evaluate[1].expression, /localStorage/);
   assert.doesNotMatch(evaluate[1].expression, /setItem|removeItem|clear\(/);
@@ -1692,6 +1774,77 @@ test('a subframe control that changes role between snapshot and click is refused
   const snapshot = await controller.execute('snapshot', { tabId: 7 });
   const framed = snapshot.elements.find(entry => entry.frame);
   await assert.rejects(controller.execute('click', { tabId: 7, ref: framed.ref }), /STALE_ELEMENT/);
+});
+
+test('a subframe fill types through the browser instead of assigning the value', async () => {
+  const sent = [];
+  const built = fixture({
+    'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main', url: 'http://127.0.0.1:9101/' }, childFrames: [{ frame: { id: 'child', url: 'http://127.0.0.1:9102/inner' } }] } }),
+    'Page.createIsolatedWorld': () => ({ executionContextId: 7 }),
+    'Runtime.evaluate': params => {
+      sent.push(params);
+      const expression = String(params.expression);
+      if (expression.includes('document.visibilityState')) return { result: { value: 'visible' } };
+      if (expression.includes('window.__dshFillToken =')) return { result: { value: JSON.stringify({ before: '', type: 'text', token: 't1' }) } };
+      if (expression.includes('window.__dshFillToken !==')) return { result: { value: 'typed' } };
+      if (expression.includes('selectNodeContents')) return { result: { value: 'OK' } };
+      if (expression.includes('const label =')) return { result: { value: JSON.stringify({ label: 'Rich', role: 'button' }) } };
+      return frameWorld(['Rich'])(params);
+    },
+  });
+  const { controller, calls } = built;
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  const framed = snapshot.elements.find(entry => entry.name === 'Rich');
+  await controller.execute('fill', { tabId: 7, ref: framed.ref, text: 'typed' });
+  assert.ok(calls.some(([method, params]) => method === 'Input.insertText' && params.text === 'typed'), 'the frame fill types through the browser');
+  assert.ok(calls.some(([method]) => method === 'Page.bringToFront'), 'the frame is revealed before typing');
+  assert.ok(!sent.some(params => /\.textContent\s*=|node\.value\s*=/.test(String(params.expression))), 'the frame fill never assigns textContent or value');
+  assert.ok(!calls.some(([method, params]) => method === 'Runtime.evaluate' && params.expression.includes('execCommand')), 'no paste fallback when the text stuck');
+});
+
+test('a subframe fill of a date input uses the native setter', async () => {
+  const built = fixture({
+    'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main', url: 'http://127.0.0.1:9101/' }, childFrames: [{ frame: { id: 'child', url: 'http://127.0.0.1:9102/inner' } }] } }),
+    'Page.createIsolatedWorld': () => ({ executionContextId: 7 }),
+    'Runtime.evaluate': params => {
+      const expression = String(params.expression);
+      if (expression.includes('window.__dshFillToken =')) return { result: { value: JSON.stringify({ before: '2000-01-01', type: 'date', token: 't1' }) } };
+      if (expression.includes('descriptor.set.call')) return { result: { value: '2026-12-03' } };
+      if (expression.includes('const label =')) return { result: { value: JSON.stringify({ label: 'Due', role: 'button' }) } };
+      if (expression.includes('selectNodeContents')) return { result: { value: 'OK' } };
+      return frameWorld(['Due'])(params);
+    },
+  });
+  const { controller, calls } = built;
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  const framed = snapshot.elements.find(entry => entry.name === 'Due');
+  await controller.execute('fill', { tabId: 7, ref: framed.ref, text: '2026-12-03' });
+  assert.ok(!calls.some(([method]) => method === 'Input.insertText'), 'a date field cannot be typed into');
+  assert.ok(calls.some(([method, params]) => method === 'Runtime.evaluate' && params.expression.includes('descriptor.set.call')));
+});
+
+test('a subframe that navigates mid-fill reports a stale ref, not a rejected keystroke', async () => {
+  const built = fixture({
+    'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main', url: 'http://127.0.0.1:9101/' }, childFrames: [{ frame: { id: 'child', url: 'http://127.0.0.1:9102/inner' } }] } }),
+    'Page.createIsolatedWorld': () => ({ executionContextId: 7 }),
+    'Runtime.evaluate': params => {
+      const expression = String(params.expression);
+      if (expression.includes('document.visibilityState')) return { result: { value: 'visible' } };
+      if (expression.includes('window.__dshFillToken =')) return { result: { value: JSON.stringify({ before: '', type: 'text', token: 't1' }) } };
+      // The rebuilt document has no token, which is what a navigation looks like.
+      if (expression.includes('__dshFillToken')) return { result: { value: null } };
+      if (expression.includes('selectNodeContents')) return { result: { value: 'OK' } };
+      if (expression.includes('const label =')) return { result: { value: JSON.stringify({ label: 'Rich', role: 'button' }) } };
+      return frameWorld(['Rich'])(params);
+    },
+  });
+  const { controller } = built;
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  const framed = snapshot.elements.find(entry => entry.name === 'Rich');
+  await assert.rejects(controller.execute('fill', { tabId: 7, ref: framed.ref, text: 'typed' }), /STALE_ELEMENT/);
 });
 
 test('a mock body that cannot be encoded is refused before interception starts', async () => {
