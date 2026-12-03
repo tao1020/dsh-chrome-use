@@ -111,6 +111,12 @@ function connect(url) {
       else waiter.resolve(message.result);
     };
     socket.onerror = fail;
+    // A target that goes away must reject its waiters instead of leaving the
+    // call pending forever, which would only surface as a job timeout.
+    socket.onclose = () => {
+      for (const waiter of pending.values()) waiter.reject(new Error('the debugger target closed'));
+      pending.clear();
+    };
     socket.onopen = () => done({
       send: (method, params = {}) => new Promise((res, rej) => {
         const id = ++nextId;
@@ -230,13 +236,28 @@ try {
 
   // The service worker is only used to verify the extension and to own the
   // tabs; import() is not available to it, so the controller lives in a page.
+  // Chrome may hand back a context that the worker has already replaced, and
+  // that context answers "chrome is not defined" until the new one is live.
+  // Retry those, but report a real page error at once.
   const workerEval = async expression => {
-    const answer = await worker.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
-    if (answer.exceptionDetails) {
+    let lastError = null;
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      let answer;
+      try {
+        answer = await worker.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+      } catch (error) {
+        lastError = new Error(`service worker evaluation failed: ${error.message}`);
+        await sleep(250);
+        continue;
+      }
+      if (!answer.exceptionDetails) return answer.result?.value;
       const description = answer.exceptionDetails.exception?.description ?? answer.exceptionDetails.text ?? 'evaluate failed';
-      throw new Error(`service worker evaluation failed: ${String(description).split('\n')[0]}`);
+      const firstLine = String(description).split('\n')[0];
+      lastError = new Error(`service worker evaluation failed: ${firstLine}`);
+      if (!/chrome is not defined|Cannot find context|Execution context was destroyed|Target closed/i.test(firstLine)) throw lastError;
+      await sleep(250);
     }
-    return answer.result?.value;
+    throw lastError ?? new Error('service worker evaluation failed');
   };
 
   const reportedVersion = await workerEval('chrome.runtime.getManifest().version');
