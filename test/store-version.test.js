@@ -6,11 +6,12 @@ import {
   compareVersions,
   evaluate,
   lagFrom,
-  npmLatest,
+  npmReleases,
   parseMaxLag,
   parseVersion,
   storeVersion,
   versionFromCrxUrl,
+  versionsAfter,
 } from '../scripts/store-version.mjs';
 
 // Windows needs the file-system path here: URL#pathname keeps the leading slash
@@ -57,7 +58,8 @@ test('evaluate reports a lagging store as reviewing rather than a silent pass', 
   const result = evaluate({ latest: '0.20.2', store: '0.20.0', maxLag: 1 });
   assert.equal(result.status, 'reviewing');
   assert.match(result.message, /0\.20\.0 is 2 release/);
-  assert.equal(evaluate({ latest: '0.21.0', store: '0.20.0', maxLag: 1 }).status, 'reviewing');
+  // A minor bump is one release; the old 100-per-minor encoding read this as 99.
+  assert.equal(evaluate({ latest: '0.21.0', store: '0.20.0', maxLag: 1 }).status, 'ok');
 });
 
 test('evaluate fails when the store is ahead of npm', () => {
@@ -91,10 +93,28 @@ test('evaluate refuses a maxLag that is not a non-negative integer', () => {
 
 test('lagFrom counts patch, minor and major releases between the two versions', () => {
   assert.equal(lagFrom([0, 20, 0], [0, 20, 2]), 2);
-  assert.equal(lagFrom([0, 19, 0], [0, 20, 0]), 100);
+  assert.equal(lagFrom([0, 19, 0], [0, 20, 0]), 1);
   assert.equal(lagFrom([0, 20, 0], [0, 20, 0]), 0);
   // Counting only minor and patch made this negative, which reads as "ahead".
   assert.ok(lagFrom([0, 20, 1], [1, 0, 0]) > 1);
+});
+
+test('versionsAfter counts the releases published after the one the store serves', () => {
+  const published = ['0.19.0', '0.20.0', '0.20.1', '0.21.0', '0.21.0-beta.1', 'not-a-version'];
+  assert.equal(versionsAfter(published, [0, 20, 1]), 1);
+  assert.equal(versionsAfter(published, [0, 19, 0]), 3);
+  assert.equal(versionsAfter(published, [0, 21, 0]), 0);
+  assert.equal(versionsAfter(undefined, [0, 21, 0]), 0);
+});
+
+test('evaluate counts real releases when npm publishes a minor bump', () => {
+  const published = ['0.19.0', '0.20.0', '0.20.1', '0.21.0'];
+  // The 0.21.0 submission is in review: one release behind is expected.
+  const reviewing = evaluate({ latest: '0.21.0', store: '0.20.1', maxLag: 1, published });
+  assert.equal(reviewing.status, 'ok');
+  assert.match(reviewing.message, /1 release/);
+  // Two unpublished releases really are a stale store.
+  assert.equal(evaluate({ latest: '0.21.1', store: '0.20.1', maxLag: 1, published: [...published, '0.21.1'] }).status, 'reviewing');
 });
 
 test('a major release on npm cannot pass while the store is still on 0.x', () => {
@@ -117,14 +137,14 @@ function withFetch(responder, run) {
 const redirectTo = location => ({ status: 302, ok: false, headers: new Map([['location', location]]), text: async () => '' });
 const body = (status, text) => ({ status, ok: status === 200, headers: new Map(), text: async () => text });
 
-test('npmLatest reads dist-tags.latest and reports the step it failed in', async () => {
+test('npmReleases reads dist-tags.latest and the published list, and reports the step it failed in', async () => {
   await withFetch(
-    () => ({ status: 200, ok: true, json: async () => ({ 'dist-tags': { latest: '0.20.1' } }) }),
-    async () => assert.equal(await npmLatest(), '0.20.1'),
+    () => ({ status: 200, ok: true, json: async () => ({ 'dist-tags': { latest: '0.20.1' }, versions: { '0.20.0': {}, '0.20.1': {} } }) }),
+    async () => assert.deepEqual(await npmReleases(), { latest: '0.20.1', published: ['0.20.0', '0.20.1'] }),
   );
   await withFetch(
     () => ({ status: 503, ok: false }),
-    async () => await assert.rejects(npmLatest(), /answered 503/),
+    async () => await assert.rejects(npmReleases(), /answered 503/),
   );
   await withFetch(
     () => {
@@ -133,7 +153,7 @@ test('npmLatest reads dist-tags.latest and reports the step it failed in', async
       throw error;
     },
     async () => {
-      const error = await npmLatest().catch(caught => caught);
+      const error = await npmReleases().catch(caught => caught);
       assert.equal(error.step, 'npm', 'the failing step must be identifiable');
       assert.equal(error.cause.code, 'UND_ERR_CONNECT_TIMEOUT');
     },

@@ -1,11 +1,17 @@
 # 更新日志
 
+## [未发布]
+
+### 修复
+
+- `npm run check:store` 把跨小版本的发布算成 99 个版本落后：旧算法按「小版本 ×100」编码，于 0.20.1 在商店、0.21.0 在审时误报失败。现在从 registry 的版本列表里数真实发布数，`lagFrom` 也改成「主版本 ×1000、小版本 1、同小版本内每个补丁 1」。0.20.1 → 0.21.0 现在是「落后 1 个版本，在允许范围内」。
+
 ## [0.21.0] - 2026-12-02
 
 ### 新增
 
 - 新增 `chrome_cdp`：直接发送一条 Chrome DevTools Protocol 方法，用于工具没有封装的调试场景（`DOM.getBoxModel`、`Network.getResponseBody` 等），最多返回 100000 字符。会破坏会话或你已保存数据的方法一律拒绝并返回 `CDP_METHOD_BLOCKED`：`Target.*`、`Browser.*`、`Debugger.*`、`HeapProfiler.*`、任何 `*.disable`、`Fetch.*`（`chrome_mock` 独占）、`Emulation` 与 `Network` 的视口/UA/网络覆盖（改用 `chrome_emulate`）、`Page.crash`、`Page.add/removeScriptToEvaluateOnNewDocument`、`Storage.*`、`Network` 的写 Cookie 方法。它不是只读通道：能读请求体，也能改页面状态。只有会注入输入或处理对话框的方法（`Input.*`、`Page.handleJavaScriptDialog` 等）才和点击共用全局输入锁，只读调用不再排在点击后面等一整个超时。
-- `chrome_wait` 新增 `changed=true`：以调用那一刻的文字为基线，等内容变化就返回 `before` 和 `after`。适合「提交表单后等结果」「列表重新渲染后等新内容」，不用再猜具体会变成什么文字。必须配 `selector` 或 `ref`，且不能和 `gone` 同时用。比较覆盖整个元素而不只是开头一段（长度加首尾各 240 字符的摘要），所以日志面板在底部追加内容也算变化；返回的 `before`/`after` 各只取前 500 字符，变化落在更后面时会额外给 `changeNote` 说明。用 `ref` 时若页面把节点换掉（列表重新渲染），会跟到新节点并说明 `after` 来自新元素，而不是拿着已脱离文档的旧节点一直等到超时；新节点也找不到时报 `WAIT_CHANGED_SOURCE_MISSING` 并建议改用 `selector`。
+- `chrome_wait` 新增 `changed=true`：以调用那一刻的文字为基线，等内容变化就返回 `before` 和 `after`。适合「提交表单后等结果」「列表重新渲染后等新内容」，不用再猜具体会变成什么文字。必须配 `selector` 或 `ref`，且不能和 `gone` 同时用。比较覆盖整个元素而不只是开头一段（整段文字的 32 位摘要，超过 100000 字符才退回首尾各 50000），所以日志面板在底部追加内容、或同长度的中段改动都算变化；返回的 `before`/`after` 各只取前 500 字符，变化落在更后面时会额外给 `changeNote` 说明。用 `ref` 时若页面把节点换掉（列表重新渲染），会跟到新节点并说明 `after` 来自新元素，而不是拿着已脱离文档的旧节点一直等到超时；新节点也找不到时报 `WAIT_CHANGED_SOURCE_MISSING` 并建议改用 `selector`。
 - `chrome_network` 新增请求头与响应头：按 `requestId` 加 `headers=true` 读取，名字里带 `token`、`secret`、`passw`、`api-key`、`credential`、`session`、`cookie`、`jwt`、`bearer`、`signature`、`authorization` 的头部，值在记录阶段就替换成 `[redacted]`（按名字子串匹配，站点自造的 `X-Access-Token`、`X-CSRFToken` 这类也覆盖），`referer` 只保留来源和路径；头部超过 40 个时返回 `headersTruncated: true` 而不是静默丢弃。列表新增 `ttfbMs`（到响应头）与 `durationMs`（到响应体结束）两个耗时字段，它们是扩展收到事件时测的，不是 Chrome 内部时间。
 
 ### 变更

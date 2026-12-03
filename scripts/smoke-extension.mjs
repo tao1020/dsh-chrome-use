@@ -108,7 +108,11 @@ function stderrTail() {
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function browserSocket() {
-  const deadline = Date.now() + 20000;
+  // A shared runner can take far longer than a laptop to open the endpoint: one
+  // run lost this race by 4 ms at 20 s, so wait long enough for a slow start
+  // while still failing on a real hang instead of blocking the job.
+  const started = Date.now();
+  const deadline = started + 60000;
   while (Date.now() < deadline) {
     if (exited) {
       throw new Error(`Chrome exited before opening a debugger endpoint (code ${exited.code}, signal ${exited.signal})${stderrTail()}`);
@@ -121,7 +125,7 @@ async function browserSocket() {
     }
     await sleep(200);
   }
-  throw new Error(`Chrome did not expose a debugger endpoint on port ${port}${stderrTail()}`);
+  throw new Error(`Chrome did not expose a debugger endpoint on port ${port} after ${Date.now() - started}ms${stderrTail()}`);
 }
 
 function connect(url) {
