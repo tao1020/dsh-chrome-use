@@ -139,8 +139,8 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
-| 0.22.0 | 2026-12-03 | `chrome_fill` 对富文本编辑器与受控输入框改为真实输入并回读确认；`chrome_storage` 默认脱敏、按 `includeValues=true` 返回明文；`chrome_cdp` 拒绝清单补充直接改页面的方法。权限清单不变。 | 待上传商店 |
-| 0.21.0 | 2026-12-03 | 新增 `chrome_cdp` 原始协议通道（带禁止清单）、`chrome_wait changed=true`、`chrome_network headers=true` 与耗时字段。权限清单不变。 | 已提交审核（2026-12-03，`submitted for review`） |
+| 0.22.0 | 2026-12-03 | `chrome_fill` 对富文本编辑器与受控输入框改为真实输入并回读确认；`chrome_storage` 默认脱敏、按 `includeValues=true` 返回明文；`chrome_cdp` 拒绝清单补充直接改页面的方法。权限清单不变。 | 已提交审核（2026-12-03，`submitted for review`） |
+| 0.21.0 | 2026-12-03 | 新增 `chrome_cdp` 原始协议通道（带禁止清单）、`chrome_wait changed=true`、`chrome_network headers=true` 与耗时字段。权限清单不变。 | Published（2026-12-03 审核通过） |
 | 0.20.1 | 2026-12-02 | 弹窗底部显示扩展版本号；Service Worker 未启动时明确提示「扩展后台脚本没有启动」并指向 `chrome://extensions`；README 增加安装后最小自检；新增 `npm run check:store` 校验 npm 与商店版本漂移。权限清单不变（#78）。 | Published |
 | 0.20.0 | 2026-11-30 | 空闲标签页自动关闭改为默认开启（显式存 `false` 才关）；标签页右键菜单创建失败时回退到 `page` 上下文，避免旧版 Chrome 直接崩掉后台脚本；插件启动时加载 bridgeOptions。权限清单不变。 | Published（商店从 0.20.0 起替代 0.19.0） |
 | 0.19.0 | 2026-11-29 | 快照分页（`region`/`maxElements`/`offset`）、失效 ref 自动重绑、`chrome_network` 过滤、`chrome_mock` 请求模拟、`chrome_storage` 只读存储查看、同站跨源 iframe 读取与点击、能力协商（`capabilities`/`missingCapabilities`）。权限清单不变。 | Superseded（在架 11-29 至 12-02，Chrome <148 会崩，#78） |
