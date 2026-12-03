@@ -1,10 +1,27 @@
 # 更新日志
 
-## [未发布]
+## [0.22.0] - 2026-12-03
+
+### 新增
+
+- `chrome_storage` 默认脱敏：Cookie、localStorage、sessionStorage 的值一律返回 `[redacted]`，只保留键名和 Cookie 的 domain/path/httpOnly/secure/有效期等元数据，足够判断「这个站点登录了没有」；确实需要值时传 `includeValues=true`，响应里的 `valuesRedacted` 表明当前是哪种模式。和网络请求头一样，值只在明确要求时才离开页面。
+- 新增动作链测试 `npm run integration`：在真实 Chrome 里加载扩展并跑 claim → fill → click → wait → assert，覆盖普通输入框、模拟 React 的受控输入框、模拟 ProseMirror/Lexical 的 contenteditable、日期输入框、会回滚输入的自锁字段，以及同源 iframe 里的填写；之前在 CI 上只验证「扩展装上了、后台起来了」。
+
+### 变更
+
+- `chrome_fill` 在子框架里改为真实输入：不再直接赋 `textContent`/`value` 再派 `input`/`change`，而是选中内容后由浏览器打字。contenteditable、React 受控输入框和 ProseMirror/Lexical 这类会从自己的模型重绘、丢弃程序化赋值的编辑器现在能填进去；主框架路径本来就走真实输入。
+- `chrome_fill` 填完回读一次，确认文字真的留住了：判定标准是「值相对填写前发生了变化」，字段原本就有内容、这次键入却被丢掉时也会报错；编辑器把它吞掉时先试 `execCommand('insertText')` 的粘贴路径，仍然丢就报 `INPUT_SYNTHETIC_REJECTED` 并提示先点进编辑区，而不是静默成功让下一步去猜。
+- 日期、时间、月、周、范围和颜色输入框改为走原生 value setter（它们不接受打字），写完立刻断言值符合格式，不符合报 `INPUT_VALUE_REJECTED`；主框架和子框架一致。
+- 子框架填写的探针和回读改用快照时记录的执行上下文：框架在填写中途导航会得到 `STALE_ELEMENT`，而不是被误判成「编辑器拒绝了输入」。
+- `chrome_cdp` 的拒绝清单补充会直接改页面的方法：`DOM.setAttributeValue`/`setOuterHTML`/`removeNode`/`setFileInputFiles` 等、`CSS.setStyleTexts` 等、`Page.setDocumentContent`、`Network.setExtraHTTPHeaders`。它们绕过页面自身状态，之后拿到的 ref 和内容会和页面对不上。
 
 ### 修复
 
 - `npm run check:store` 把跨小版本的发布算成 99 个版本落后：旧算法按「小版本 ×100」编码，于 0.20.1 在商店、0.21.0 在审时误报失败。现在从 registry 的版本列表里数真实发布数，`lagFrom` 也改成「主版本 ×1000、小版本 1、同小版本内每个补丁 1」。0.20.1 → 0.21.0 现在是「落后 1 个版本，在允许范围内」。
+
+### 发布
+
+- `npm run integration` 进 CI：每次 push/PR 都在真实 Chrome 里跑一遍动作链，不再只靠手工验收记录（`docs/test-results.md` 此前停在 0.1.1）。
 
 ## [0.21.0] - 2026-12-02
 

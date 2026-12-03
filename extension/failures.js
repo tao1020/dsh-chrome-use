@@ -64,6 +64,8 @@ const HINTS = {
   FRAME_UNSUPPORTED: { retry: 'inspect', hint: 'Cross-origin frames are not supported; ask the user to open that content in its own tab.' },
   PAGE_HIDDEN: { retry: 'user', hint: 'The Chrome window is minimized or covered, so synthetic input would be dropped; ask the user before calling chrome_activate.' },
   NOT_TEXT_INPUT: { retry: 'fix-page', hint: 'Use chrome_click or chrome_select for this control instead of chrome_fill.' },
+  INPUT_SYNTHETIC_REJECTED: { retry: 'fix-page', hint: 'The editor discarded both a real keystroke and a paste, so it only accepts input it originates itself; click into it first, then fill a single field at a time, or use chrome_cdp with Input.*.' },
+  INPUT_VALUE_REJECTED: { retry: 'fix-page', hint: 'Date, time, month, week, range and color inputs cannot be typed into and only take the format they declare (a date is YYYY-MM-DD); the field kept its old value, so pass the exact format or set it with a click on the page\'s own picker.' },
   NOT_SELECT: { retry: 'fix-page', hint: 'This is not a native select; click the option in a custom dropdown instead.' },
   OPTION_NOT_FOUND: { retry: 'fix-page', hint: 'The option does not exist; read the options in a fresh snapshot.' },
   NO_DIALOG: { retry: 'none', hint: 'No alert/confirm/prompt is open; snapshot reports a pending dialog when there is one.' },

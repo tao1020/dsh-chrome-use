@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>chrome_fill 本机测试页</title>
+<style>
+body{font:18px/1.6 system-ui;max-width:760px;margin:40px auto;padding:24px;color:#24324a}
+input,button{font:inherit;padding:8px;margin:6px 0}
+label{display:block;margin-top:12px}
+button{cursor:pointer}
+#rich{border:1px solid #9caec6;border-radius:6px;min-height:44px;padding:8px;margin:6px 0}
+#editors-result{background:#eaf2ff;padding:12px}
+</style></head>
+<body>
+<h1>chrome_fill 的三个输入目标</h1>
+<p>离线页面：受控输入框和富文本编辑器只接受可信输入事件，用来暴露“程序化赋值被忽略”的问题。</p>
+
+<section>
+<label for="plain">普通输入框</label>
+<input id="plain" aria-label="普通输入框" autocomplete="off">
+
+<label for="controlled">受控输入框（React 风格）</label>
+<input id="controlled" aria-label="受控输入框" autocomplete="off">
+<p id="controlled-out" data-trusted="" data-rejected="0">受控输入框：尚未输入</p>
+
+<label for="rich">富文本编辑器（ProseMirror 风格）</label>
+<div id="rich" role="textbox" aria-label="富文本编辑器" contenteditable="true" data-rejected="0">富文本初始内容</div>
+
+<label for="due">日期（只能通过原生 value 设置）</label>
+<input id="due" type="date" aria-label="日期">
+
+<label for="locked">锁定输入框（已填内容，修改会被还原）</label>
+<input id="locked" aria-label="锁定输入框" value="fixed" autocomplete="off">
+
+<button id="editors-submit">提交</button>
+<p id="editors-result">结果：尚未提交</p>
+</section>
+
+<script>
+const plain = document.querySelector('#plain');
+const controlled = document.querySelector('#controlled');
+const controlledOut = document.querySelector('#controlled-out');
+const rich = document.querySelector('#rich');
+const result = document.querySelector('#editors-result');
+
+// What the framework would submit. A DOM write the framework never accepted is
+// not in the model, which is exactly what a programmatic fill leaves behind.
+let controlledModel = '';
+let controlledRejected = 0;
+
+controlled.addEventListener('input', event => {
+  if (!event.isTrusted) {
+    // A value change with no trusted input event never reached the model, so a
+    // React-controlled field snaps back to what the model still holds.
+    controlled.value = controlledModel;
+    controlledRejected += 1;
+    controlledOut.dataset.rejected = String(controlledRejected);
+    return;
+  }
+  controlledModel = controlled.value;
+  controlledOut.textContent = '受控输入框：' + controlledModel;
+  controlledOut.dataset.trusted = controlledModel;
+});
+
+// The editor keeps its own document model and re-renders from it whenever an
+// edit did not come through a trusted input event, the way ProseMirror and
+// Lexical ignore direct DOM edits.
+let richModel = rich.textContent;
+let richRejected = 0;
+const renderRich = () => { rich.textContent = richModel; };
+
+rich.addEventListener('beforeinput', event => {
+  if (event.isTrusted) return;
+  richRejected += 1;
+  renderRich();
+});
+rich.addEventListener('input', event => {
+  if (!event.isTrusted) {
+    richRejected += 1;
+    rich.dataset.rejected = String(richRejected);
+    renderRich();
+    return;
+  }
+  richModel = rich.textContent;
+  rich.dataset.rejected = String(richRejected);
+});
+
+// A field whose model is fixed: any edit is reverted on the next input event,
+// the way a masked or server-validated field snaps back. A non-empty read-back
+// cannot tell this from success, which is why fill compares against the value
+// from before typing.
+const locked = document.querySelector('#locked');
+locked.addEventListener('input', () => { if (locked.value !== 'fixed') locked.value = 'fixed'; });
+
+document.querySelector('#editors-submit').onclick = () => {
+  // The delay makes the wait step observable instead of accidental: the result
+  // element is still unchanged when the click returns.
+  setTimeout(() => {
+    result.textContent = '结果：plain=' + plain.value + '|controlled=' + controlledModel + '|rich=' + richModel;
+    result.dataset.richRejected = String(richRejected);
+  }, 120);
+};
+</script></body></html>
