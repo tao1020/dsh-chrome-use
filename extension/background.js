@@ -35,11 +35,8 @@ const portIntents = new Map();
 const forgottenPorts = new Set();
 let restoring;
 
-// needsInputLock decides what queues here: the actions that make their tab the
-// current tab of its window (Chrome only delivers synthesized input to the
-// current tab), plus the raw CDP methods that can dispatch Input.* events or
-// answer a dialog. They do not touch window focus, so the user keeps typing in
-// whichever app is in front. A read-only chrome_cdp call stays out of the queue.
+// Trusted input shares Chrome's active tab. Hold this lock only around that
+// phase so DOM actions and reads can proceed on other leased tabs.
 const inputQueue = [];
 let inputBusy = false;
 function acquireInput(signal) {
@@ -65,11 +62,10 @@ function acquireInput(signal) {
   });
 }
 
-// Foreground mode is shared by every connection because it is a browser
-// behavior, not a per-harness preference.
+// This preference controls how trusted input reveals the target tab.
 async function applyMode() {
   const { foregroundMode } = await chrome.storage.local.get('foregroundMode');
-  controller.foregroundMode = foregroundMode !== false;
+  controller.foregroundMode = foregroundMode === true;
 }
 
 // Closing a tab discards its debugger state without an onDetach callback, so
@@ -922,17 +918,47 @@ async function handleCommand(client, message) {
   let releaseInput;
   let openedTabId;
   let cleanupFailed = false;
+  const started = performance.now();
+  const state = controller.attached.get(tabId);
+  const initialSwitches = state?.tabSwitches ?? 0;
+  const stats = {};
+  let inputQueueMs = 0;
+  const beginInput = async () => {
+    const queued = performance.now();
+    try { releaseInput = await acquireInput(cancellation.signal); }
+    finally { inputQueueMs += performance.now() - queued; }
+    try { await applyMode(); }
+    catch (error) { lastError = error.message; }
+  };
+  const options = {
+    stats,
+    async withInput(work) {
+      if (releaseInput) return work();
+      await beginInput();
+      try { return await work(); }
+      finally {
+        // Cancellation may leave native input in flight. Keep the lock
+        // until the outer cleanup settles that tab's debugger session.
+        if (!cancellation.signal.aborted && !controller.pendingCleanup.has(tabId)) {
+          releaseInput?.();
+          releaseInput = undefined;
+        }
+      }
+    },
+  };
+  if (action === 'open') {
+    options.onTabCreated = tabId => {
+      openedTabId = tabId;
+      const reserved = leases.reserve(tabId, client);
+      if (reserved) {
+        client.opened.add(tabId);
+        trackIdleTab(client.port, tabId);
+      }
+      return reserved;
+    };
+  }
   try {
-    // Raw CDP takes the lock only when it can dispatch input or answer a dialog;
-    // a read-only method must not sit behind a click for its whole deadline.
-    if (needsInputLock(action, args)) {
-      try { await applyMode(); }
-      catch (error) { lastError = error.message; }
-      releaseInput = await acquireInput(cancellation.signal);
-    }
-    const options = action === 'open'
-      ? { onTabCreated: tabId => { openedTabId = tabId; const reserved = leases.reserve(tabId, client); if (reserved) { client.opened.add(tabId); trackIdleTab(client.port, tabId); } return reserved; } }
-      : undefined;
+    if (needsInputLock(action, args)) await beginInput();
     const commandArgs = action === 'close' && args.force === undefined
       ? { ...args, force: await forceCloseBeforeUnload() }
       : args;
@@ -978,6 +1004,13 @@ async function handleCommand(client, message) {
     try { client.socket?.close(); } catch {}
     return;
   }
+  response.metrics = {
+    browserMs: Math.max(0, performance.now() - started - inputQueueMs),
+    inputQueueMs,
+    tabSwitches: (state?.tabSwitches ?? 0) - initialSwitches,
+    ...(stats.pageWaitMs === undefined && response.result?.waitedMs === undefined
+      ? {} : { pageWaitMs: stats.pageWaitMs ?? response.result.waitedMs }),
+  };
   sendResult(client, message, response);
 }
 

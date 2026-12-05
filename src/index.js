@@ -44,10 +44,12 @@ export function parseAllowedActions(value) {
 
 // DSH accepts a JSON Schema subset. Keep full bounds in the shared validator.
 export function harnessParameters(parameters) {
-  return { ...parameters, properties: Object.fromEntries(Object.entries(parameters.properties).map(([key, value]) => {
-    const { minimum, maximum, maxLength, allowEmpty, minItems, maxItems, items, ...supported } = value;
-    return [key, items ? { ...supported, items: { type: items.type ?? 'string' } } : supported];
-  })) };
+  const convert = ({ minimum, maximum, maxLength, allowEmpty, minItems, maxItems, items, properties, ...supported }) => ({
+    ...supported,
+    ...(items && { items: convert(items) }),
+    ...(properties && { properties: Object.fromEntries(Object.entries(properties).map(([key, value]) => [key, convert(value)])) }),
+  });
+  return convert(parameters);
 }
 
 export function extensionSetup() {
