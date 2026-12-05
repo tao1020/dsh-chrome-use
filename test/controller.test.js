@@ -65,6 +65,23 @@ function frameWorld(names, options = {}) {
   };
 }
 
+test('a batch that loses its renderer after dispatch reports possible partial input', async () => {
+  let dispatched = 0;
+  const { controller, calls } = fixture({
+    'Runtime.callFunctionOn': () => {
+      dispatched++;
+      throw new Error('Execution context was destroyed.');
+    },
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7, includeFrames: false });
+  await assert.rejects(controller.execute('fill_many', {
+    tabId: 7, mode: 'independent', fields: [{ ref: snapshot.elements[1].ref, text: 'fixture' }],
+  }), error => error.failure?.code === 'FORM_BATCH_FAILED' && error.failure.actionSent === true && error.failure.retry === 'inspect');
+  assert.equal(dispatched, 1);
+  assert.ok(calls.some(([method]) => method === 'Runtime.releaseObject'));
+});
+
 test('schemas reject unknown fields, invalid URL schemes and boundaries', () => {
   assert.equal(new Set(TOOLS.map(t => t.name)).size, TOOLS.length);
   for (const url of ['file:///etc/passwd', 'javascript:alert(1)', 'https://user:password@example.com']) assert.throws(() => validateArgs('chrome_open', { url, group: 'docs' }));
@@ -816,17 +833,18 @@ test('background mode makes the tab current without focusing its window and neve
   await assert.rejects(controller.execute('scroll', { tabId: 7, deltaY: 100 }), /TAB_CLOSED/);
   assert.ok(!calls.some(([method]) => method.startsWith('Input.')));
 });
-test('foreground mode raises the window instead of switching tabs in place', async () => {
+test('explicit foreground preference raises the window for trusted input', async () => {
   const { controller, calls } = fixture();
+  controller.foregroundMode = true;
   await controller.execute('claim', { tabId: 7 });
   const snapshot = await controller.execute('snapshot', { tabId: 7 });
   calls.length = 0;
-  await controller.execute('click', { tabId: 7, ref: snapshot.elements[0].ref });
-  assert.equal(calls[0][0], 'Page.bringToFront');
+  await controller.execute('click', { tabId: 7, ref: snapshot.elements[0].ref, mode: 'trusted' });
+  assert.ok(calls.some(([method]) => method === 'Page.bringToFront'));
   assert.ok(!calls.some(([method]) => method === 'tabs.update'));
   assert.ok(calls.some(([method]) => method === 'Input.dispatchMouseEvent'));
 });
-test('a hidden tab fails with PAGE_HIDDEN instead of clicking into nothing', async () => {
+test('a tab still hidden after both activation attempts fails without clicking', async () => {
   const { controller, calls } = fixture({
     'Runtime.evaluate': params => params.expression === 'document.visibilityState' ? { result: { value: 'hidden' } } : { result: { value: true } },
   });
@@ -836,7 +854,34 @@ test('a hidden tab fails with PAGE_HIDDEN instead of clicking into nothing', asy
   calls.length = 0;
   await assert.rejects(controller.execute('click', { tabId: 7, ref: snapshot.elements[0].ref }), /PAGE_HIDDEN/);
   assert.ok(!calls.some(([method]) => method.startsWith('Input.')));
-  assert.ok(!calls.some(([method]) => method === 'Page.bringToFront' || method === 'windows.update'));
+  assert.ok(calls.some(([method]) => method === 'Page.bringToFront'));
+});
+test('trusted input automatically raises Chrome when in-window activation leaves the tab hidden', async () => {
+  let raised = false;
+  const { controller, calls } = fixture({
+    'Page.bringToFront': () => { raised = true; return {}; },
+    'Runtime.evaluate': params => ({
+      result: { value: params.expression === 'document.visibilityState' ? raised ? 'visible' : 'hidden' : true },
+    }),
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const { elements } = await controller.execute('snapshot', { tabId: 7 });
+  await controller.execute('click', { tabId: 7, ref: elements[0].ref, mode: 'trusted' });
+  const actions = calls.map(([method]) => method).filter(method => ['tabs.update', 'Page.bringToFront', 'Input.dispatchMouseEvent'].includes(method));
+  assert.deepEqual(actions, ['tabs.update', 'Page.bringToFront', 'Input.dispatchMouseEvent', 'Input.dispatchMouseEvent', 'Input.dispatchMouseEvent']);
+  assert.equal(controller.attached.get(7).tabSwitches, 1);
+});
+test('a successful DOM click neither acquires the input lock nor reveals the tab', async () => {
+  const { controller, calls } = fixture({
+    'Runtime.callFunctionOn': () => ({ result: { value: { performed: true } } }),
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  const result = await controller.execute('click', { tabId: 7, ref: snapshot.elements[0].ref }, undefined, {
+    withInput() { assert.fail('A DOM click must stay off the trusted-input queue'); },
+  });
+  assert.equal(result.inputMode, 'dom');
+  assert.ok(!calls.some(([method]) => /^(Input\.|Page\.bringToFront|tabs\.update)/.test(method)));
 });
 test('disabled/obscured element failure never sends a click', async () => {
   const { controller, api, calls } = fixture();
@@ -1043,7 +1088,7 @@ test('networkIdle waits for in-flight requests instead of relying on a quiet gap
 test('snapshot text and markdown modes return page content and keep refs valid', async () => {
   const view = { 'Runtime.evaluate': params => {
     if (params.expression.startsWith('(() =>')) return { result: { value: 'Hello\nWorld' } };
-    if (params.expression.startsWith('(function')) return { result: { value: '# Title\n\nBody [link](https://example.com/a)' } };
+    if (params.expression.startsWith('(function')) return { result: { value: { value: '# Title\n\nBody [link](https://example.com/a)', truncated: false } } };
     return { result: { value: true } };
   } };
   const { controller, calls } = fixture(view);
@@ -1400,6 +1445,9 @@ test('wait_response resolves a response that arrives after the call started', as
   await new Promise(resolve => setTimeout(resolve, 20));
   listeners.event({ tabId: 7 }, 'Network.requestWillBeSent', { requestId: 'r1', request: { url: 'https://example.com/api/items', method: 'GET' }, type: 'XHR' });
   listeners.event({ tabId: 7 }, 'Network.responseReceived', { requestId: 'r1', response: { status: 200, mimeType: 'application/json' }, type: 'XHR' });
+  await Promise.resolve();
+  assert.equal(calls.some(([method]) => method === 'Network.getResponseBody'), false);
+  listeners.event({ tabId: 7 }, 'Network.loadingFinished', { requestId: 'r1' });
   const response = await pending;
   assert.equal(response.status, 200);
   assert.equal(response.method, 'GET');
@@ -1411,6 +1459,110 @@ test('wait_response names the recent requests when nothing matches in time', asy
   const { controller } = fixture();
   await controller.execute('claim', { tabId: 7 });
   await assert.rejects(controller.execute('wait_response', { tabId: 7, urlContains: '/never', timeoutMs: 100 }), /WAIT_TIMEOUT: no matching response within 100ms/);
+});
+
+test('click expectation catches a synchronous response and matches its query without returning it', async () => {
+  const { controller, api, listeners } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  const dispatch = api.debugger.sendCommand;
+  let clicks = 0;
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased') {
+      clicks++;
+      const url = 'https://example.com/api/items?case=fast';
+      listeners.event(target, 'Network.requestWillBeSent', { requestId: 'fast', request: { url, method: 'POST' }, type: 'XHR' });
+      listeners.event(target, 'Network.responseReceived', { requestId: 'fast', response: { url, status: 200 }, type: 'XHR' });
+    }
+    return dispatch(target, method, params);
+  };
+  const args = { tabId: 7, ref: snapshot.elements[0].ref, mode: 'trusted' };
+  const result = await controller.execute('click', { ...args, expect: { response: { urlContains: '?case=fast', method: 'post', status: 200 } } });
+  assert.equal(result.expectation.matched, true);
+  assert.equal(result.expectation.url, 'https://example.com/api/items');
+  assert.equal(clicks, 1);
+  assert.equal(controller.attached.get(7).waitEvents.size, 0);
+
+  await assert.rejects(controller.execute('click', { ...args, expect: { response: {} } }), /WAIT_CONDITION/);
+  assert.equal(clicks, 1);
+  await assert.rejects(
+    controller.execute('click', { ...args, expect: { response: { urlContains: '/never', timeoutMs: 100 } } }),
+    error => error.failure.actionSent === true && error.failure.retry === 'inspect',
+  );
+  assert.equal(clicks, 2);
+  assert.equal(controller.attached.get(7).waitEvents.size, 0);
+
+  const waitingForInput = Promise.withResolvers();
+  const inputAvailable = Promise.withResolvers();
+  const queued = controller.execute('click', { ...args, expect: { response: { status: 200, timeoutMs: 100 } } }, undefined, {
+    async withInput(work) {
+      waitingForInput.resolve();
+      await inputAvailable.promise;
+      return work();
+    },
+  });
+  await waitingForInput.promise;
+  const url = 'https://example.com/api/unrelated';
+  listeners.event({ tabId: 7 }, 'Network.requestWillBeSent', { requestId: 'before-click', request: { url, method: 'POST' } });
+  listeners.event({ tabId: 7 }, 'Network.responseReceived', { requestId: 'before-click', response: { url, status: 200 } });
+  assert.equal(controller.attached.get(7).waitEvents.size, 0);
+  await new Promise(resolve => setTimeout(resolve, 120));
+  inputAvailable.resolve();
+  const afterQueue = await queued;
+  assert.equal(afterQueue.expectation.requestId, 'fast');
+  assert.equal(clicks, 3);
+});
+
+test('click expectation compares the new text to the pre-click baseline', async () => {
+  const { controller, api } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  const dispatch = api.debugger.sendCommand;
+  let saved = false;
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === 'Runtime.evaluate' && params.expression.includes('digest, preview:')) {
+      const value = saved ? 'Saved' : 'Ready';
+      return { result: { value: { connected: true, digest: value, preview: value } } };
+    }
+    if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased') saved = true;
+    return dispatch(target, method, params);
+  };
+  const result = await controller.execute('click', { tabId: 7, ref: snapshot.elements[0].ref, mode: 'trusted', expect: { change: { selector: '#status' } } });
+  assert.deepEqual([result.expectation.matched, result.expectation.before, result.expectation.after], [true, 'Ready', 'Saved']);
+});
+
+test('DOM mutations wake a pending condition and cancellation removes the observer', async () => {
+  const { controller, api, calls, listeners } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const state = controller.attached.get(7);
+  state.mainFrameId = 'main';
+  let waiting;
+  let read;
+  const checked = new Promise(resolve => { read = resolve; });
+  api.debugger.sendCommand = async (target, method, params) => {
+    calls.push([method, params]);
+    if (method === 'Page.createIsolatedWorld') return { executionContextId: 42 };
+    if (method === 'Runtime.evaluate' && params.contextId === 42) return { result: { value: true } };
+    if (method === 'Runtime.evaluate') {
+      if (state.domObserver) read();
+      return { result: { value: false } };
+    }
+    return {};
+  };
+  const signal = new AbortController();
+  waiting = controller.execute('wait', { tabId: 7, selector: '#status', timeoutMs: 1000 }, signal.signal);
+  await checked;
+  // Let the check's CDP promise finish so the event reaches the paused loop.
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(state.waitEvents.size, 1);
+  const wake = new Promise(resolve => { read = resolve; });
+  listeners.event({ tabId: 7 }, 'Runtime.bindingCalled', { name: '__dshChromeDomChanged', executionContextId: 42 });
+  await wake;
+  signal.abort();
+  await assert.rejects(waiting, /CANCELED|AbortError|aborted/i);
+  assert.equal(state.waitEvents.size, 0);
+  assert.equal(state.domObserver, null);
+  assert.ok(calls.some(([method, params]) => method === 'Runtime.evaluate' && params.expression === 'globalThis.__dshStopObserver?.()'));
 });
 
 test('assert passes at once and fails with the page still readable', async () => {
@@ -1431,7 +1583,8 @@ test('content reads one region, the body or a JSON outline', async () => {
     calls.push([method, params]);
     if (method === 'Runtime.evaluate') {
       assert.match(params.expression, /queryDeep/);
-      return { result: { value: params.expression.includes("const format = \"json\"") ? { value: [{ tag: 'h1', text: 'Title' }] } : { value: '# Title\n\nBody' } } };
+      const value = params.expression.includes('const format = "json"') ? '[{"tag":"h1","text":"Title"}]' : '# Title\n\nBody';
+      return { result: { value: { value, chars: value.length, truncated: false } } };
     }
     return {};
   };
@@ -1443,6 +1596,23 @@ test('content reads one region, the body or a JSON outline', async () => {
   assert.deepEqual(outline.content, '[{"tag":"h1","text":"Title"}]');
   api.debugger.sendCommand = async () => ({ result: { value: { error: 'SELECTOR_NOT_FOUND' } } });
   await assert.rejects(controller.execute('content', { tabId: 7, selector: '#missing' }), /SELECTOR_NOT_FOUND/);
+});
+
+test('long HTML is limited before it is returned by the page evaluation', async () => {
+  const markup = '<article>' + 'body'.repeat(50000) + '</article>';
+  const { controller } = fixture({
+    'Runtime.evaluate': ({ expression }) => {
+      const document = { body: { outerHTML: markup } };
+      const value = new Function('document', `return ${expression}`)(document);
+      assert.equal(value.value.length, 100);
+      return { result: { value } };
+    },
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const read = await controller.execute('content', { tabId: 7, format: 'html', maxChars: 100 });
+  assert.equal(read.content, markup.slice(0, 100));
+  assert.equal(read.chars, markup.length);
+  assert.equal(read.truncated, true);
 });
 
 test('scrape turns field specs into one object or one object per container', async () => {
@@ -1539,6 +1709,7 @@ test('the click point is translated from a same-origin frame into top-level coor
   topWindow.top = topWindow; topWindow.document = topDocument;
 
   const element = {
+    matches: () => false,
     isConnected: true, disabled: false, tagName: 'BUTTON', type: 'button', readOnly: false, isContentEditable: false,
     ownerDocument: { defaultView: topWindow },
     getAttribute: () => null,
@@ -1573,16 +1744,20 @@ test('snapshot pages through the accessibility tree', async () => {
     { role: { value: 'button' }, name: { value: 'Two' }, backendDOMNodeId: 2 },
     { role: { value: 'button' }, name: { value: 'Three' }, backendDOMNodeId: 3 },
   ];
-  const { controller } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }) });
+  const { controller, calls, listeners } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }) });
   await controller.execute('claim', { tabId: 7 });
   const first = await controller.execute('snapshot', { tabId: 7, maxElements: 2 });
   assert.deepEqual(first.elements.map(entry => entry.name), ['One', 'Two']);
   assert.equal(first.truncated, true);
   assert.equal(first.nextOffset, 2);
-  const second = await controller.execute('snapshot', { tabId: 7, maxElements: 2, offset: 2 });
+  const second = await controller.execute('snapshot', { tabId: 7, maxElements: 2, offset: first.nextOffset, snapshotId: first.snapshotId });
   assert.deepEqual(second.elements.map(entry => entry.name), ['Three']);
   assert.equal(second.truncated, false);
   assert.equal(second.nextOffset, undefined);
+  assert.equal(calls.filter(([method]) => method === 'Accessibility.getFullAXTree').length, 1);
+  assert.ok(controller.attached.get(7).refs.has(first.elements[0].ref));
+  listeners.event({ tabId: 7 }, 'DOM.documentUpdated', {});
+  await assert.rejects(controller.execute('snapshot', { tabId: 7, snapshotId: first.snapshotId }), /STALE_SNAPSHOT/);
 });
 
 test('snapshot region lists only the accessibility nodes inside one element', async () => {
@@ -1591,8 +1766,12 @@ test('snapshot region lists only the accessibility nodes inside one element', as
     { nodeId: 'b', role: { value: 'button' }, name: { value: 'Inside' }, backendDOMNodeId: 2, childIds: [] },
     { nodeId: 'c', role: { value: 'button' }, name: { value: 'Outside' }, backendDOMNodeId: 3, childIds: [] },
   ];
-  const { controller } = fixture({
-    'Accessibility.getFullAXTree': () => ({ nodes }),
+  const { controller, calls } = fixture({
+    'Accessibility.getFullAXTree': () => { throw new Error('unexpected full AX tree'); },
+    'Accessibility.queryAXTree': params => {
+      assert.deepEqual(params, { backendNodeId: 100 });
+      return { nodes: nodes.slice(0, 2) };
+    },
     'DOM.getDocument': () => ({ root: { nodeId: 1 } }),
     'DOM.querySelector': () => ({ nodeId: 10 }),
     'DOM.describeNode': () => ({ node: { backendNodeId: 100 } }),
@@ -1601,6 +1780,7 @@ test('snapshot region lists only the accessibility nodes inside one element', as
   const result = await controller.execute('snapshot', { tabId: 7, region: '#checkout' });
   assert.deepEqual(result.elements.map(entry => entry.name), ['Inside']);
   assert.match(result.regionNote, /#checkout/);
+  assert.equal(calls.filter(([method]) => method === 'Accessibility.queryAXTree').length, 1);
   const missing = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }), 'DOM.getDocument': () => ({ root: { nodeId: 1 } }), 'DOM.querySelector': () => ({ nodeId: 0 }) });
   await missing.controller.execute('claim', { tabId: 7 });
   await assert.rejects(missing.controller.execute('snapshot', { tabId: 7, region: '#gone' }), /REGION_NOT_FOUND/);
@@ -1714,6 +1894,17 @@ test('paging walks the main document and subframes without repeating or losing e
   assert.deepEqual(seen, ['Alpha', 'Beta', 'Gamma', 'Pay Now', 'Terms', 'Cancel']);
 });
 
+test('main-frame-only snapshots skip subframe queries', async () => {
+  const { controller, calls } = fixture({
+    'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main' }, childFrames: [{ frame: { id: 'child', url: 'https://example.com/frame' } }] } }),
+  });
+  await controller.execute('claim', { tabId: 7 });
+  calls.length = 0;
+  const snapshot = await controller.execute('snapshot', { tabId: 7, includeFrames: false });
+  assert.ok(snapshot.elements.length > 0);
+  assert.ok(!calls.some(([method]) => method === 'Page.getFrameTree' || method === 'Page.createIsolatedWorld'));
+});
+
 test('a long subframe list is paged like the main document, never capped or mislabelled', async () => {
   const names = Array.from({ length: 301 }, (_, index) => `Item ${index}`);
   const built = fixture({
@@ -1798,7 +1989,8 @@ test('a subframe fill types through the browser instead of assigning the value',
   const framed = snapshot.elements.find(entry => entry.name === 'Rich');
   await controller.execute('fill', { tabId: 7, ref: framed.ref, text: 'typed' });
   assert.ok(calls.some(([method, params]) => method === 'Input.insertText' && params.text === 'typed'), 'the frame fill types through the browser');
-  assert.ok(calls.some(([method]) => method === 'Page.bringToFront'), 'the frame is revealed before typing');
+  const activation = calls.findIndex(([method]) => method === 'tabs.update');
+  assert.ok(activation >= 0 && activation < calls.findIndex(([method]) => method === 'Input.insertText'), 'the frame is revealed before typing');
   assert.ok(!sent.some(params => /\.textContent\s*=|node\.value\s*=/.test(String(params.expression))), 'the frame fill never assigns textContent or value');
   assert.ok(!calls.some(([method, params]) => method === 'Runtime.evaluate' && params.expression.includes('execCommand')), 'no paste fallback when the text stuck');
 });

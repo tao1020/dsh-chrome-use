@@ -141,6 +141,15 @@ Agent 用 `chrome_open` 打开的标签页，在任务结束、连接断开后�
 - 不想要就取消弹窗里的勾选，设置会保存下来，清理由 `chrome_cleanup` 手动做。
 - 自动关闭始终直接关，不弹网页的「离开此网站？」确认（清扫等不了人工点击）；手动 `chrome_close` 仍按「关闭时不再确认」的开关执行。
 
+### 10. 后台操作和耗时
+
+普通单击、原生下拉和滚动到元素尽量在目标标签页后台执行。需要真实鼠标或键盘输入时，扩展会切换到目标页。明确需要双击、右键、鼠标事件或浏览器用户手势时，点击可指定 `mode="trusted"`。
+
+- 相互独立的普通文本框，用 `chrome_fill_many` 的 `mode="independent"` 一次填写，最多 20 个。字段依赖前一个字段或需要富文本编辑时，用 `mode="ordered"`。返回值按字段报告结果。
+- 用 `chrome_click` 的 `expect.response` 或 `expect.change` 点一次并验证结果。验证超时后先检查页面状态，以免重复提交。
+- 对大页面使用 `region` 或 `includeFrames=false` 缩小快照范围。翻页时一并传入返回的 `snapshotId` 和 `nextOffset` 对应的 `offset`。
+- 调用 `chrome_performance` 查看当前会话最近 200 次浏览器调用。任务开始前传 `reset=true` 清零。报告包含工具往返耗时的 p50 和 p95、排队时间、页面等待时间及切换标签次数。
+
 ## Install
 
 > **Install the Harness plugin first, then the Chrome extension, then pair them.** The plugin can be installed in three ways; pick one and copy the command.
@@ -269,4 +278,13 @@ Tabs an agent opened with `chrome_open` used to outlive the task and pile up. Th
 - The popup shows how many tabs are tracked and when the oldest one is due, so cleanup is visible.
 - Clear the checkbox in the popup to keep tabs instead; that choice is stored, and `chrome_cleanup` remains available for manual cleanup.
 - The sweep always closes without the page's "Leave site?" prompt (nobody is there to answer it); manual `chrome_close` still follows the "close without confirming" setting.
+
+### 10. Background actions and timings
+
+Ordinary clicks, native select controls, and scroll-to-element can run in the background. The extension switches to the target tab when it needs browser input. For a control that needs mouse events or user activation, set `mode="trusted"` on `chrome_click`.
+
+- Use `chrome_fill_many` with `mode="independent"` for up to 20 independent native text fields. Use `mode="ordered"` for linked fields or rich-text editors. The tool reports each field's result.
+- Use `expect.response` or `expect.change` to click once and verify the result. Inspect the page after an expectation times out.
+- Narrow large snapshots with `region` or `includeFrames=false`. Continue with the returned `snapshotId` and use `nextOffset` as `offset`.
+- `chrome_performance` summarizes the most recent 200 browser calls for the current chat. Use `reset=true` before a task to start a new measurement.
 

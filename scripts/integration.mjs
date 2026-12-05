@@ -12,7 +12,7 @@
 // of the extension's own pages instead: offscreen.html, which only registers a
 // clipboard listener and is therefore side-effect free. There it drives a
 // second BrowserController with that page's chrome object. Every step below
-// therefore runs the extension's own code: attach, Page.bringToFront,
+// therefore runs the extension's own code: attach, activation when needed,
 // focus + select, Input.insertText, Input.dispatchMouseEvent, chrome_wait and
 // chrome_assert. Page state is read through that same controller's debugger
 // session, so no second debugger client touches the tab under test.
@@ -324,6 +324,11 @@ try {
   })()`);
 
   await action('claim', { tabId });
+  const region = await action('snapshot', { tabId, region: 'section', maxElements: 2 });
+  check(region.elements.length === 2 && region.snapshotId, 'the scoped accessibility tree did not return a reusable first page');
+  const regionTail = await action('snapshot', { tabId, snapshotId: region.snapshotId, offset: region.nextOffset });
+  const regionNames = [...region.elements, ...regionTail.elements].map(item => item.name);
+  check(regionNames.includes('普通输入框'), 'the scoped accessibility snapshot missed the plain input');
   const snapshot = await action('snapshot', { tabId, maxElements: 200 });
   const refFor = name => {
     const found = (snapshot.elements ?? []).find(item => item.name === name && item.ref);
@@ -342,6 +347,39 @@ try {
       throw new Error(`chrome_fill on ${name} failed: ${error.message}`);
     }
   };
+
+  await pageEval(`(() => {
+    const section = document.createElement('section');
+    section.id = 'batch-fixture';
+    document.body.append(section);
+    for (let i = 0; i < 20; i++) {
+      const field = document.createElement('input');
+      field.setAttribute('aria-label', 'Batch field ' + i);
+      section.append(field);
+    }
+    section.addEventListener('input', event => {
+      event.target.dataset.inputCount = String(Number(event.target.dataset.inputCount || '0') + 1);
+    });
+  })()`);
+  const batchTargets = await action('find', { tabId, role: 'textbox', name: 'Batch field', maxResults: 20 });
+  check(batchTargets.elements.length === 20, 'the batch fixture did not expose 20 fields');
+  const batchStarted = performance.now();
+  const batch = await action('fill_many', {
+    tabId, mode: 'independent',
+    fields: batchTargets.elements.map(({ ref, name }) => ({ ref, text: name })),
+  });
+  const batchMs = Math.round(performance.now() - batchStarted);
+  check(batch.completed && batch.mode === 'independent' && batch.fields.length === 20, 'the independent fill did not complete all 20 fields');
+  check(await pageEval(`Array.from(document.querySelectorAll('#batch-fixture input')).every(el =>
+    el.value === el.getAttribute('aria-label') && el.dataset.inputCount === '1')`), 'independent fill lost a value or replayed an input event');
+  await pageEval(`document.querySelectorAll('#batch-fixture input').forEach(el => { el.value = ''; })`);
+  const sequentialStarted = performance.now();
+  for (const { ref, name } of batchTargets.elements) await action('fill', { tabId, ref, text: name });
+  const sequentialMs = Math.round(performance.now() - sequentialStarted);
+  check(await pageEval(`Array.from(document.querySelectorAll('#batch-fixture input')).every(el =>
+    el.value === el.getAttribute('aria-label'))`), 'the comparison fill did not set every field');
+  console.log(`integration: 20 text fields filled in ${batchMs}ms as one DOM batch and ${sequentialMs}ms as 20 browser input calls`);
+  await pageEval(`document.querySelector('#batch-fixture').remove()`);
 
   await fill('普通输入框', TEXT.plain);
   const plain = await pageEval(`document.querySelector('#plain').value`);
@@ -378,6 +416,19 @@ try {
     `filling a field that cancels typing reported ${JSON.stringify(refused ?? 'success')} instead of INPUT_SYNTHETIC_REJECTED`);
   const lockedValue = await pageEval(`document.querySelector('#locked').value`);
   check(lockedValue === 'fixed', `the locked input changed to ${JSON.stringify(lockedValue)} even though it cancels typing`);
+
+  const rejectedBatch = await action('fill_many', { tabId, mode: 'independent', fields: [
+    { ref: refFor('受控输入框'), text: '页面应该拒绝这次写入' },
+  ] });
+  check(!rejectedBatch.completed && rejectedBatch.fields[0]?.status === 'unverified', 'the batch reported an ignored input as successful');
+  const orderedBatch = await action('fill_many', { tabId, mode: 'independent', fields: [
+    { ref: refFor('富文本编辑器'), text: TEXT.rich },
+    { ref: refFor('锁定输入框'), text: TEXT.refused },
+    { ref: refFor('普通输入框'), text: '这一步不应该执行' },
+  ] });
+  check(orderedBatch.mode === 'ordered' && !orderedBatch.completed && orderedBatch.stoppedAt === 1
+    && orderedBatch.fields[0]?.status === 'filled' && orderedBatch.fields[1]?.status === 'failed'
+    && await pageEval(`document.querySelector('#plain').value`) === TEXT.plain, 'ordered fallback did not stop at the failed field');
 
   // Same-site subframe: its fill goes through the browser too, and the frame
   // path has its own read-back, so exercise it live instead of only in mocks.
@@ -426,17 +477,35 @@ try {
   const finalSnapshot = await action('snapshot', { tabId, maxElements: 400 });
   const submit = (finalSnapshot.elements ?? []).find(item => item.name === '提交' && !item.frame && item.ref);
   check(submit, 'the fresh snapshot did not list the submit button');
+  let clicked;
   try {
-    await action('click', { tabId, ref: submit.ref });
+    clicked = await action('click', { tabId, ref: submit.ref, expect: { change: { selector: '#editors-result', timeoutMs: 2000 } } });
   } catch (error) {
     throw new Error(`chrome_click on the submit button failed: ${error.message}`);
   }
 
-  // The page writes its summary 120ms after the click, so chrome_wait has to see
-  // the change; a wait that already matched would have returned at once.
-  const waited = await action('wait', { tabId, text: expectedResult, timeoutMs: 2000 });
-  check(waited && waited.gone === false, `chrome_wait reported ${JSON.stringify(waited)} instead of a visible match`);
-  check(waited.waitedMs <= 2000, `chrome_wait took ${waited.waitedMs}ms, more than the 2000ms budget`);
+  // The fixture writes its summary after 120ms. Capture the pre-click baseline
+  // and the changed value through the same command.
+  const waited = clicked.expectation;
+  check(waited?.matched && waited.before === before && waited.after === expectedResult,
+    'the click did not verify the transition from the old summary to the new one');
+  check(waited.waitedMs <= 2000, `the click expectation took ${waited.waitedMs}ms, more than the 2000ms budget`);
+  check((await action('wait', { tabId, text: expectedResult, timeoutMs: 2000 })).gone === false,
+    'standalone wait missed the visible summary');
+
+  await pageEval("document.addEventListener('click', async () => { await (await fetch('/json?case=click-expectation')).json(); }, { once: true })");
+  let responseClick;
+  try {
+    responseClick = await action('click', { tabId, ref: submit.ref, expect: {
+      response: { urlContains: '?case=click-expectation', status: 200, includeBody: true, timeoutMs: 2000 },
+    } });
+  } catch (error) {
+    const observed = await action('network', { tabId, limit: 5 });
+    throw new Error(`${error.message}; last local requests: ${JSON.stringify(observed)}`);
+  }
+  check(responseClick.expectation?.matched && responseClick.expectation.status === 200 &&
+    responseClick.expectation.url === `${fixture.origin}/json` && JSON.parse(responseClick.expectation.text).source === 'fixture',
+  'the click did not verify the fast local response and its complete body');
 
   const predicate = `document.querySelector('#editors-result').textContent === ${JSON.stringify(expectedResult)}`;
   await action('assert', { tabId, predicate, timeoutMs: 2000 });
@@ -444,7 +513,58 @@ try {
   const result = await pageEval(`document.querySelector('#editors-result').textContent`);
   check(result === expectedResult, `the submitted result is ${JSON.stringify(result)} instead of ${JSON.stringify(expectedResult)}`);
 
+  const backgroundUrl = `${fixture.origin}/?integration=background-click`;
+  const backgroundTab = await workerEval(`(async () => {
+    const tab = await chrome.tabs.create({ url: ${JSON.stringify(backgroundUrl)}, active: false });
+    return tab.id;
+  })()`);
+  const getActiveTab = () => workerEval(`(async () => {
+    const target = await chrome.tabs.get(${tabId});
+    return (await chrome.tabs.query({ active: true, windowId: target.windowId }))[0]?.id;
+  })()`);
+  await action('claim', { tabId: backgroundTab });
+  await action('wait', { tabId: backgroundTab, selector: '#greet', timeoutMs: 3000 });
+  await action('evaluate', {
+    tabId: backgroundTab,
+    expression: `(() => {
+      window.focusRegressionClicks = [];
+      document.querySelector('#greet').addEventListener('click', event => {
+        window.focusRegressionClicks.push({ trusted: event.isTrusted, visibility: document.visibilityState });
+      });
+    })()`,
+  });
+  const inspectBackground = async () => (await action('evaluate', {
+    tabId: backgroundTab,
+    expression: '({ clicks: window.focusRegressionClicks, visibility: document.visibilityState })',
+  })).value;
+  const findBackgroundButton = async () => (await action('find', { tabId: backgroundTab, name: '显示问候', role: 'button' })).elements[0]?.ref;
+  const backgroundRef = await findBackgroundButton();
+  check(backgroundRef && await getActiveTab() === tabId, 'the new background fixture must leave the original tab active');
+  const domClick = await action('click', { tabId: backgroundTab, ref: backgroundRef });
+  const afterDom = await inspectBackground();
+  check(domClick.inputMode === 'dom' && afterDom.visibility === 'hidden' && await getActiveTab() === tabId,
+    'a normal button click must keep the original tab active');
+  check(afterDom.clicks.length === 1 && !afterDom.clicks[0].trusted && afterDom.clicks[0].visibility === 'hidden',
+    'exactly one DOM click must reach the hidden tab');
+  const pickRef = async name => (await action('find', { tabId: backgroundTab, name })).elements[0]?.ref;
+  await action('select', { tabId: backgroundTab, ref: await pickRef('下拉选择'), value: 'b' });
+  const scroll = await action('scroll_to', { tabId: backgroundTab, selector: '#scroll-target' });
+  await action('upload', { tabId: backgroundTab, ref: await pickRef('普通文件选择'), path: join(root, 'test', 'fixtures', 'page.html') });
+  const backgroundState = (await action('evaluate', {
+    tabId: backgroundTab,
+    expression: "({ choice: document.querySelector('#choice').value, files: document.querySelector('#file').files.length, visibility: document.visibilityState })",
+  })).value;
+  check(backgroundState.choice === 'b' && backgroundState.files === 1 && scroll.y > 0 &&
+    backgroundState.visibility === 'hidden' && await getActiveTab() === tabId,
+  'select, scroll_to and direct file selection must work while the original tab stays active');
+  await action('click', { tabId: backgroundTab, ref: await findBackgroundButton(), mode: 'trusted' });
+  const afterTrusted = await inspectBackground();
+  check(await getActiveTab() === backgroundTab && afterTrusted.clicks.length === 2 && afterTrusted.clicks[1].trusted,
+    'trusted input must activate the target and send exactly one trusted click');
+  await action('release', { tabId: backgroundTab });
+
   console.log(`integration ok: extension ${expectedId} (v${packageVersion}) drove claim -> fill -> click -> wait -> assert through the extension page; plain, controlled, rich-text, date and subframe targets kept their text and a field that cancels typing was refused and the result appeared after ${waited.waitedMs}ms`);
+  console.log('integration ok: a regular click stayed in the background; trusted input switched to the test tab');
 } catch (error) {
   // A test failure is a diagnosis, not a stack trace; exitCode keeps the
   // cleanup below running so no Chrome process or fixture socket is left behind.

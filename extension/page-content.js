@@ -4,20 +4,27 @@
 // main-content detection and boilerplate removal are out of scope.
 
 export const TEXT_EXPRESSION = `(() => {
-  const parts = [];
+  let text = '';
+  let hasBody = false;
+  const limit = 100001;
   const walk = (doc, depth) => {
-    if (!doc || depth > 2) return;
+    if (!doc || depth > 2 || text.length >= limit) return;
     const body = doc.body;
-    if (body) parts.push(String(body.innerText ?? ''));
+    if (body) {
+      if (hasBody) text += '\\n';
+      hasBody = true;
+      text += String(body.innerText ?? '').slice(0, limit - text.length);
+    }
     for (const frame of doc.querySelectorAll('iframe')) {
+      if (text.length >= limit) break;
       try { const inner = frame.contentDocument; if (inner) walk(inner, depth + 1); } catch {}
     }
   };
   walk(document, 0);
-  return parts.join('\\n').slice(0, 100001);
+  return text;
 })()`;
 
-export const MARKDOWN_FN = String.raw`function(root) {
+export const MARKDOWN_FN = String.raw`function(root, maxChars = 100001, metadata = false) {
   const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'CANVAS', 'IFRAME', 'HEAD', 'META', 'LINK']);
   const blocks = new Set(['DIV', 'SECTION', 'ARTICLE', 'MAIN', 'HEADER', 'FOOTER', 'ASIDE', 'FORM', 'FIELDSET', 'FIGURE', 'DETAILS', 'SUMMARY']);
   const clean = value => String(value ?? '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
@@ -31,16 +38,36 @@ export const MARKDOWN_FN = String.raw`function(root) {
   };
   const absolute = value => { try { return new URL(value, location.href).href; } catch { return ''; } };
   let visited = 0;
-  const walk = node => {
-    if (node.nodeType === 3) return String(node.nodeValue ?? '');
+  let stopped = false;
+  // Keep room for formatting and whitespace normalization at the boundary.
+  const limit = maxChars + 256;
+  const bound = (value, available) => {
+    if (value.length > available) stopped = true;
+    return value.slice(0, available);
+  };
+  const walk = (node, available, depth) => {
+    if (++visited > 20000 || depth > 512 || available <= 0) { stopped = true; return ''; }
+    if (node.nodeType === 3) {
+      const text = String(node.nodeValue ?? '');
+      if (text.length <= available) return text;
+      return bound(text.replace(/[^\S\n]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').replace(/^[\t ]+(?=[\r\n]*$)/, ' '), available);
+    }
     if (node.nodeType !== 1) return '';
-    if (++visited > 20000) return '';
     const tag = node.tagName;
     if (tag === 'IFRAME') {
-      try { const doc = node.contentDocument; return doc && doc.body ? walk(doc.body) : ''; } catch { return ''; }
+      try { const doc = node.contentDocument; return doc && doc.body ? walk(doc.body, available, depth + 1) : ''; } catch { return ''; }
     }
     if (skip.has(tag) || !visible(node)) return '';
-    const inner = () => Array.from(node.childNodes, walk).join('');
+    const inner = () => {
+      let output = '';
+      for (const child of node.childNodes) {
+        if (output.length >= available || visited >= 20000) { stopped = true; break; }
+        const fragment = walk(child, available - output.length, depth + 1).replace(/\n{3,}/g, '\n\n');
+        const joined = output.endsWith('\n\n') ? fragment.replace(/^\n+/, '') : output.endsWith('\n') ? fragment.replace(/^\n{2,}/, '\n') : fragment;
+        output += bound(joined, available - output.length);
+      }
+      return output;
+    };
     if (/^H[1-6]$/.test(tag)) return '\n\n' + '#'.repeat(Number(tag[1])) + ' ' + clean(inner()) + '\n\n';
     if (tag === 'PRE') return '\n\n~~~\n' + String(node.innerText ?? '').slice(0, 5000) + '\n~~~\n\n';
     if (blocks.has(tag) || tag === 'P' || tag === 'BLOCKQUOTE' || tag === 'TABLE' || tag === 'UL' || tag === 'OL' || tag === 'DL') return '\n\n' + inner() + '\n\n';
@@ -61,7 +88,7 @@ export const MARKDOWN_FN = String.raw`function(root) {
     }
     if (tag === 'BUTTON') return ' [button: ' + (clean(inner()) || clean(node.getAttribute('aria-label') || '')) + '] ';
     if (tag === 'INPUT') {
-      const label = clean(node.getAttribute('aria-label') || node.getAttribute('placeholder') || node.value || '');
+      const label = clean(node.getAttribute('aria-label') || node.getAttribute('placeholder') || (node.type === 'password' ? '' : node.value) || '');
       return label ? ' [input(' + (node.type || 'text') + '): ' + label + '] ' : '';
     }
     if (tag === 'TEXTAREA') {
@@ -75,7 +102,9 @@ export const MARKDOWN_FN = String.raw`function(root) {
     return inner();
   };
   const body = root || document.body;
-  return body ? walk(body).replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, 100001) : '';
+  const rendered = body ? walk(body, limit, 0).replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim() : '';
+  const value = rendered.slice(0, maxChars);
+  return metadata ? { value, chars: rendered.length, truncated: stopped || rendered.length > maxChars, ...(!stopped ? {} : { charsExact: false }) } : value;
 }`;
 
 // Bot checks and captchas are a user-only step: synthesized input would not

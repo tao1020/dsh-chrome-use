@@ -30,9 +30,9 @@
     </section>
     <section aria-label="运行模式">
       <h2>运行模式</h2>
-      <label class="mode-row"><input type="checkbox" id="foreground" checked> <span>前台模式</span></label>
-      <p class="help" id="foreground-on">开：操作时会把浏览器窗口抬到最前，会抢走你正在用的应用的焦点。</p>
-      <p class="help" id="foreground-off">关：只在浏览器窗口内切换标签页，不抢焦点；窗口被最小化或完全遮挡时，操作会返回 PAGE_HIDDEN。改完立即生效，不用重新连接。</p>
+      <label class="mode-row"><input type="checkbox" id="foreground"> <span>需要真实输入时直接前置 Chrome</span></label>
+      <p class="help">普通单击、原生下拉和按元素滚动可在后台执行。</p>
+      <p class="help">关闭此项时，真实输入会先尝试在 Chrome 窗口内切换标签。页面仍隐藏时，Chrome 会自动前置。</p>
     </section>
     <section aria-label="关闭行为">
       <h2>关闭行为</h2>

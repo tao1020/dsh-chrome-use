@@ -113,8 +113,8 @@ async function act(action, extra = {}) {
 }
 const foreground = $('foreground');
 chrome.storage.local.get('foregroundMode').then(
-  ({ foregroundMode }) => { foreground.checked = foregroundMode !== false; },
-  () => {}, // Keep the default (foreground on) when settings cannot be read.
+  ({ foregroundMode }) => { foreground.checked = foregroundMode === true; },
+  () => {}, // Keep the default when settings cannot be read.
 );
 foreground.addEventListener('change', () => { chrome.storage.local.set({ foregroundMode: foreground.checked }); });
 const forceClose = $('force-close');

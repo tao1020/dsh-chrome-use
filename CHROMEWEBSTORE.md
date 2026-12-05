@@ -1,6 +1,6 @@
 # Chrome Web Store 条目 — dsh-chrome-use
 
-> Last Updated: 2026-11-26
+> Last Updated: 2026-12-05
 >
 > 本文件是 Chrome 应用商店（CWS）条目的唯一事实源：简介、详细描述、权限说明、数据披露、版本历史都以这里为准。更新商店条目前先改这里，再复制到开发者后台。
 
@@ -21,8 +21,8 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 它把 Chrome 接到本机 DeepSeek Harness，不用复制链接，也不用重复登录；首次配对后保存连接凭据，后续自动重连。
 
 能做什么
-• 点击、双击、右键、悬停、拖拽页面元素、下拉选择
-• 填写表单，按 Enter、Tab、Esc、Home、End、PageUp、PageDown，以及 meta+a、ctrl+shift+k 等组合键
+• 在后台点击常规按钮和选择下拉选项。需要真实输入时，自动切到目标标签页
+• 批量填写独立的文本框，或按顺序填写联动表单和富文本
 • 一次上传一个或多个文件
 • 等待元素出现、文字出现、网址变化或网络空闲
 • 刷新、后退、前进，把标签页切到前台
@@ -139,6 +139,7 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
+| 待发布 | — | 后台优先，按需切换标签页。支持批量填写、点击后验证、快照游标和会话耗时报告。 | Draft |
 | 0.22.0 | 2026-12-03 | `chrome_fill` 对富文本编辑器与受控输入框改为真实输入并回读确认；`chrome_storage` 默认脱敏、按 `includeValues=true` 返回明文；`chrome_cdp` 拒绝清单补充直接改页面的方法。权限清单不变。 | Published（2026-12-03 审核通过） |
 | 0.21.0 | 2026-12-03 | 新增 `chrome_cdp` 原始协议通道（带禁止清单）、`chrome_wait changed=true`、`chrome_network headers=true` 与耗时字段。权限清单不变。 | Published（2026-12-03 审核通过） |
 | 0.20.1 | 2026-12-02 | 弹窗底部显示扩展版本号；Service Worker 未启动时明确提示「扩展后台脚本没有启动」并指向 `chrome://extensions`；README 增加安装后最小自检；新增 `npm run check:store` 校验 npm 与商店版本漂移。权限清单不变（#78）。 | Published |

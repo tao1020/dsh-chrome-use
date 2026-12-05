@@ -334,6 +334,48 @@ test('tab-switching commands are FIFO across tabs while reads remain parallel', 
   assert.deepEqual(focused, [7, 8, 9]);
 });
 
+test('DOM clicks on another leased tab run during trusted input', async t => {
+  const { api, command, socketFor } = await fixture(t, {
+    connections: [{ port: 18791, token: 'a'.repeat(64) }], enabled: true,
+  });
+  for (const tabId of [7, 8]) await command(`claim-${tabId}`, 'claim', { tabId });
+  const original = api.debugger.sendCommand;
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === 'Accessibility.getFullAXTree') {
+      return { nodes: [{ role: { value: 'button' }, name: { value: 'Go' }, backendDOMNodeId: 42 }] };
+    }
+    if (method === 'DOM.resolveNode') return { object: { objectId: 'object' } };
+    if (method === 'Runtime.callFunctionOn') return { result: { value: { performed: true } } };
+    return original(target, method, params);
+  };
+  const socket = socketFor(18791);
+  await command('find', 'find', { tabId: 8, role: 'button' });
+  const ref = socket.sent.find(item => item.id === 'find').result.elements[0].ref;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const focused = [];
+  api.tabs.update = async (id, info) => {
+    focused.push(id);
+    if (id === 7) await gate;
+    return { id, ...info };
+  };
+  const first = command('key', 'key', { tabId: 7, key: 'Enter' });
+  await until(() => focused.length === 1);
+  const click = command('dom-click', 'click', { tabId: 8, ref });
+  try {
+    await until(() => socket.sent.some(item => item.id === 'dom-click'));
+    const finished = socket.sent.find(item => item.id === 'dom-click');
+    assert.equal(finished.result.inputMode, 'dom');
+    assert.equal(finished.metrics.inputQueueMs, 0);
+    assert.equal(finished.metrics.tabSwitches, 0);
+    assert.deepEqual(focused, [7]);
+  } finally {
+    release();
+    await Promise.all([first, click]);
+  }
+  assert.equal(socket.sent.find(item => item.id === 'key').metrics.tabSwitches, 1);
+});
+
 test('cancellation holds tab and input lock until detach completes and acknowledges cleanup', async t => {
   const { api, command, socketFor, settled } = await fixture(t, {
     connections: [{ port: 18791, token: 'a'.repeat(64) }], enabled: true, foregroundMode: false,

@@ -29,12 +29,12 @@ test('popup shows connection errors right below the pairing-code row', async () 
   assert.ok(row > -1 && error > row && error < tabs, 'error box should follow the code input, above the tab list');
 });
 
-test('popup offers the foreground-mode switch with one line per mode', async () => {
+test('popup describes background actions and the trusted input preference', async () => {
   const html = await readFile(new URL('../extension/popup.html', import.meta.url), 'utf8');
-  assert.match(html, /id="foreground"/);
-  assert.match(html, /前台模式/);
-  assert.match(html, /抢走你正在用的应用的焦点/);
-  assert.match(html, /不抢焦点/);
+  assert.match(html, /<input type="checkbox" id="foreground">/);
+  assert.match(html, /需要真实输入时直接前置 Chrome/);
+  assert.match(html, /普通单击、原生下拉和按元素滚动可在后台执行/);
+  assert.match(html, /页面仍隐藏时，Chrome 会自动前置/);
 });
 
 test('popup offers a checked close-without-confirmation switch', async () => {
