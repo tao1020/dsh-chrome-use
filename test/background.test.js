@@ -334,6 +334,72 @@ test('tab-switching commands are FIFO across tabs while reads remain parallel', 
   assert.deepEqual(focused, [7, 8, 9]);
 });
 
+test('the popup foreground switch applies without restarting the worker', async t => {
+  const { api, command, socketFor, stored, listeners, settled } = await fixture(t, {
+    connections: [{ port: 18791, token: 'a'.repeat(64) }], enabled: true, foregroundMode: true,
+  });
+  await command('claim-mode', 'claim', { tabId: 7 });
+  const original = api.debugger.sendCommand;
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === 'Accessibility.getFullAXTree') {
+      return { nodes: [{ role: { value: 'button' }, name: { value: 'Go' }, backendDOMNodeId: 42 }] };
+    }
+    if (method === 'DOM.resolveNode') return { object: { objectId: 'object' } };
+    if (method === 'Runtime.callFunctionOn') return { result: { value: { performed: true } } };
+    return original(target, method, params);
+  };
+  const socket = socketFor(18791);
+  await command('find-mode', 'find', { tabId: 7, role: 'button' });
+  const ref = socket.sent.find(item => item.id === 'find-mode').result.elements[0].ref;
+  stored.foregroundMode = false;
+  listeners.storageChanged({ foregroundMode: { newValue: false } }, 'local');
+  await settled();
+  await command('click-mode', 'click', { tabId: 7, ref });
+  assert.equal(socket.sent.find(item => item.id === 'click-mode').result.inputMode, 'dom');
+});
+
+test('DOM clicks on another leased tab run during trusted input', async t => {
+  const { api, command, socketFor } = await fixture(t, {
+    connections: [{ port: 18791, token: 'a'.repeat(64) }], enabled: true, foregroundMode: false,
+  });
+  for (const tabId of [7, 8]) await command(`claim-${tabId}`, 'claim', { tabId });
+  const original = api.debugger.sendCommand;
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === 'Accessibility.getFullAXTree') {
+      return { nodes: [{ role: { value: 'button' }, name: { value: 'Go' }, backendDOMNodeId: 42 }] };
+    }
+    if (method === 'DOM.resolveNode') return { object: { objectId: 'object' } };
+    if (method === 'Runtime.callFunctionOn') return { result: { value: { performed: true } } };
+    return original(target, method, params);
+  };
+  const socket = socketFor(18791);
+  await command('find', 'find', { tabId: 8, role: 'button' });
+  const ref = socket.sent.find(item => item.id === 'find').result.elements[0].ref;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const focused = [];
+  api.tabs.update = async (id, info) => {
+    focused.push(id);
+    if (id === 7) await gate;
+    return { id, ...info };
+  };
+  const first = command('key', 'key', { tabId: 7, key: 'Enter' });
+  await until(() => focused.length === 1);
+  const click = command('dom-click', 'click', { tabId: 8, ref });
+  try {
+    await until(() => socket.sent.some(item => item.id === 'dom-click'));
+    const finished = socket.sent.find(item => item.id === 'dom-click');
+    assert.equal(finished.result.inputMode, 'dom');
+    assert.equal(finished.metrics.inputQueueMs, 0);
+    assert.equal(finished.metrics.tabSwitches, 0);
+    assert.deepEqual(focused, [7]);
+  } finally {
+    release();
+    await Promise.all([first, click]);
+  }
+  assert.equal(socket.sent.find(item => item.id === 'key').metrics.tabSwitches, 1);
+});
+
 test('cancellation holds tab and input lock until detach completes and acknowledges cleanup', async t => {
   const { api, command, socketFor, settled } = await fixture(t, {
     connections: [{ port: 18791, token: 'a'.repeat(64) }], enabled: true, foregroundMode: false,
@@ -717,6 +783,23 @@ test('a canceled close stays quarantined instead of handing the tab to another H
   assert.match(resultOf(socketFor(18791), 'a-close').error, /COMMAND_CANCELED/);
   await commandOn(18793, 'b-claim', 'claim', { tabId: 7 });
   assert.match(resultOf(socketFor(18793), 'b-claim').error, /TAB_LEASE_QUARANTINED/);
+});
+
+test('a canceled command keeps its lease instead of handing the tab to another Harness', async t => {
+  const { api, commandOn, socketFor, settled } = await twoHarnesses(t);
+  await commandOn(18791, 'a-claim', 'claim', { tabId: 7 });
+  let switching = false;
+  api.tabs.update = async () => { switching = true; return new Promise(() => {}); };
+  const typing = commandOn(18791, 'a-key', 'key', { tabId: 7, key: 'Enter' });
+  await until(() => switching);
+  await socketFor(18791).onmessage({ data: JSON.stringify({ type: 'cancel', id: 'a-key' }) });
+  await typing;
+  await settled();
+  assert.match(resultOf(socketFor(18791), 'a-key').error, /COMMAND_CANCELED/);
+  // The bridge still holds its claim after a cancel, so releasing the lease
+  // here would let another Harness take a tab this one still believes it owns.
+  await commandOn(18793, 'b-claim', 'claim', { tabId: 7 });
+  assert.match(resultOf(socketFor(18793), 'b-claim').error, /TAB_OWNED_BY_ANOTHER_HARNESS/);
 });
 
 test('a failed saved connection keeps its error in the per-port status', async t => {

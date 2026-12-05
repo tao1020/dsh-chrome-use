@@ -83,14 +83,14 @@ DSH、Codex、OpenCode 各用独立端口（18791、18793、18794），互不共
 
 - 工作目录是你克隆后的 dsh-chrome-use 仓库根目录（下文写作 `<仓库目录>`，例如 `~/code/dsh-chrome-use`），使用 Node.js 22 或 24，依赖已经安装（`node -e "import('ws')"` 能成功）。不要执行 `npm install` 或修改仓库。
 - 测试扩展已经加载在一个独立的 Chrome 测试资料里（在 `chrome://extensions` 用“加载已解压的扩展程序”选 `extension/` 目录）。`node scripts/fixture.mjs` 已经运行在 `http://127.0.0.1:18792/`；不要再启动第二个 fixture。
-- 扩展弹窗里勾选“关闭时不再确认”，“前台模式”保持默认。焦点是否被抢只能由用户观察，记为 MANUAL；不要为了测试主动调用 `chrome_activate`。
+- 扩展弹窗里勾选“关闭时不再确认”，“需要真实输入时直接前置 Chrome”保持默认关闭。系统窗口焦点由用户观察，记为 MANUAL。浏览器标签页切换由集成测试检查；不要为了测试主动调用 `chrome_activate`。
 - 只操作自己创建或用户明确交给你的标签页。不要枚举、读取或试探私人标签页。跨 Harness 占用测试需要用户提供另一个 Harness 已占用的 tabId；没有就记 SKIP，不要猜。
 - 先向常驻进程写 `{"action":"pair"}` 生成 `pairingCode`，把它交给用户粘贴到扩展弹窗。新码已包含端口，不要要求用户再填端口；不要先问用户要一个不存在的码。
 - 结束时释放自己占用的标签页，只停止自己的子进程；不要停止另一个 Harness 的进程。
 
 ### Codex（只使用 18793）
 
-> 你在做 dsh-chrome-use 的手工联调。工作目录是你克隆的 dsh-chrome-use 仓库根目录（下文用 `<仓库目录>` 代替）；Node.js 22 或 24；依赖已经安装，不要执行 `npm install`，不要修改仓库、扩展或用户 Chrome 资料。测试扩展已加载，`node scripts/fixture.mjs` 已在 18792 运行，不要再启动第二个 fixture。扩展弹窗已勾选“关闭时不再确认”，“前台模式”保持默认；焦点行为只能人工观察，记 MANUAL，不要主动调用 `chrome_activate`。
+> 你在做 dsh-chrome-use 的手工联调。工作目录是你克隆的 dsh-chrome-use 仓库根目录（下文用 `<仓库目录>` 代替）；Node.js 22 或 24；依赖已经安装，不要执行 `npm install`，不要修改仓库、扩展或用户 Chrome 资料。测试扩展已加载，`node scripts/fixture.mjs` 已在 18792 运行，不要再启动第二个 fixture。扩展弹窗已勾选“关闭时不再确认”，“需要真实输入时直接前置 Chrome”保持默认关闭；系统窗口焦点由用户观察，记 MANUAL，不要主动调用 `chrome_activate`。
 >
 > 用常驻子进程运行 `DSH_CHROME_USE_PORT=18793 node scripts/dev.mjs`。保持 stdin 一直打开，逐行写 JSON、逐行读输出；不要把单条命令 echo 给进程后关闭 stdin。先写 `{"action":"pair"}`，把返回的 `pairingCode` 交给用户，让用户在扩展弹窗粘贴；新码已包含端口，不要让用户手填端口。若返回里只有纯数字 `code`，说明是旧版兼容码，只在 18791 的旧扩展可用。你通过 JSON 行驱动，不要假设存在 `chrome_*` 工具或 MCP。
 >
@@ -114,7 +114,7 @@ DSH、Codex、OpenCode 各用独立端口（18791、18793、18794），互不共
 
 ### OpenCode（只使用 18794）
 
-> 你在做 dsh-chrome-use 的手工联调。工作目录是你克隆的 dsh-chrome-use 仓库根目录（下文用 `<仓库目录>` 代替）；Node.js 22 或 24；依赖已经安装，不要执行 `npm install`，不要修改仓库、扩展或用户 Chrome 资料。测试扩展已加载，`node scripts/fixture.mjs` 已在 18792 运行，不要再启动第二个 fixture。扩展弹窗已勾选“关闭时不再确认”，“前台模式”保持默认；焦点行为只能人工观察，记 MANUAL，不要主动调用 `chrome_activate`。
+> 你在做 dsh-chrome-use 的手工联调。工作目录是你克隆的 dsh-chrome-use 仓库根目录（下文用 `<仓库目录>` 代替）；Node.js 22 或 24；依赖已经安装，不要执行 `npm install`，不要修改仓库、扩展或用户 Chrome 资料。测试扩展已加载，`node scripts/fixture.mjs` 已在 18792 运行，不要再启动第二个 fixture。扩展弹窗已勾选“关闭时不再确认”，“需要真实输入时直接前置 Chrome”保持默认关闭；系统窗口焦点由用户观察，记 MANUAL，不要主动调用 `chrome_activate`。
 >
 > 用常驻子进程运行 `DSH_CHROME_USE_PORT=18794 node scripts/dev.mjs`。保持 stdin 一直打开，逐行写 JSON、逐行读输出；不要把单条命令 echo 给进程后关闭 stdin。先写 `{"action":"pair"}`，把返回的 `pairingCode` 交给用户，让用户在扩展弹窗粘贴；新码已包含端口，不要让用户手填端口。若返回里只有纯数字 `code`，说明是旧版兼容码，只在 18791 的旧扩展可用。你通过 JSON 行驱动，不要假设存在 `chrome_*` 工具或 MCP。
 >

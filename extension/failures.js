@@ -7,7 +7,7 @@
 // Actions that inject input into the page. For these a timeout means Chrome may
 // already have acted, so the code must not say "nothing happened".
 export const INPUT_ACTIONS = new Set([
-  'click', 'fill', 'key', 'hover', 'select', 'upload', 'drag', 'scroll', 'scroll_to', 'activate', 'close', 'navigate',
+  'click', 'fill', 'fill_many', 'key', 'hover', 'select', 'upload', 'drag', 'scroll', 'scroll_to', 'activate', 'close', 'navigate',
 ]);
 
 // Raw CDP is only input when the method says so: chrome_cdp is mostly a read
@@ -16,7 +16,8 @@ export const INPUT_ACTIONS = new Set([
 export const CDP_INPUT_METHOD = /^(?:Input\.|Page\.(?:handleJavaScriptDialog|dispatchKeyEvent|dispatchMouseEvent))/;
 
 export function needsInputLock(action, args) {
-  return INPUT_ACTIONS.has(action) || (action === 'cdp' && CDP_INPUT_METHOD.test(String(args?.method ?? '')));
+  return ['fill', 'key', 'hover', 'drag', 'scroll', 'activate', 'close'].includes(action)
+    || (action === 'cdp' && CDP_INPUT_METHOD.test(String(args?.method ?? '')));
 }
 
 // retry: snapshot  - the page must be read again before the next action
@@ -57,13 +58,17 @@ const HINTS = {
   // page and element state
   STALE_ELEMENT: { retry: 'snapshot', hint: 'Take a fresh snapshot; references from before the page changed are invalid.' },
   PAGE_CHANGED: { retry: 'snapshot' },
+  STALE_SNAPSHOT: { retry: 'snapshot', hint: 'Take a fresh chrome_snapshot without snapshotId.' },
+  SNAPSHOT_SCOPE: { retry: 'fix-args', hint: 'Set region and includeFrames on the first AX snapshot only.' },
   SELECTOR_NOT_FOUND: { retry: 'snapshot', hint: 'The selector matched no element; inspect the page again.' },
   ELEMENT_NOT_VISIBLE: { retry: 'inspect', hint: 'The element has no visible box; scroll to it or pick a visible target.' },
   ELEMENT_OBSCURED_OR_IN_FRAME: { retry: 'inspect', hint: 'Another element covers the target, or it sits in a cross-origin frame; take a fresh snapshot and pick a reachable control.' },
   ELEMENT_DISABLED: { retry: 'user', hint: 'The control is disabled; the page state must change first.' },
   FRAME_UNSUPPORTED: { retry: 'inspect', hint: 'Cross-origin frames are not supported; ask the user to open that content in its own tab.' },
-  PAGE_HIDDEN: { retry: 'user', hint: 'The Chrome window is minimized or covered, so synthetic input would be dropped; ask the user before calling chrome_activate.' },
+  PAGE_HIDDEN: { retry: 'user', hint: 'Chrome could not make the target visible for trusted input. Ask the user to restore the Chrome window.' },
   NOT_TEXT_INPUT: { retry: 'fix-page', hint: 'Use chrome_click or chrome_select for this control instead of chrome_fill.' },
+  DUPLICATE_FIELD: { retry: 'fix-args', hint: 'The same element was passed for two fields; pass one distinct ref per field.' },
+  FIELD_UNAVAILABLE: { retry: 'fix-args', hint: 'At least one field is read-only or disabled. The batch still writes the rest and reports that field as unavailable, so drop it or fill it another way.' },
   INPUT_SYNTHETIC_REJECTED: { retry: 'fix-page', hint: 'The editor discarded both a real keystroke and a paste, so it only accepts input it originates itself; click into it first, then fill a single field at a time, or use chrome_cdp with Input.*.' },
   INPUT_VALUE_REJECTED: { retry: 'fix-page', hint: 'Date, time, month, week, range and color inputs cannot be typed into and only take the format they declare (a date is YYYY-MM-DD); the field kept its old value, so pass the exact format or set it with a click on the page\'s own picker.' },
   NOT_SELECT: { retry: 'fix-page', hint: 'This is not a native select; click the option in a custom dropdown instead.' },
