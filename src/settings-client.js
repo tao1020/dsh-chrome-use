@@ -1,8 +1,528 @@
 // Wrapped by scripts/build-client.mjs for the Harness browser module loader.
 const React = require('react');
 const { createElement: h, useState, useEffect, useRef } = React;
-const codeStyle = { display: 'inline-block', padding: '10px 18px', borderRadius: 8, border: '1px solid var(--dsh-border, rgba(127,127,127,.45))', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', fontSize: 30, fontWeight: 700, letterSpacing: 8, userSelect: 'all' };
-const buttonStyle = { padding: '6px 14px', marginRight: 8, borderRadius: 6, cursor: 'pointer' };
+
+/*
+ * The settings page borrows the Harness design tokens (--dsw-*) instead of
+ * hard-coded colours: they already flip with body[data-ds-dark-theme], so one
+ * sheet covers both themes. Hover, focus and state rules live here rather than
+ * in inline objects, which is what made the first version look like raw HTML.
+ */
+const SETTINGS_CSS_ID = 'dsh-chrome-use-settings-css';
+const SETTINGS_CSS = `
+.dcu-root {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  width: 100%;
+  min-width: 0;
+  padding: 8px 0 4px;
+  color: var(--dsw-alias-label-primary, #0f1115);
+  font-family: var(--dsw-font-family, inherit);
+}
+
+.dcu-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: -4px;
+}
+
+.dcu-titles {
+  min-width: 0;
+}
+
+.dcu-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.dcu-title {
+  margin: 0;
+  font-size: 18px;
+  line-height: 28px;
+  font-weight: 500;
+}
+
+.dcu-version {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--dsw-alias-label-primary, #0f1115) 5%, transparent);
+  color: var(--dsw-alias-label-tertiary, rgba(15, 17, 21, 0.5));
+  font-family: var(--ds-font-family-code, ui-monospace, monospace);
+  font-size: 11px;
+  line-height: 16px;
+  letter-spacing: 0.02em;
+}
+
+.dcu-lede {
+  margin: 2px 0 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-tertiary, rgba(15, 17, 21, 0.5));
+}
+
+.dcu-star {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--dsw-radius-sm, 8px);
+  box-shadow: inset 0 0 0 0.5px var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-secondary, rgba(15, 17, 21, 0.65));
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background-color 0.1s ease, color 0.1s ease;
+}
+
+.dcu-star:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.06));
+  color: var(--dsw-alias-label-primary, #0f1115);
+}
+
+.dcu-star:focus-visible {
+  outline: 2px solid var(--dsw-alias-link, #4176e6);
+  outline-offset: 2px;
+}
+
+.dcu-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.dcu-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dcu-step {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  box-sizing: border-box;
+  border-radius: 50%;
+  border: 0.5px solid var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.12));
+  background: color-mix(in srgb, var(--dsw-alias-label-primary, #0f1115) 4%, transparent);
+  font-size: 11px;
+  line-height: 1;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-secondary, rgba(15, 17, 21, 0.65));
+}
+
+.dcu-group-title {
+  margin: 0;
+  font-size: 13px;
+  line-height: 22px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary, #0f1115);
+}
+
+.dcu-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  padding: 14px 16px;
+  box-sizing: border-box;
+  border: 0.5px solid var(--dsw-alias-settings-card-stroke, var(--dsw-alias-border-l4, rgba(0, 0, 0, 0.16)));
+  border-radius: var(--dsw-radius-lg, 16px);
+  background: var(--dsw-alias-settings-card-fill, var(--dsw-alias-bg-layer-2, #fff));
+}
+
+.dcu-body {
+  margin: 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-secondary, rgba(15, 17, 21, 0.7));
+}
+
+.dcu-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary, rgba(15, 17, 21, 0.5));
+}
+
+.dcu-mono {
+  font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-variant-numeric: tabular-nums;
+}
+
+.dcu-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dcu-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 14px;
+  box-sizing: border-box;
+  border: none;
+  border-radius: var(--dsw-radius-md, 12px);
+  background: transparent;
+  color: var(--dsw-alias-label-primary, #0f1115);
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 22px;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.1s ease;
+}
+
+.dcu-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
+.dcu-btn:focus-visible,
+.dcu-root a:focus-visible {
+  outline: 2px solid var(--dsw-alias-link, #4176e6);
+  outline-offset: 2px;
+}
+
+.dcu-btn-sm {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--dsw-radius-sm, 8px);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.dcu-btn-primary {
+  background: var(--dsw-alias-button-primary-fill, #0f1115);
+  color: var(--dsw-alias-label-primary-foreground, #fff);
+}
+
+.dcu-btn-primary:hover:not(:disabled) {
+  background: var(--dsw-alias-button-primary-hover, #35363a);
+}
+
+.dcu-btn-outline {
+  box-shadow: inset 0 0 0 0.5px var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.12));
+}
+
+.dcu-btn-outline:hover:not(:disabled),
+.dcu-btn-ghost:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.06));
+}
+
+.dcu-btn-ghost:active:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-active, rgba(38, 49, 72, 0.1));
+}
+
+.dcu-status {
+  --dcu-dot: var(--dsw-alias-label-tertiary, rgba(15, 17, 21, 0.45));
+  --dcu-dot-ring: transparent;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.dcu-status[data-state='on'] {
+  --dcu-dot: var(--dsw-alias-state-success-primary, #22c55e);
+  --dcu-dot-ring: var(--dsw-alias-state-success-tertiary, rgba(34, 197, 94, 0.16));
+}
+
+.dcu-status[data-state='wait'] {
+  --dcu-dot: var(--dsw-alias-state-warn-primary, #f59e0b);
+  --dcu-dot-ring: var(--dsw-alias-state-warn-tertiary, rgba(245, 158, 11, 0.16));
+}
+
+.dcu-status[data-state='fail'] {
+  --dcu-dot: var(--dsw-alias-state-error-primary, #ec1313);
+  --dcu-dot-ring: transparent;
+}
+
+.dcu-dot {
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--dcu-dot);
+  box-shadow: 0 0 0 4px var(--dcu-dot-ring);
+}
+
+.dcu-status[data-state='wait'] .dcu-dot {
+  animation: dcu-pulse 1.8s ease-in-out infinite;
+}
+
+@keyframes dcu-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+
+.dcu-status-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dcu-status-value {
+  margin: 0;
+  font-size: 14px;
+  line-height: 22px;
+  font-weight: 500;
+}
+
+.dcu-status-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary, rgba(15, 17, 21, 0.5));
+}
+
+.dcu-status .dcu-btn {
+  margin-left: auto;
+}
+
+.dcu-meta {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+  padding-top: 12px;
+  border-top: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+}
+
+.dcu-meta-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.dcu-meta-term {
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-tertiary, rgba(15, 17, 21, 0.5));
+}
+
+.dcu-meta-value {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dcu-code {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  box-sizing: border-box;
+  border-radius: var(--dsw-radius-md, 12px);
+  background: color-mix(in srgb, var(--dsw-alias-label-primary, #0f1115) 4%, transparent);
+  animation: dcu-in 0.16s ease-out;
+}
+
+@keyframes dcu-in {
+  from { opacity: 0; transform: translateY(-2px); }
+  to { opacity: 1; transform: none; }
+}
+
+.dcu-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.dcu-code-label {
+  font-size: 11px;
+  line-height: 16px;
+  letter-spacing: 0.04em;
+  color: var(--dsw-alias-label-tertiary, rgba(15, 17, 21, 0.5));
+}
+
+.dcu-code-value {
+  font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 26px;
+  line-height: 34px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  font-variant-numeric: tabular-nums;
+  user-select: all;
+}
+
+.dcu-code-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.dcu-progress {
+  flex: 1;
+  min-width: 40px;
+  height: 3px;
+  border-radius: 2px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--dsw-alias-label-primary, #0f1115) 10%, transparent);
+}
+
+.dcu-progress > span {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--dsw-alias-label-secondary, rgba(15, 17, 21, 0.55));
+  transition: width 0.9s linear;
+}
+
+.dcu-countdown {
+  font-size: 12px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-tertiary, rgba(15, 17, 21, 0.5));
+}
+
+.dcu-code[data-expired='true'] .dcu-code-value {
+  color: var(--dsw-alias-label-tertiary, rgba(15, 17, 21, 0.5));
+  text-decoration: line-through;
+}
+
+.dcu-alert {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-state-error-primary, #ec1313);
+}
+
+.dcu-update-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.dcu-update-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dcu-footnote {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary, rgba(15, 17, 21, 0.5));
+}
+
+.dcu-footnote a {
+  color: var(--dsw-alias-link, #4176e6);
+  text-decoration: none;
+  text-underline-offset: 2px;
+}
+
+.dcu-footnote a:hover {
+  text-decoration: underline;
+}
+
+.dcu-details {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary, rgba(15, 17, 21, 0.5));
+}
+
+.dcu-details summary {
+  width: fit-content;
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.dcu-details summary:focus-visible {
+  outline: 2px solid var(--dsw-alias-link, #4176e6);
+  outline-offset: 2px;
+}
+
+.dcu-details p {
+  margin: 6px 0 0;
+}
+
+@media (max-width: 560px) {
+  .dcu-head {
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .dcu-meta {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+
+  .dcu-update-row {
+    flex-direction: column;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dcu-code,
+  .dcu-status[data-state='wait'] .dcu-dot {
+    animation: none;
+  }
+
+  .dcu-progress > span {
+    transition: none;
+  }
+}
+`;
+
+/** Install the sheet once, and refresh its text when a reload ships new CSS. */
+function ensureSettingsStyles() {
+  if (typeof document === 'undefined' || !document.head) return;
+  let sheet = document.getElementById(SETTINGS_CSS_ID);
+  if (!sheet) {
+    sheet = document.createElement('style');
+    sheet.id = SETTINGS_CSS_ID;
+    document.head.appendChild(sheet);
+  }
+  if (sheet.textContent !== SETTINGS_CSS) sheet.textContent = SETTINGS_CSS;
+}
+
+const classNames = (...names) => names.filter(Boolean).join(' ');
+
+/** One titled block; `step` draws the onboarding number beside the heading. */
+function SettingsGroup({ section, step, title, children }) {
+  return h('section', { className: 'dcu-group', 'data-section': section },
+    h('div', { className: 'dcu-group-head' },
+      step ? h('span', { className: 'dcu-step', 'aria-hidden': 'true' }, String(step)) : null,
+      h('h3', { className: 'dcu-group-title' }, title)),
+    children);
+}
+
+/** An action row: `kind` picks the visible weight, `tag` picks a button or a link. */
+function actionRow(kind, size, items) {
+  return h('div', { className: 'dcu-actions' }, items.map(({ tag, ...props }) => h(tag === 'a' ? 'a' : 'button', {
+    ...props,
+    className: classNames('dcu-btn', kind && `dcu-btn-${kind}`, size && `dcu-btn-${size}`),
+  })));
+}
+
 function StatusPage({ read, pair }) {
   const [state, setState] = useState({ loading: true });
   const [pairing, setPairing] = useState({});
@@ -11,6 +531,7 @@ function StatusPage({ read, pair }) {
   const alive = useRef(true);
   const generation = useRef(0);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  ensureSettingsStyles();
   async function checkUpdates() {
     setUpdate({ loading: true });
     try { const result = await checkRelease(packageVersion); if (alive.current) setUpdate(result); }
@@ -48,7 +569,8 @@ function StatusPage({ read, pair }) {
       const stamp = Date.now();
       if (!alive.current) return;
       setNow(stamp);
-      setPairing({ code: value.pairingCode ?? value.code, pairingCode: value.pairingCode, legacyCode: value.code, port: value.port, expiresAt: stamp + value.expiresInSeconds * 1000 });
+      const lifetime = Math.max(1, value.expiresInSeconds) * 1000;
+      setPairing({ code: value.pairingCode ?? value.code, pairingCode: value.pairingCode, legacyCode: value.code, port: value.port, expiresAt: stamp + lifetime, lifetime });
     } catch (error) {
       if (!alive.current) return;
       const message = String(error && error.message ? error.message : error);
@@ -76,44 +598,105 @@ function StatusPage({ read, pair }) {
   const remaining = pairing.expiresAt ? Math.max(0, Math.ceil((pairing.expiresAt - now) / 1000)) : 0;
   const expired = Boolean(pairing.expiresAt) && remaining === 0;
   const countdown = `${String(Math.floor(remaining / 60)).padStart(2, '0')}:${String(remaining % 60).padStart(2, '0')}`;
-  const statusBlock = h('div', { key: 'status' },
-    h('h3', null, '连接状态'),
-    h('p', { role: 'status' }, state.loading && !value ? '正在查询 Chrome 连接…' : state.error && !value ? state.error : connected ? '已连接 Chrome' : '未连接 Chrome'),
-    value && h('p', null, `扩展版本：${value.extensionVersion || '未知'} · 正在调试的标签页：${value.tabCount}`),
-    value?.port && h('p', { role: 'status' }, `本机端口 ${value.port}`),
-    value && !connected && h('p', null, '请生成配对码，在 Chrome 工具栏的扩展弹窗中粘贴并点击“连接”。'),
-    connected && h('p', null, '如需重新配对，请先在扩展弹窗中点击“断开全部连接”，再回到这里生成新的配对码。'),
-    h('button', { onClick: refresh, disabled: state.loading, style: buttonStyle }, state.loading ? '刷新中…' : '刷新状态'));
-  const pairBlock = h('div', { key: 'pair' },
-    h('h3', null, '配对 Chrome 扩展'),
-    h('p', null, '点击下面的按钮生成 8 位配对码，然后在 Chrome 工具栏打开 dsh-chrome-use 扩展，粘贴配对码并点击“连接”。新配对码已经包含端口，扩展会自动识别，不需要手填端口。配对码 10 分钟内有效，生成新码会让旧码立即失效。'),
-    h('button', { onClick: requestPairing, disabled: pairing.loading, style: buttonStyle }, pairing.loading ? '正在生成…' : pairing.code || expired ? '重新生成配对码' : '生成配对码'),
-    pairing.error && h('p', { role: 'alert', style: { color: 'var(--dsh-danger, #d9534f)' } }, pairing.error),
-    pairing.code && !expired && h('div', { style: { marginTop: 12 } },
-      h('code', { style: codeStyle, 'aria-label': '配对码' }, pairing.code),
-      h('p', { role: 'status' }, `剩余有效时间：${countdown}（本机端口 ${pairing.port}）`),
-      h('button', { onClick: copyCode, style: buttonStyle }, pairing.copied ? '已复制' : '复制配对码'),
-      pairing.pairingCode && pairing.port === 18791 && h('details', null,
-        h('summary', null, '旧版扩展（仅 18791）'),
-        h('p', null, `旧版扩展只认纯数字兼容码，并且在 18791 上使用：${pairing.legacyCode}`))),
-    expired && h('p', { role: 'status' }, '配对码已过期，请点击“重新生成配对码”。'),
-    h('p', null, '如果按钮不可用，也可以在对话中让 Harness 调用 chrome_pair，拿到的是同一种临时码。'));
-  const installBlock = h('div', { key: 'install' },
-    h('h3', null, '安装 Chrome 扩展'),
-    h('p', null, link(storeUrl, '在 Chrome 应用商店安装 dsh-chrome-use'), '，点击“添加至 Chrome”。Chrome 会自动更新商店安装的扩展，不需要下载或手动加载文件夹。'),
-    h('p', null, '装好后回到本页生成配对码，在 Chrome 工具栏打开扩展，输入配对码并点击“连接”。首次配对成功后，重启 Harness、Chrome 或扩展自动更新都会自动重连。'));
-  const updateBlock = h('div', { key: 'update' },
-    h('h3', null, '版本更新'),
-    h('button', { onClick: checkUpdates, disabled: update.loading, style: buttonStyle }, update.loading ? '正在检查…' : '检查更新'),
-    h('p', { role: 'status' }, update.message || '点击后从 GitHub 查询最新正式 Release，仅发送版本查询请求。'),
-    link(releasesUrl, '查看发布记录'),
-    h('p', null, 'Chrome 扩展由 Chrome 应用商店自动更新，也可以在 chrome://extensions 点击扩展卡片的“更新”手动检查。'),
-    h('p', null, 'Harness 插件与 Chrome 扩展分别更新。此处检查的是 Harness 插件版本；Chrome 已连接版本显示在“连接状态”。Harness 插件请通过其插件管理入口更新。'));
+  const waiting = Boolean(pairing.expiresAt) && !expired && !connected;
+
+  // State line: one sentence for what the page just learned, one for what to do.
+  // A live code means the page is polling for the extension: that is waiting,
+  // not offline, so the dot turns amber instead of grey.
+  const stateName = state.loading && !value ? 'wait' : state.error && !value ? 'fail' : connected ? 'on' : waiting ? 'wait' : 'off';
+  const statusValue = state.loading && !value ? '正在查询 Chrome 连接…'
+    : state.error && !value ? '无法读取连接状态'
+      : connected ? '已连接 Chrome'
+        : '未连接 Chrome';
+  const statusHint = state.error && !value ? state.error
+    : state.loading && !value ? '正在等待 Harness 返回扩展状态。'
+      : connected ? `扩展已连上本机端口 ${value?.port ?? '—'}，可以直接读取标签页。`
+        : waiting ? '正在等待扩展连接，配对成功后本页会自动更新。'
+          : '完成下面的两步即可连接，或点右侧按钮重新查询。';
+
+  const statusBlock = h(SettingsGroup, { key: 'status', section: 'status', title: '连接状态' },
+    h('div', { className: 'dcu-card' },
+      h('div', { className: 'dcu-status', 'data-state': stateName },
+        h('span', { className: 'dcu-dot', 'aria-hidden': 'true' }),
+        h('div', { className: 'dcu-status-text' },
+          h('p', { className: 'dcu-status-value', role: 'status' }, statusValue),
+          h('p', { className: 'dcu-status-hint' }, statusHint)),
+        h('button', { className: 'dcu-btn dcu-btn-sm dcu-btn-outline', onClick: refresh, disabled: state.loading },
+          state.loading ? '刷新中…' : '刷新状态')),
+      value && h('dl', { className: 'dcu-meta' },
+        h('div', { className: 'dcu-meta-cell' },
+          h('dt', { className: 'dcu-meta-term' }, '扩展版本'),
+          h('dd', { className: 'dcu-meta-value dcu-mono' }, value.extensionVersion || '未知')),
+        h('div', { className: 'dcu-meta-cell' },
+          h('dt', { className: 'dcu-meta-term' }, '调试中的标签页'),
+          h('dd', { className: 'dcu-meta-value dcu-mono' }, String(value.tabCount))),
+        h('div', { className: 'dcu-meta-cell' },
+          h('dt', { className: 'dcu-meta-term' }, '本机端口'),
+          h('dd', { className: 'dcu-meta-value dcu-mono' }, value.port ? String(value.port) : '—')))),
+    connected && h('p', { className: 'dcu-note' }, '需要重新配对时，先在扩展弹窗点“断开全部连接”，再回到这里生成新配对码。'));
+
+  // The number is onboarding only: once Chrome is connected there is no second
+  // step on this page, so a "1" beside the heading would promise one.
+  const installBlock = h(SettingsGroup, { key: 'install', section: 'install', step: connected ? 0 : 1, title: '安装 Chrome 扩展' },
+    h('div', { className: 'dcu-card' },
+      h('p', { className: 'dcu-body' }, '从 Chrome 应用商店安装。之后的版本由 Chrome 自动更新，不用下载文件，也不用开启开发者模式。'),
+      actionRow('outline', null, [
+        { tag: 'a', href: storeUrl, target: '_blank', rel: 'noopener noreferrer', children: '打开 Chrome 应用商店' },
+      ])));
+
+  const prettyCode = pairing.code && /^[A-Za-z0-9]{8}$/.test(pairing.code)
+    ? `${pairing.code.slice(0, 4)} ${pairing.code.slice(4)}`
+    : pairing.code;
+  const progress = pairing.expiresAt && pairing.lifetime
+    ? Math.max(0, Math.min(100, (remaining * 1000 / pairing.lifetime) * 100))
+    : 0;
+
+  const pairBlock = h(SettingsGroup, { key: 'pair', section: 'pair', step: 2, title: '配对 Chrome 扩展' },
+    h('div', { className: 'dcu-card' },
+      h('p', { className: 'dcu-body' }, '生成 8 位配对码，在 Chrome 工具栏打开扩展粘贴即可。配对码自带端口，10 分钟内有效；重新生成会让旧码立即失效。'),
+      !pairing.code && actionRow('primary', null, [
+        { onClick: requestPairing, disabled: pairing.loading, children: pairing.loading ? '正在生成…' : '生成配对码' },
+      ]),
+      pairing.error && h('p', { className: 'dcu-alert', role: 'alert' }, pairing.error),
+      pairing.code && h('div', { className: 'dcu-code', 'data-expired': String(expired) },
+        h('div', { className: 'dcu-code-head' },
+          h('span', { className: 'dcu-code-label' }, '配对码'),
+          h('button', { className: 'dcu-btn dcu-btn-sm dcu-btn-ghost', onClick: copyCode, disabled: expired },
+            pairing.copied ? '已复制' : '复制')),
+        h('code', { className: 'dcu-code-value', 'aria-label': '配对码' }, prettyCode),
+        h('div', { className: 'dcu-code-foot' },
+          h('span', { className: 'dcu-progress', role: 'presentation' }, h('span', { style: { width: `${progress}%` } })),
+          h('span', { className: 'dcu-countdown' }, expired ? '已过期' : `剩余 ${countdown}`),
+          h('button', { className: 'dcu-btn dcu-btn-sm dcu-btn-ghost', onClick: requestPairing, disabled: pairing.loading },
+            expired ? '重新生成' : '换一个'))),
+      expired && h('p', { className: 'dcu-note', role: 'status' }, '配对码已过期，点“重新生成”拿一个新的。'),
+      pairing.pairingCode && pairing.port === 18791 && h('details', { className: 'dcu-details' },
+        h('summary', null, '旧版扩展（仅 18791 可用）'),
+        h('p', null, `旧版扩展只认纯数字兼容码，并且固定走 18791：${pairing.legacyCode}`)),
+      h('p', { className: 'dcu-note' }, '按钮不可用时，也可以在对话里让 Harness 调用 chrome_pair，拿到的是同一种临时码。')));
+
+  const updateBlock = h(SettingsGroup, { key: 'update', section: 'update', title: '版本更新' },
+    h('div', { className: 'dcu-card' },
+      h('div', { className: 'dcu-update-row' },
+        h('div', { className: 'dcu-update-text' },
+          h('p', { className: 'dcu-body' }, '当前 Harness 插件版本 ', h('span', { className: 'dcu-mono' }, packageVersion)),
+          h('p', { className: 'dcu-note', role: 'status' }, update.message || '检查时向 GitHub 查询最新正式 Release，只发送一次版本查询。')),
+        h('button', { className: 'dcu-btn dcu-btn-sm dcu-btn-outline', onClick: checkUpdates, disabled: update.loading },
+          update.loading ? '正在检查…' : '检查更新')),
+      h('p', { className: 'dcu-footnote' },
+        'Chrome 扩展跟商店自动更新，也可以在 chrome://extensions 手动检查；Harness 插件从插件管理入口更新。',
+        ' ',
+        link(releasesUrl, '发布记录'))));
+
   const blocks = { status: statusBlock, pair: pairBlock, install: installBlock, update: updateBlock };
-  return h('section', { style: { padding: 24 }, 'aria-label': 'dsh-chrome-use' },
-    h('h2', null, 'dsh-chrome-use'),
-    h('p', null, `Harness 插件版本：${packageVersion}`),
-    h('p', null, link(repositoryUrl, '喜欢这个插件？点个 Star，让更多人发现它 ⭐')),
+  return h('section', { className: 'dcu-root', 'aria-label': 'dsh-chrome-use' },
+    h('header', { className: 'dcu-head' },
+      h('div', { className: 'dcu-titles' },
+        h('div', { className: 'dcu-title-row' },
+          h('h2', { className: 'dcu-title' }, 'dsh-chrome-use'),
+          h('span', { className: 'dcu-version', title: '当前 Harness 插件版本' }, `v${packageVersion}`)),
+        h('p', { className: 'dcu-lede' }, '让 Harness 直接读写你正在浏览的 Chrome 标签页')),
+      h('a', { className: 'dcu-star', href: repositoryUrl, target: '_blank', rel: 'noopener noreferrer' }, 'Star 项目 ⭐')),
     settingsSectionOrder(connected).map(key => blocks[key]));
 }
 // The @ source remembers what the menu showed so serialize() still has the
