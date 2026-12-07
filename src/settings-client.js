@@ -80,7 +80,7 @@ function StatusPage({ read, pair }) {
     h('h3', null, '连接状态'),
     h('p', { role: 'status' }, state.loading && !value ? '正在查询 Chrome 连接…' : state.error && !value ? state.error : connected ? '已连接 Chrome' : '未连接 Chrome'),
     value && h('p', null, `扩展版本：${value.extensionVersion || '未知'} · 正在调试的标签页：${value.tabCount}`),
-    value?.port && h('p', { role: 'status' }, value.requestedPort && value.requestedPort !== value.port ? `本机端口 ${value.port}（${value.requestedPort} 被占用，已自动改用）` : `本机端口 ${value.port}`),
+    value?.port && h('p', { role: 'status' }, `本机端口 ${value.port}`),
     value && !connected && h('p', null, '请生成配对码，在 Chrome 工具栏的扩展弹窗中粘贴并点击“连接”。'),
     connected && h('p', null, '如需重新配对，请先在扩展弹窗中点击“断开全部连接”，再回到这里生成新的配对码。'),
     h('button', { onClick: refresh, disabled: state.loading, style: buttonStyle }, state.loading ? '刷新中…' : '刷新状态'));

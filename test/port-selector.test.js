@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Bridge } from '../src/bridge.js';
 import { bridgeOptions } from '../src/index.js';
-import { candidatePorts, isValidAutoPort, portStateDir, probePort, readPreferredPort, writePreferredPort, preferencePath } from '../src/port-selector.js';
+import { isValidPort, portStateDir, readPreferredPort, writePreferredPort, preferencePath } from '../src/port-selector.js';
 
 async function freePort() {
   const server = createServer();
@@ -23,15 +23,14 @@ async function occupy(t, port = 0) {
   return server.address().port;
 }
 
-test('candidate order prefers the saved port, then 18791 and 18793..18801, skipping 18792', () => {
-  assert.deepEqual(candidatePorts(), [18791, 18793, 18794, 18795, 18796, 18797, 18798, 18799, 18800, 18801]);
-  assert.deepEqual(candidatePorts(18795).slice(0, 3), [18795, 18791, 18793]);
-  assert.equal(candidatePorts(18792).includes(18792), false);
-  assert.equal(new Set(candidatePorts()).size, candidatePorts().length);
-  assert.equal(isValidAutoPort(1024), true);
-  assert.equal(isValidAutoPort(18792), false);
-  assert.equal(isValidAutoPort(1023), false);
-  assert.equal(isValidAutoPort(65536), false);
+test('a bridge port must be in range and is never the fixture port', () => {
+  assert.equal(isValidPort(1024), true);
+  assert.equal(isValidPort(18791), true);
+  assert.equal(isValidPort(18792), false);
+  assert.equal(isValidPort(1023), false);
+  assert.equal(isValidPort(65535), true);
+  assert.equal(isValidPort(65536), false);
+  assert.equal(isValidPort('18793'), false);
 });
 
 test('the effective port selects the pairing directory; 18791 keeps the legacy path', () => {
@@ -56,49 +55,46 @@ test('port.json round-trips, ignores invalid content, and validates the port', a
   await assert.rejects(writePreferredPort(file, 18792), /INVALID_PORT/);
 });
 
-test('probe is loopback-only and reports an occupied port as unavailable', async t => {
-  const port = await occupy(t);
-  assert.equal(await probePort(port), false);
-  const free = await freePort();
-  assert.equal(await probePort(free), true);
-});
-
-test('auto mode probes, falls back after an occupied candidate, and persists the effective port', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-chrome-use-auto-'));
+test('the remembered port is reused and never rewritten to a neighbour', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-chrome-use-fixed-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const blocked = await occupy(t);
-  const free = await freePort();
-  const bridge = new Bridge({ auto: true, baseStateDir: dir, portCandidates: [blocked, free] });
+  const port = await freePort();
+  await writePreferredPort(preferencePath(dir), port);
+  const bridge = new Bridge({ auto: true, baseStateDir: dir });
   await bridge.start();
   t.after(() => bridge.stop());
-  assert.equal(bridge.port, free);
-  assert.equal(bridge.status().port, free);
-  assert.equal(bridge.status().requestedPort, blocked);
-  assert.deepEqual(JSON.parse(await readFile(preferencePath(dir), 'utf8')), { port: free });
+  assert.equal(bridge.port, port);
+  assert.equal(bridge.status().port, port);
+  assert.deepEqual(JSON.parse(await readFile(preferencePath(dir), 'utf8')), { port });
   const paired = bridge.pair();
-  assert.equal(paired.port, free);
+  assert.equal(paired.port, port);
   assert.equal(paired.pairingCode.length, 8);
-  assert.equal(bridge.stateDir, join(dir, `port-${free}`));
+  assert.equal(bridge.stateDir, join(dir, `port-${port}`));
 });
 
-test('a bind race after a successful probe retries the next candidate', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-chrome-use-race-'));
+test('an occupied fixed port is retried, then fails without moving to another port', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-chrome-use-busy-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const blocked = await occupy(t);
-  const free = await freePort();
-  const bridge = new Bridge({ auto: true, baseStateDir: dir, portCandidates: [blocked, free], probe: async () => true });
-  await bridge.start();
-  t.after(() => bridge.stop());
-  assert.equal(bridge.port, free);
+  await writePreferredPort(preferencePath(dir), blocked);
+  const bridge = new Bridge({ auto: true, baseStateDir: dir, bindAttempts: 2, bindRetryDelayMs: 20 });
+  await assert.rejects(bridge.start(), new RegExp(`Port ${blocked} is fixed for this Harness`));
+  assert.equal(bridge.port, undefined);
+  assert.deepEqual(JSON.parse(await readFile(preferencePath(dir), 'utf8')), { port: blocked });
 });
 
-test('auto mode fails with the tried candidate list when every port is occupied', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-chrome-use-none-'));
+test('a retry keeps the same port when the previous incumbent lets go', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-chrome-use-release-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const first = await occupy(t);
-  const second = await occupy(t);
-  const bridge = new Bridge({ auto: true, baseStateDir: dir, portCandidates: [first, second] });
-  await assert.rejects(bridge.start(), new RegExp(`no free loopback port among ${first}, ${second}`));
+  const port = await freePort();
+  await writePreferredPort(preferencePath(dir), port);
+  const incumbent = createServer();
+  await new Promise(resolve => incumbent.listen(port, '127.0.0.1', resolve));
+  const bridge = new Bridge({ auto: true, baseStateDir: dir, bindAttempts: 40, bindRetryDelayMs: 50 });
+  setTimeout(() => incumbent.close(), 150);
+  await bridge.start();
+  t.after(() => bridge.stop());
+  assert.equal(bridge.port, port);
 });
 
 test('explicit port options stay strict and do not select a preferred fallback', () => {
@@ -109,18 +105,6 @@ test('explicit port options stay strict and do not select a preferred fallback',
   assert.deepEqual(bridgeOptions({ DSH_CHROME_USE_NAME: ' Codex ' }, '/base'), { auto: true, baseStateDir: '/base', name: 'Codex' });
   assert.deepEqual(bridgeOptions({ DSH_CHROME_USE_NAME: '   ' }, '/base'), { auto: true, baseStateDir: '/base' });
   assert.deepEqual(bridgeOptions({ DSH_CHROME_USE_PORT: '18793', DSH_CHROME_USE_NAME: 'x'.repeat(50) }, '/base'), { port: 18793, baseStateDir: '/base', name: 'x'.repeat(40) });
-});
-
-test('auto mode tries the remembered port before the default sequence', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-chrome-use-pref-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const preferred = await freePort();
-  await writePreferredPort(preferencePath(dir), preferred);
-  const bridge = new Bridge({ auto: true, baseStateDir: dir });
-  await bridge.start();
-  t.after(() => bridge.stop());
-  assert.equal(bridge.port, preferred);
-  assert.equal(bridge.status().port, preferred);
 });
 
 test('an explicit port uses the effective port directory and does not write port.json', async t => {

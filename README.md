@@ -62,9 +62,9 @@ dsh plugin --profile desktop add dsh-chrome-use
 
 ### 5. 多个 Harness 同时连接（可选）
 
-不设置 `DSH_CHROME_USE_PORT` 时，插件自动选择端口：先试上次成功的端口（`~/.dsh/dsh-chrome-use/port.json`），再试 18791、18793..18801，跳过 18792。第一个可用端口生效，端口被占用不会让启动直接失败。设置页会显示实际端口。
+不设置 `DSH_CHROME_USE_PORT` 时，插件使用一个固定端口：第一次启动记住 `~/.dsh/dsh-chrome-use/port.json` 里的端口（没有记录就用 18791），以后每次都用同一个端口。端口被占用时先重试 5 秒（等上一个进程退出），仍然占用就报 `BRIDGE_START_FAILED`，不会自己换到 18793 之类的邻居端口。
 
-设置 `DSH_CHROME_USE_PORT` 时严格使用该端口；端口被占用就报 `BRIDGE_START_FAILED`，不会自动换端口。脚本和测试建议显式设置。
+固定端口是配对能一直有效的前提：扩展按端口分别保存配对令牌，端口一变旧令牌就作废，用户看到的就是「明明连过，现在却是忘记状态」。要换端口就明确设置 `DSH_CHROME_USE_PORT`（此时严格使用该端口，被占用同样报错不换），再用新的配对码配一次；脚本和测试建议显式设置。
 
 ```sh
 DSH_CHROME_USE_PORT=18793 DSH_CHROME_USE_NAME=Codex dsh
@@ -74,13 +74,13 @@ DSH_CHROME_USE_PORT=18793 DSH_CHROME_USE_NAME=Codex dsh
 
 桌面版从图形界面启动时，可能读不到 shell 的环境变量。需要按桌面版的方式设置环境变量，或者从终端启动。
 
-配对第二个 Harness 时，把新的 `pairingCode` 粘贴到扩展弹窗即可；它已经包含实际端口。扩展会分别保存每个端口的配对令牌，最多保存 10 个。如果实际端口发生变化，旧令牌会失效，需要用新的配对码重新配对。纯数字旧版兼容码仍只用于 18791。
+配对第二个 Harness 时，把新的 `pairingCode` 粘贴到扩展弹窗即可；它已经包含实际端口。扩展会分别保存每个端口的配对令牌，最多保存 10 个；同一个 Harness 的端口固定不变，令牌就一直有效，只有你显式改端口或重新配对时才需要新的配对码。纯数字旧版兼容码仍只用于 18791。
 
-端口 18792 留给 `scripts/fixture.mjs` 测试页。自动选择会跳过它。
+端口 18792 留给 `scripts/fixture.mjs` 测试页，固定端口不会选它，`DSH_CHROME_USE_PORT=18792` 会被拒绝。
 
 需要收窄权限时，用 `DSH_CHROME_USE_ALLOWED_ACTIONS` 限定这个部署能用的工具，逗号分隔短名，例如 `DSH_CHROME_USE_ALLOWED_ACTIONS=snapshot,tabs,click`。设置后没列出的工具会返回 `ACTION_NOT_ALLOWED`（fail-closed，写错名字等于禁用）；`chrome_setup`、`chrome_status`、`chrome_pair`、`chrome_doctor`、`chrome_report` 这几个诊断工具始终可用。不设置则全部可用。`chrome_status` 和 `chrome_doctor` 会显示实际允许的清单。
 
-自动模式共用同一个 `port.json`。同时运行多个 Harness 时，建议各自显式设置 `DSH_CHROME_USE_PORT`；否则端口可能随启动顺序变化，导致旧令牌失效、需要重新配对。
+默认端口的 `port.json` 只由默认（DSH）bridge 写。同时运行多个 Harness 时，每个都用 `DSH_CHROME_USE_PORT` 指定一个自己的端口，并一直用同一个值；这样三份配对互不干扰，也不会因为启动顺序变化而失效。
 
 多个 Harness 可以同时操作不同的标签页，同一个标签页仍只归一个 Harness。另一个 Harness 抢先占用时返回 `TAB_OWNED_BY_ANOTHER_HARNESS`，不会排队等待。原来的单 Harness 安装不需要改配置。
 
@@ -199,9 +199,9 @@ You can also right-click a tab and choose "复制 DSH Chrome Use 引用" instead
 
 ### 5. Several harnesses at once (optional)
 
-When `DSH_CHROME_USE_PORT` is not set, the plugin picks a port automatically: it first tries the last successful port (`~/.dsh/dsh-chrome-use/port.json`), then 18791 and 18793..18801, skipping 18792. The first free port wins, so a busy port no longer makes startup fail. The settings page shows the actual port.
+When `DSH_CHROME_USE_PORT` is not set, the plugin uses one fixed port: the first start remembers the port in `~/.dsh/dsh-chrome-use/port.json` (18791 when there is no record) and every later start uses that same port. If the port is busy the plugin retries for five seconds (giving a previous process time to exit) and then reports `BRIDGE_START_FAILED` instead of moving to a neighbour such as 18793.
 
-When `DSH_CHROME_USE_PORT` is set, that port is used strictly; if it is busy the plugin reports `BRIDGE_START_FAILED` instead of moving to another port. Scripts and tests should set it explicitly.
+A fixed port is what keeps a pairing valid: the extension stores its pairing token per port, so a port that moves on its own invalidates a pairing the user already made. To change the port, set `DSH_CHROME_USE_PORT` explicitly (that port is then used strictly and a busy one still fails instead of switching) and pair again with a new code; scripts and tests should set it explicitly.
 
 ```sh
 DSH_CHROME_USE_PORT=18793 DSH_CHROME_USE_NAME=Codex dsh
@@ -211,11 +211,11 @@ DSH_CHROME_USE_PORT=18793 DSH_CHROME_USE_NAME=Codex dsh
 
 When the desktop app is started from the GUI it may not see shell environment variables. Set them the way the desktop app expects, or start it from a terminal.
 
-To pair a second Harness, paste its new `pairingCode` into the extension popup; the code already carries the actual port. The extension stores a separate token for each port, up to 10 of them. If the actual port changes, the old token stops working and you need to pair again with a new code. The old numeric compatibility code still only works on port 18791.
+To pair a second Harness, paste its new `pairingCode` into the extension popup; the code already carries the actual port. The extension stores a separate token for each port, up to 10 of them; a Harness keeps its port, so the token keeps working and only an explicit port change or a new pairing needs a fresh code. The old numeric compatibility code still only works on port 18791.
 
-Port 18792 is reserved for the `scripts/fixture.mjs` test page; automatic selection skips it.
+Port 18792 is reserved for the `scripts/fixture.mjs` test page; the fixed port never uses it and `DSH_CHROME_USE_PORT=18792` is rejected.
 
-Automatic mode shares one `port.json`. When running several harnesses, set `DSH_CHROME_USE_PORT` explicitly for each; otherwise the port a harness gets can depend on startup order, which invalidates the old token and forces a new pairing.
+Only the default (DSH) bridge writes the default port's `port.json`. When several harnesses run at once, give each one its own `DSH_CHROME_USE_PORT` and keep that value: the pairings then stay independent and cannot be invalidated by startup order.
 
 To narrow the surface, set `DSH_CHROME_USE_ALLOWED_ACTIONS` to a comma-separated list of short tool names, for example `DSH_CHROME_USE_ALLOWED_ACTIONS=snapshot,tabs,click`. Tools outside the list fail with `ACTION_NOT_ALLOWED` (fail-closed: a typo disables the tool); the diagnostics `chrome_setup`, `chrome_status`, `chrome_pair`, `chrome_doctor` and `chrome_report` always stay available. Unset means every tool is available. `chrome_status` and `chrome_doctor` report the effective list.
 
@@ -269,4 +269,3 @@ Tabs an agent opened with `chrome_open` used to outlive the task and pile up. Th
 - The popup shows how many tabs are tracked and when the oldest one is due, so cleanup is visible.
 - Clear the checkbox in the popup to keep tabs instead; that choice is stored, and `chrome_cleanup` remains available for manual cleanup.
 - The sweep always closes without the page's "Leave site?" prompt (nobody is there to answer it); manual `chrome_close` still follows the "close without confirming" setting.
-
