@@ -12,7 +12,7 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 
 **Extension Name**：dsh-chrome-use
 
-**Short Description**：操纵你正在使用的 Chrome：新建或复用已登录标签页，读取页面、点击、填写、拖拽、滚动、截图，查看控制台与网络日志。多个 Agent 会话可同时操作不同标签页，同一标签页自动排队。商店安装，8 位配对码连接，自动选择可用端口。
+**Short Description**：操纵你正在使用的 Chrome：新建或复用已登录标签页，读取页面、点击、填写、拖拽、滚动、截图，查看控制台与网络日志。多个 Agent 会话可同时操作不同标签页，同一标签页自动排队。商店安装，8 位配对码连接，端口固定不变。
 
 **Detailed Description**：
 
@@ -139,6 +139,7 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
+| 0.23.0 | 2026-12-07 | 仅 Harness 侧 bridge 变更：端口固定为 `port.json` 记住的那个（首次 18791），被占用先重试再报错，不再自动顺延；扩展按端口保存的配对令牌因此长期有效。扩展代码与权限清单不变。 | 待发布 |
 | 0.22.0 | 2026-12-03 | `chrome_fill` 对富文本编辑器与受控输入框改为真实输入并回读确认；`chrome_storage` 默认脱敏、按 `includeValues=true` 返回明文；`chrome_cdp` 拒绝清单补充直接改页面的方法。权限清单不变。 | Published（2026-12-03 审核通过） |
 | 0.21.0 | 2026-12-03 | 新增 `chrome_cdp` 原始协议通道（带禁止清单）、`chrome_wait changed=true`、`chrome_network headers=true` 与耗时字段。权限清单不变。 | Published（2026-12-03 审核通过） |
 | 0.20.1 | 2026-12-02 | 弹窗底部显示扩展版本号；Service Worker 未启动时明确提示「扩展后台脚本没有启动」并指向 `chrome://extensions`；README 增加安装后最小自检；新增 `npm run check:store` 校验 npm 与商店版本漂移。权限清单不变（#78）。 | Published |

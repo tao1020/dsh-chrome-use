@@ -2,7 +2,7 @@ window.__ModuleLoader__.load({ id: 'dsh-chrome-use', factory: (require) => { con
 function parseStatus(value) {
   if (!value || typeof value.connected !== 'boolean' || !Number.isSafeInteger(value.tabCount) || value.tabCount < 0 || !(value.extensionVersion === null || typeof value.extensionVersion === 'string')) throw new Error('Invalid Chrome connection status');
   const status = { connected: value.connected, tabCount: value.tabCount, extensionVersion: value.extensionVersion };
-  for (const field of ['port', 'requestedPort']) {
+  for (const field of ['port']) {
     if (value[field] === undefined) continue;
     if (!Number.isSafeInteger(value[field]) || value[field] < 1024 || value[field] > 65535) throw new Error(`Invalid Chrome connection ${field}`);
     status[field] = value[field];
@@ -179,7 +179,7 @@ async function checkRelease(current, fetcher = fetch) {
   } finally { clearTimeout(timer); }
 }
 
-const packageVersion = "0.22.0";
+const packageVersion = "0.23.0";
 // Wrapped by scripts/build-client.mjs for the Harness browser module loader.
 const React = require('react');
 const { createElement: h, useState, useEffect, useRef } = React;
@@ -262,7 +262,7 @@ function StatusPage({ read, pair }) {
     h('h3', null, '连接状态'),
     h('p', { role: 'status' }, state.loading && !value ? '正在查询 Chrome 连接…' : state.error && !value ? state.error : connected ? '已连接 Chrome' : '未连接 Chrome'),
     value && h('p', null, `扩展版本：${value.extensionVersion || '未知'} · 正在调试的标签页：${value.tabCount}`),
-    value?.port && h('p', { role: 'status' }, value.requestedPort && value.requestedPort !== value.port ? `本机端口 ${value.port}（${value.requestedPort} 被占用，已自动改用）` : `本机端口 ${value.port}`),
+    value?.port && h('p', { role: 'status' }, `本机端口 ${value.port}`),
     value && !connected && h('p', null, '请生成配对码，在 Chrome 工具栏的扩展弹窗中粘贴并点击“连接”。'),
     connected && h('p', null, '如需重新配对，请先在扩展弹窗中点击“断开全部连接”，再回到这里生成新的配对码。'),
     h('button', { onClick: refresh, disabled: state.loading, style: buttonStyle }, state.loading ? '刷新中…' : '刷新状态'));

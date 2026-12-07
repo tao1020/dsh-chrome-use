@@ -51,13 +51,14 @@ function hold(ws, shouldHold = () => true) {
   return { held, sent };
 }
 
-test('reports the occupied port with the environment override hint', async t => {
+test('reports the occupied fixed port without switching ports', async t => {
   const blocker = createServer();
   await new Promise(resolve => blocker.listen(0, '127.0.0.1', resolve));
   const port = blocker.address().port;
   t.after(() => new Promise(resolve => blocker.close(resolve)));
   const bridge = new Bridge({ port });
-  await assert.rejects(bridge.start(), new RegExp(`Port ${port} is unavailable`));
+  await assert.rejects(bridge.start(), new RegExp(`Port ${port} is fixed for this Harness`));
+  assert.equal(bridge.port, port);
 });
 
 test('pair returns both the legacy numeric alias and an encoded port code', async t => {

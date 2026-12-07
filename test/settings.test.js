@@ -9,9 +9,9 @@ test('settings exposes only connection metadata and rejects invalid status', () 
 });
 test('status preserves the effective port only when the host provides it', () => {
   assert.deepEqual(parseStatus({connected:false,tabCount:0,extensionVersion:null}),{connected:false,tabCount:0,extensionVersion:null});
-  assert.deepEqual(parseStatus({connected:true,tabCount:1,extensionVersion:'0.6.7',port:18793,requestedPort:18791}),{connected:true,tabCount:1,extensionVersion:'0.6.7',port:18793,requestedPort:18791});
+  assert.deepEqual(parseStatus({connected:true,tabCount:1,extensionVersion:'0.6.7',port:18793}),{connected:true,tabCount:1,extensionVersion:'0.6.7',port:18793});
   assert.throws(()=>parseStatus({connected:true,tabCount:0,extensionVersion:null,port:0}),/Invalid Chrome connection port/);
-  assert.throws(()=>parseStatus({connected:true,tabCount:0,extensionVersion:null,requestedPort:65536}),/Invalid Chrome connection requestedPort/);
+  assert.throws(()=>parseStatus({connected:true,tabCount:0,extensionVersion:null,port:65536}),/Invalid Chrome connection port/);
 });
 test('pairing responses keep the legacy code and add an optional encoded code', () => {
   const legacy=parsePairing({code:'12345678',port:18791,expiresInSeconds:120,instructions:'enter it',token:'secret'});

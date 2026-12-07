@@ -5,12 +5,16 @@ import { join } from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
 import { PORT, MAX_MESSAGE, DEADLINE_MS, PARALLEL_TABS, MESSAGE_UNREAD_MAX, CAPABILITIES } from '../extension/protocol.js';
 import { classifyPairingCode, generatePairingCode, normalizePairingCode } from '../extension/pairing-code.js';
-import { candidatePorts, portStateDir, preferencePath, probePort, readPreferredPort, writePreferredPort } from './port-selector.js';
+import { portStateDir, preferencePath, readPreferredPort, writePreferredPort } from './port-selector.js';
 import { DEFAULT_HOST, normalizeServerHost } from '../extension/host.js';
 
 const equal = (a, b) => typeof a === 'string' && typeof b === 'string' && a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 const extensionOrigin = /^chrome-extension:\/\/[a-p]{32}$/;
 const CLAIM_WAIT_MS = 10000;
+// How long to wait for a previous incumbent of the same port to let go. The
+// port itself never changes; only the wait does.
+const BIND_ATTEMPTS = 20;
+const BIND_RETRY_DELAY_MS = 250;
 const normalizeName = value => {
   if (typeof value !== 'string') return undefined;
   const name = value.replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, 40);
@@ -37,7 +41,7 @@ function describeDetach({ reason, tabExists, closeSource }) {
 }
 
 export class Bridge {
-  constructor({ port = PORT, auto = false, portCandidates, baseStateDir, stateDir, name, bindHost = DEFAULT_HOST, probe = probePort, deadlineMs = DEADLINE_MS, claimWaitMs = CLAIM_WAIT_MS } = {}) {
+  constructor({ port = PORT, auto = false, baseStateDir, stateDir, name, bindHost = DEFAULT_HOST, deadlineMs = DEADLINE_MS, claimWaitMs = CLAIM_WAIT_MS, bindAttempts = BIND_ATTEMPTS, bindRetryDelayMs = BIND_RETRY_DELAY_MS } = {}) {
     // Optional label the agent side shows in the popup so the user can tell
     // Harnesses apart; it is display-only and never used for routing.
     this.name = normalizeName(name);
@@ -45,12 +49,11 @@ export class Bridge {
     // Loopback by default. A private address is opt-in through
     // DSH_CHROME_USE_BIND_HOST so a plain install never listens on the network.
     this.bindHost = normalizeServerHost(bindHost);
-    this.requestedPort = auto ? undefined : port;
     this.auto = auto;
-    this.portCandidates = portCandidates;
     this.baseStateDir = baseStateDir;
     this.stateDir = stateDir;
-    this.probe = probe;
+    this.bindAttempts = bindAttempts;
+    this.bindRetryDelayMs = bindRetryDelayMs;
     this.deadlineMs = deadlineMs;
     this.claimWaitMs = claimWaitMs;
     this.claims = new Map();
@@ -78,32 +81,36 @@ export class Bridge {
         if (error.message.startsWith('PAIRING_STATE_ERROR')) throw error;
         throw this.startFailure(error, this.port);
       }
-      this.requestedPort = this.port;
       return;
     }
 
-    const preferred = this.baseStateDir ? await readPreferredPort(preferencePath(this.baseStateDir)) : undefined;
-    const candidates = this.portCandidates ?? candidatePorts(preferred);
-    this.requestedPort = candidates[0];
-    for (const candidate of candidates) {
-      if (!(await this.probe(candidate))) continue;
+    // One port per Harness, for good: the extension stores its pairing token
+    // against the port, so moving to a neighbour silently breaks a pairing the
+    // user already made. Remember the port and bind exactly that one.
+    const preference = this.baseStateDir ? preferencePath(this.baseStateDir) : undefined;
+    const remembered = preference ? await readPreferredPort(preference) : undefined;
+    await this.bindFixed(remembered ?? PORT, preference);
+  }
+
+  async bindFixed(port, preference) {
+    for (let attempt = 1; ; attempt += 1) {
       try {
-        await this.listen(candidate);
+        await this.listen(port);
+        break;
       } catch (error) {
-        if (error.code === 'EADDRINUSE') continue;
         if (error.message.startsWith('PAIRING_STATE_ERROR')) throw error;
-        throw this.startFailure(error, candidate);
+        if (error.code !== 'EADDRINUSE' || attempt >= this.bindAttempts) throw this.startFailure(error, port);
+        // A previous Harness may still be closing: wait for the same port
+        // instead of jumping to one the extension is not paired with.
+        await new Promise(resolve => setTimeout(resolve, this.bindRetryDelayMs));
       }
-      if (this.baseStateDir) {
-        await writePreferredPort(preferencePath(this.baseStateDir), this.port).catch(error => { this.lastError = `PORT_PREFERENCE_WRITE_FAILED: ${error.message}`; });
-      }
-      return;
     }
-    throw new Error(`BRIDGE_START_FAILED: no free loopback port among ${candidates.join(', ')}. Set DSH_CHROME_USE_PORT to a free port.`);
+    if (preference) await writePreferredPort(preference, port).catch(error => { this.lastError = `PORT_PREFERENCE_WRITE_FAILED: ${error.message}`; });
   }
 
   startFailure(error, port) {
-    return new Error(`BRIDGE_START_FAILED: ${error.code ?? error.message}. Port ${port} is unavailable; stop the other process or start this Harness with DSH_CHROME_USE_PORT set to a free port.`);
+    const reason = error.code ?? error.message;
+    return new Error(`BRIDGE_START_FAILED: ${reason}. Port ${port} is fixed for this Harness so the saved Chrome pairing keeps working; free it (a stale Harness process or another instance) or start this Harness with DSH_CHROME_USE_PORT set to the port it should keep.`);
   }
 
   async listen(port) {
@@ -186,7 +193,6 @@ export class Bridge {
       connected: this.peer?.readyState === WebSocket.OPEN,
       port: this.port,
       bindHost: this.bindHost,
-      ...(this.requestedPort !== undefined && this.requestedPort !== this.port ? { requestedPort: this.requestedPort } : {}),
       extensionVersion: this.peer?.extensionVersion ?? null,
       features: this.peer?.features ?? [],
       missingCapabilities: CAPABILITIES.filter(capability => !(this.peer?.features ?? []).includes(capability)),

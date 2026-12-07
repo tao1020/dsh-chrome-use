@@ -1,7 +1,7 @@
 export function parseStatus(value) {
   if (!value || typeof value.connected !== 'boolean' || !Number.isSafeInteger(value.tabCount) || value.tabCount < 0 || !(value.extensionVersion === null || typeof value.extensionVersion === 'string')) throw new Error('Invalid Chrome connection status');
   const status = { connected: value.connected, tabCount: value.tabCount, extensionVersion: value.extensionVersion };
-  for (const field of ['port', 'requestedPort']) {
+  for (const field of ['port']) {
     if (value[field] === undefined) continue;
     if (!Number.isSafeInteger(value[field]) || value[field] < 1024 || value[field] > 65535) throw new Error(`Invalid Chrome connection ${field}`);
     status[field] = value[field];
