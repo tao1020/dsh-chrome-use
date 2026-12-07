@@ -38,21 +38,35 @@ function headingsFor(status) {
   plugin.apply(ctx);
   const tree = Component({ read: () => Promise.resolve(), pair: () => Promise.resolve() });
   const headings = [];
+  const sections = [];
+  const steps = [];
   (function visit(node) {
     if (Array.isArray(node)) { node.forEach(visit); return; }
     if (!node || typeof node !== 'object') return;
+    // Local layout components are plain functions: render them so the walker
+    // sees the markup they hand back instead of stopping at the element type.
+    if (typeof node.type === 'function') {
+      visit(node.type({ ...node.props, children: node.children }));
+      return;
+    }
+    if (node.props['data-section']) sections.push(node.props['data-section']);
+    if (node.props.className === 'dcu-step') steps.push(node.children.join(''));
     if (node.type === 'h3') headings.push(node.children.join(''));
     node.children.forEach(visit);
   })(tree);
-  return headings;
+  return { headings, sections, steps };
 }
 
 test('settings lead with install and pairing until Chrome is connected', () => {
-  assert.deepEqual(headingsFor({ connected: false, extensionVersion: null, tabCount: 0 }),
-    ['安装 Chrome 扩展', '配对 Chrome 扩展', '连接状态', '版本更新']);
+  const page = headingsFor({ connected: false, extensionVersion: null, tabCount: 0 });
+  assert.deepEqual(page.headings, ['安装 Chrome 扩展', '配对 Chrome 扩展', '连接状态', '版本更新']);
+  assert.deepEqual(page.sections, ['install', 'pair', 'status', 'update']);
+  assert.deepEqual(page.steps, ['1', '2'], 'the two onboarding steps are numbered');
 });
 
 test('settings put the connection status first after Chrome connects', () => {
-  assert.deepEqual(headingsFor({ connected: true, extensionVersion: '0.1.7', tabCount: 2 }),
-    ['连接状态', '安装 Chrome 扩展', '版本更新']);
+  const page = headingsFor({ connected: true, extensionVersion: '0.1.7', tabCount: 2 });
+  assert.deepEqual(page.headings, ['连接状态', '安装 Chrome 扩展', '版本更新']);
+  assert.deepEqual(page.sections, ['status', 'install', 'update']);
+  assert.deepEqual(page.steps, [], 'a connected page is not a walkthrough');
 });
