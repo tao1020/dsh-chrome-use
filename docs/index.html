@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dsh-chrome-use — 让 AI 操作你本机的 Chrome</title>
+<meta name="description" content="dsh-chrome-use 是一个 DeepSeek Harness 插件加 Chrome 扩展：让 Harness 读取、操作和调试你已经登录的标签页。">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+
+<h1>dsh-chrome-use</h1>
+<p class="lead">让 DeepSeek Harness 读取、操作和调试你本机的 Google Chrome，复用它已经登录的会话。</p>
+
+<h2>它能做什么</h2>
+<ul>
+  <li>读出页面正文、近似 Markdown、结构化字段和截图，也可以按元素引用点击、输入、悬停、拖拽、上传。</li>
+  <li>等待页面状态或某条网络响应，检查控制台报错、失败请求和验证码，导出 PDF。</li>
+  <li>同时服务其他 Harness：Codex、OpenCode 等通过独立的 JSON 运行器接入同一个 bridge，权限和标签页规则完全一样。</li>
+</ul>
+
+<h2>安装</h2>
+<p>先装 Harness 插件，再装 Chrome 扩展，最后配对。</p>
+<ul>
+  <li>Harness 插件：<code>dsh plugin --profile desktop add github:tao1020/dsh-chrome-use</code>，或在桌面版「设置 → 插件」里安装。</li>
+  <li>Chrome 扩展：<a href="https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc">Chrome 应用商店</a>。</li>
+</ul>
+<p>完整步骤、端口和配对说明见 <a href="https://github.com/tao1020/dsh-chrome-use#安装">README</a>。</p>
+
+<h2>数据怎么走</h2>
+<p>扩展默认只连接本机的 <code>127.0.0.1</code>，使用一次性配对码和后续配对令牌验证；不向作者的服务器发送页面内容，也没有统计或广告服务。读到的页面文字、截图和调试信息会进入你的 Harness 会话，并可能按你的模型设置发给模型提供方。细节见<a href="privacy.html">隐私说明</a>。</p>
+
+<h2>链接</h2>
+<ul class="links">
+  <li><a href="https://github.com/tao1020/dsh-chrome-use">GitHub 仓库</a></li>
+  <li><a href="https://github.com/tao1020/dsh-chrome-use/blob/main/README.md">README</a></li>
+  <li><a href="https://www.npmjs.com/package/dsh-chrome-use">npm</a></li>
+  <li><a href="https://github.com/tao1020/dsh-chrome-use/issues">问题反馈</a></li>
+  <li><a href="privacy.html">隐私说明</a></li>
+</ul>
+
+<footer>Apache-2.0 · 由 tao1020 维护</footer>
+
+</body>
+</html>
