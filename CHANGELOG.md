@@ -1,5 +1,16 @@
 # 更新日志
 
+## [0.26.0] - 2026-12-09
+
+### 新增
+
+- `chrome_paste`：把系统剪贴板里的文本粘进指定输入框、textarea 或 contenteditable 元素。扩展读取剪贴板后先全选目标字段再发真实粘贴（macOS 用 `meta+V`，其他平台 `ctrl+V`），页面吞掉粘贴时退回 `Input.insertText` 插入同一段文本；结果只回报字符数、输入方式和是否完成，**不返回粘贴的内容**，密码、令牌这类值因此不会进入对话记录。同站子框架走 `execCommand('insertText')`，跨域框架仍按 `FRAME_UNSUPPORTED` 处理。
+- 新增 `clipboardRead` 权限，只在 `chrome_paste` 这次调用里读取系统剪贴板；失败码 `CLIPBOARD_EMPTY`、`CLIPBOARD_READ_FAILED`、`CLIPBOARD_PASTE_REJECTED` 都带下一步建议。
+
+### 说明
+
+- `chrome_paste` 需要能显示目标标签页：窗口最小化或被完全遮挡时返回 `PAGE_HIDDEN`，不会挂起等待输入。
+
 ## [0.25.1] - 2026-12-09
 
 ### 修复

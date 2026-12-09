@@ -146,6 +146,7 @@ Agent 用 `chrome_open` 打开的标签页，在任务结束、连接断开后�
 在弹窗里关闭「前台模式」后，普通单击、原生下拉和滚动到元素直接在页面内执行，不再把 Chrome 窗口抬到最前。需要真实鼠标或键盘输入时，扩展仍会切换到目标标签页（只在该窗口内切换，不抢焦点）；窗口被最小化或完全遮挡时返回 `PAGE_HIDDEN`。需要双击、右键或浏览器用户手势时，可用 `mode="trusted"` 强制走真实鼠标事件。前台模式仍是默认行为；点击、填写等真实输入在前台模式下照旧抬窗口，原生下拉和滚动到元素不抬窗口。
 
 - 相互独立的普通文本框，用 `chrome_fill_many` 的 `mode="independent"` 一次填写，最多 20 个。字段依赖前一个字段或需要富文本编辑时，用 `mode="ordered"`。返回按字段给出 `filled` / `unverified` / `unavailable`：只读或禁用的字段单独标记，其余字段照常写入。
+- 密码、API 令牌、会话密钥这类不能写进对话记录的值，先用系统剪贴板复制好，再用 `chrome_paste` 填：扩展先全选目标字段再粘贴（失败时退回浏览器直接插入同一段文本），只回报字符数、输入方式和是否完成，绝不返回内容。剪贴板为空返回 `CLIPBOARD_EMPTY`，窗口被最小化或遮挡返回 `PAGE_HIDDEN`。
 - 用 `chrome_click` 的 `expect.response` 或 `expect.change` 点一次并验证结果；等待只接受点击之后发出的请求，页面自己的轮询不会误命中。验证超时后先检查页面状态，以免重复提交。
 - 对大页面使用 `region` 或 `includeFrames=false` 缩小快照范围。翻页时一并传入返回的 `snapshotId` 和 `nextOffset` 对应的 `offset`。
 - 调用 `chrome_performance` 查看当前会话最近 200 次浏览器调用。任务开始前传 `reset=true` 清零。报告包含工具往返耗时的 p50 和 p95、排队时间、页面等待时间及切换标签次数。这个工具只服务排障，不是面向用户的功能，正常任务不需要调用。
@@ -284,6 +285,7 @@ Tabs an agent opened with `chrome_open` used to outlive the task and pile up. Th
 Turn 「foreground mode」 off in the popup and ordinary clicks, native select controls, and scroll-to-element run inside the page without raising the Chrome window. Real mouse or keyboard input still switches the target tab within that window; a minimized or fully covered window returns `PAGE_HIDDEN`. `mode="trusted"` forces real mouse events even in background mode. Foreground mode stays the default: real input still raises the window, while native selects and scroll-to-element never do.
 
 - Use `chrome_fill_many` with `mode="independent"` for up to 20 independent native text fields; `mode="ordered"` for linked fields or rich-text editors. Each field reports `filled`, `unverified`, or `unavailable`; one read-only field no longer abandons the rest of the batch.
+- For a value that must never appear in the transcript (password, API token, session key), copy it first and fill it with `chrome_paste`: the extension selects the field's content and pastes from the system clipboard, falling back to browser insertion of the same text, and returns only the character count, the input mode and the completion flag — never the value. An empty clipboard fails with `CLIPBOARD_EMPTY`; a minimized or covered window fails with `PAGE_HIDDEN`.
 - Use `expect.response` or `expect.change` to click and verify in one call. The waiter only accepts requests started after the click, so a page's own polling cannot satisfy it. Inspect the page after an expectation times out instead of clicking again.
 - Narrow large snapshots with `region` or `includeFrames=false`; continue with the returned `snapshotId` and pass `nextOffset` as `offset`.
 - `chrome_performance` summarizes the most recent 200 browser calls for the current chat; pass `reset=true` before a task to start a new measurement. It exists for troubleshooting only, not as a user feature, and normal tasks do not need it.

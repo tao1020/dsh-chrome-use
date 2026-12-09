@@ -7,7 +7,7 @@
 // Actions that inject input into the page. For these a timeout means Chrome may
 // already have acted, so the code must not say "nothing happened".
 export const INPUT_ACTIONS = new Set([
-  'click', 'fill', 'fill_many', 'key', 'hover', 'select', 'upload', 'drag', 'scroll', 'scroll_to', 'activate', 'close', 'navigate',
+  'click', 'fill', 'fill_many', 'paste', 'key', 'hover', 'select', 'upload', 'drag', 'scroll', 'scroll_to', 'activate', 'close', 'navigate',
 ]);
 
 // Raw CDP is only input when the method says so: chrome_cdp is mostly a read
@@ -16,7 +16,7 @@ export const INPUT_ACTIONS = new Set([
 export const CDP_INPUT_METHOD = /^(?:Input\.|Page\.(?:handleJavaScriptDialog|dispatchKeyEvent|dispatchMouseEvent))/;
 
 export function needsInputLock(action, args) {
-  return ['fill', 'key', 'hover', 'drag', 'scroll', 'activate', 'close'].includes(action)
+  return ['fill', 'paste', 'key', 'hover', 'drag', 'scroll', 'activate', 'close'].includes(action)
     || (action === 'cdp' && CDP_INPUT_METHOD.test(String(args?.method ?? '')));
 }
 
@@ -67,6 +67,9 @@ const HINTS = {
   FRAME_UNSUPPORTED: { retry: 'inspect', hint: 'Cross-origin frames are not supported; ask the user to open that content in its own tab.' },
   PAGE_HIDDEN: { retry: 'user', hint: 'Chrome could not make the target visible for trusted input. Ask the user to restore the Chrome window.' },
   NOT_TEXT_INPUT: { retry: 'fix-page', hint: 'Use chrome_click or chrome_select for this control instead of chrome_fill.' },
+  CLIPBOARD_EMPTY: { retry: 'user', hint: 'The system clipboard has no text. Ask the user to copy the value, or copy it yourself where allowed, then retry.' },
+  CLIPBOARD_READ_FAILED: { retry: 'user', hint: 'Chrome refused to read the clipboard. The extension needs the clipboardRead permission and a reachable offscreen document; ask the user to reload the extension.' },
+  CLIPBOARD_PASTE_REJECTED: { retry: 'fix-page', hint: 'The field took neither a paste nor direct insertion. Click into it first and confirm it accepts text before retrying.' },
   DUPLICATE_FIELD: { retry: 'fix-args', hint: 'The same element was passed for two fields; pass one distinct ref per field.' },
   FIELD_UNAVAILABLE: { retry: 'fix-args', hint: 'At least one field is read-only or disabled. The batch still writes the rest and reports that field as unavailable, so drop it or fill it another way.' },
   INPUT_SYNTHETIC_REJECTED: { retry: 'fix-page', hint: 'The editor discarded both a real keystroke and a paste, so it only accepts input it originates itself; click into it first, then fill a single field at a time, or use chrome_cdp with Input.*.' },

@@ -83,7 +83,8 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 | `webNavigation` | permissions | 仅当调试器附加失败、且 Chrome 明确提示页面里存在其他扩展的页面（`chrome-extension://`）时，读取**当前这个标签页**的 frame 列表（URL、frameId、parentFrameId），用于告诉用户是哪个扩展、哪个 frame 拦截了调试。不在其他时机读取，不记录浏览历史。 |
 | `contextMenus` | permissions | 只在标签页右键菜单里增加「复制 DSH Chrome Use 引用」一项，方便用户把一个标签页的引用粘到 Harness 对话里。不修改其他菜单，也不读取菜单之外的操作。 |
 | `offscreen` | permissions | 仅在你点击「复制 DSH Chrome Use 引用」时创建一个不显示界面的扩展页面，用来调用系统剪贴板；它不读取页面内容，也不会在后台自动创建。 |
-| `clipboardWrite` | permissions | 只把你在菜单里主动复制的那一条标签页引用写入系统剪贴板。扩展不申请 `clipboardRead`，因此无法读取剪贴板内容。 |
+| `clipboardWrite` | permissions | 只把你在菜单里主动复制的那一条标签页引用写入系统剪贴板，以及在 `chrome_paste` 失败时不做任何剪贴板写入。 |
+| `clipboardRead` | permissions | 只服务 `chrome_paste`：当你要求 Agent 把系统剪贴板里的密码或令牌粘贴进指定输入框时，扩展读取这段文本并直接注入页面，只把字符数回报给模型，不把内容写进对话、日志或任何上传请求；没有这次调用时不读取剪贴板。 |
 
 ## Privacy & Data Use
 
@@ -139,6 +140,7 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
+| 0.26.0 | 2026-12-09 | 新增 `chrome_paste`：从系统剪贴板读取文本、先全选再粘贴进目标字段，只回报字符数和输入方式，不回传内容；页面忽略粘贴时退回浏览器直接插入同一段文本；剪贴板为空或窗口隐藏时明确报错。新增 `clipboardRead` 权限（仅此动作使用）。 | 待发布 |
 | 0.25.0 | 2026-12-07 | 关闭「前台模式」后，普通单击、原生下拉、滚动到元素直接在页面内执行，需要真实输入时才在该窗口内切换标签页；新增 `chrome_fill_many` 批量填写（按字段报告结果）、`chrome_click` 的 `expect` 等待与快照翻页；`wait_response` 只匹配本次等待开始后发出的请求。`chrome_performance` 只是排障用的耗时报告，不是面向用户的功能。默认仍是前台模式，权限清单不变。 | 待发布 |
 | 0.24.1 | 2026-12-07 | 扩展代码无变化，升版只为重新提交商店：0.24.0 的发布停在 tag 守卫（`release-v0.24.0` 落后 main 的文档提交），没有走到上传。权限清单不变。 | 已提交审核（2026-12-07） |
 | 0.23.0 | 2026-12-07 | 仅 Harness 侧 bridge 变更：端口固定为 `port.json` 记住的那个（首次 18791），被占用先重试再报错，不再自动顺延；扩展按端口保存的配对令牌因此长期有效。扩展代码与权限清单不变。 | 待发布 |

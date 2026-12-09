@@ -2119,3 +2119,98 @@ test('a cross-origin frame is read into the snapshot and clicked through its own
   // against the main document would silently act on the wrong node.
   await assert.rejects(controller.execute('hover', { tabId: 7, ref: framed.ref }), /FRAME_UNSUPPORTED/);
 });
+
+// chrome_paste reads the system clipboard through the offscreen document, so
+// the tests stub the extension globals it uses and assert that the value never
+// leaves the browser.
+function clipboardChrome(text) {
+  return {
+    runtime: {
+      id: 'test-extension',
+      getURL: path => `chrome-extension://test-extension/${path}`,
+      getContexts: async () => [{}],
+      sendMessage: async message => (message?.type === 'dsh-chrome-use:clipboard-read' ? { ok: true, text } : undefined),
+    },
+    offscreen: { createDocument: async () => {} },
+  };
+}
+
+async function withClipboard(text, run) {
+  const original = globalThis.chrome;
+  globalThis.chrome = clipboardChrome(text);
+  try { return await run(); } finally {
+    if (original === undefined) delete globalThis.chrome; else globalThis.chrome = original;
+  }
+}
+
+const PASTE_VALUE_FN = 'isContentEditable ? this.innerText';
+// The paste shortcut follows the platform: macOS uses meta, the others ctrl.
+const pasteFixture = (readValue, extra = {}, os = 'mac') => {
+  const built = fixture({
+    'Runtime.callFunctionOn': params => {
+      if (params.functionDeclaration.includes('getBoundingClientRect')) return { result: { value: { x: 20, y: 30, tag: 'INPUT', type: 'password' } } };
+      if (params.functionDeclaration.includes(PASTE_VALUE_FN)) return { result: { value: readValue() } };
+      if (params.functionDeclaration.includes('selectNodeContents')) return { result: { value: true } };
+      return { result: { value: true } };
+    },
+    ...extra,
+  });
+  built.api.runtime = { getPlatformInfo: async () => ({ os }) };
+  return built;
+};
+
+test('chrome_paste pastes from the clipboard and returns only the length', async () => {
+  const { controller, calls } = pasteFixture(() => 'tok-secret-123');
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  const result = await withClipboard('tok-secret-123', () => controller.execute('paste', { tabId: 7, ref: snapshot.elements[1].ref }));
+  assert.equal(result.action, 'paste');
+  assert.equal(result.completed, true);
+  assert.equal(result.inputMode, 'keys');
+  assert.equal(result.length, 14);
+  assert.ok(!JSON.stringify(result).includes('tok-secret'), 'the clipboard text must never reach the tool result');
+  const pasteKey = calls.find(([name, params]) => name === 'Input.dispatchKeyEvent' && params.commands?.includes('paste'));
+  assert.ok(pasteKey, 'a real paste shortcut is dispatched');
+  assert.equal(pasteKey[1].modifiers, 4, 'macOS pastes with meta, everything else with ctrl');
+  assert.ok(!calls.some(([name]) => name === 'Input.insertText'), 'the direct insertion path is the fallback only');
+});
+
+test('chrome_paste falls back to browser insertion when the page ignores the paste', async () => {
+  const { controller, calls } = pasteFixture(() => (calls.some(([name]) => name === 'Input.insertText') ? 'tok-secret-123' : ''));
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  const result = await withClipboard('tok-secret-123', () => controller.execute('paste', { tabId: 7, ref: snapshot.elements[1].ref }));
+  assert.equal(result.inputMode, 'insertText');
+  assert.equal(result.length, 14);
+  assert.ok(!JSON.stringify(result).includes('tok-secret'));
+});
+
+test('chrome_paste refuses an empty clipboard instead of clearing the field', async () => {
+  const { controller } = pasteFixture(() => '');
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  await withClipboard('', async () => {
+    await assert.rejects(controller.execute('paste', { tabId: 7, ref: snapshot.elements[1].ref }), /CLIPBOARD_EMPTY/);
+  });
+});
+
+test('chrome_paste reports a hidden page instead of waiting on input that would be dropped', async () => {
+  const { controller, calls } = pasteFixture(() => '', {
+    'Runtime.evaluate': params => (params.expression === 'document.visibilityState' ? { result: { value: 'hidden' } } : { result: { value: true } }),
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  calls.length = 0;
+  await withClipboard('tok-secret-123', async () => {
+    await assert.rejects(controller.execute('paste', { tabId: 7, ref: snapshot.elements[1].ref }), /PAGE_HIDDEN/);
+  });
+  assert.ok(!calls.some(([method]) => method.startsWith('Input.')), 'no input is sent to a hidden page');
+});
+
+test('chrome_paste is a tool with tabId and ref, and rejects the fill-only text argument', () => {
+  const tool = TOOLS.find(entry => entry.name === 'chrome_paste');
+  assert.ok(tool);
+  assert.deepEqual(Object.keys(tool.parameters.properties), ['tabId', 'ref']);
+  validateArgs('chrome_paste', { tabId: 7, ref: 't1-e1' });
+  assert.throws(() => validateArgs('chrome_paste', { tabId: 7, ref: 't1-e1', text: 'secret' }), /text/);
+});

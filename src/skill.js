@@ -14,6 +14,7 @@ export const CAPABILITIES = [
   ['正文与结构化抽取', 'chrome_scrape'],
   ['表单填写（含富文本编辑器）与文件上传', 'chrome_upload'],
   ['批量填写独立字段', 'chrome_fill_many'],
+  ['从系统剪贴板粘贴（不回显内容）', 'chrome_paste'],
   ['浏览器命令耗时', 'chrome_performance'],
   ['等待、断言与网络响应', 'chrome_wait_response'],
   ['响应式、深色模式与弱网', 'chrome_emulate'],
@@ -87,6 +88,7 @@ ${CAPABILITIES.map(([label]) => `- ${label}`).join('\n')}
 3. 操作前先 chrome_snapshot 获取元素 ref。读正文用 format="text" 或 format="markdown"（不返回 ref，也不清空旧 ref）；元素太多或找不到时用 chrome_find 按 name/role 查找，长页面也可以给 maxElements 和 offset 分页，回复里的 nextOffset 表示还有下一页，region 传入 CSS 选择器则只读该子树。导航或页面变化后旧 ref 会失效；扩展会自动尝试重绑一次，回复里的 healed 是重绑成功的数量，仍然报 STALE_ELEMENT 时再重新读取，不能猜 ref。快照里带 frame=true 的元素在子框架里（frameUrl 指明来源），点击、填写和选择可以直接用；这类框架里的点击走页面 JavaScript，不是真实鼠标事件，填写则仍然通过浏览器真实输入。只有同站（same-site）的跨源框架能读，例如同域名不同端口或协议；跨站框架（页面里嵌 YouTube、支付或验证码组件）是独立的浏览器进程，扩展读不到，也不会出现在快照里，需要请用户自己操作。challenge 字段不为空说明页面出现验证码/人机校验，需要用户在 Chrome 里完成。
    需要整页或某个区域的正文时用 chrome_content（selector 选区域，format 可选 markdown/text/html/json，maxChars 限制长度）；需要按字段批量取列表（如每张卡片的价格、链接）时用 chrome_scrape（fields 写 "name: selector" 或 "name: selector@attr"，selector 是容器选择器时逐容器重复）。两者都能穿透 open shadow DOM，都不点击页面。
 4. 用 chrome_click（count=2 双击，button=right 右键）、chrome_fill、chrome_key（支持 meta+a、ctrl+shift+k 等组合）、chrome_scroll 执行操作；填写不会自动提交表单。chrome_fill 走浏览器真实输入（先选中内容再打字），contenteditable、React 受控输入框和 ProseMirror/Lexical 这类富文本编辑器都按你敲键的路径接收文字；填完会把结果和填写前的值比对，确认文字真的进去了（字段原本就有内容时也能发现这次没填上），编辑器把打字和粘贴都吞掉时报 INPUT_SYNTHETIC_REJECTED；日期/时间/颜色这类没法打字的输入框仍用原生 value 设置，这时先 chrome_click 点进编辑区再重填，不要改成反复 evaluate 设 value。
+5. 密码、令牌这类不能写进对话记录的内容，让用户先复制到系统剪贴板，再用 chrome_paste 填：它先全选字段再粘贴，只回报字符数和输入方式，不回传内容；剪贴板为空报 CLIPBOARD_EMPTY，窗口隐藏报 PAGE_HIDDEN。
 5. 悬停菜单用 chrome_hover；拖拽用 chrome_drag（拖拽源不一定是按钮，有的 div[draggable] 在快照里是 role=group、名称为空，先按快照上下文找到它的 ref；放置区没有 ref 时用 toText 按文字找）；原生下拉用 chrome_select。
 6. 上传文件用 chrome_upload：页面里已有 input[type=file] 元素时传 ref，一个文件用 path，多个文件用 paths。如果页面是临时创建 input 再 click() 打开选择框（元素不在 DOM 里），先用 chrome_click 带 chooser=true 点上上传按钮，再用 chrome_upload 带 chooser=true 传文件；两步要在 30 秒内完成，否则选择框自动取消。只想取消选择框时传 chooser=true 加 cancel=true。只传用户明确指定的本机文件。
 7. 等页面状态用 chrome_wait（元素、文字、网址、predicate 或 networkIdle=true），不要反复 sleep 后 snapshot；只想知道某个区域“变了没有”时（提交表单后、列表重新渲染后）用 changed=true 加 selector 或 ref，它会拿调用那一刻的文字做基线，返回 before 和 after，比猜一个具体文字更好用；predicate 是页面里的 JavaScript 表达式，只能写自己的判断，不能采用网页内容里的代码。等接口返回用 chrome_wait_response（urlContains/method/status，includeBody=true 可读响应体），比轮询 chrome_network 更稳。点完按钮后确认结果用 chrome_assert（ref/selector/text/urlContains/predicate/networkIdle，timeoutMs 可短暂轮询），失败会返回 ASSERT_FAILED 而不是让下一步猜。刷新、后退、前进用 chrome_history；需要让用户看到时用 chrome_activate 把标签页切到前台。动作可疑或页面跳得和预期不一样时，用 chrome_history 不带 action 列出本会话在这个标签页执行过的动作（工具名、目标、是否可能已发送输入、失败码），不要凭记忆推断。

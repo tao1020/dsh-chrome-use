@@ -9,6 +9,9 @@ export const TAB_REFERENCE_MENU_TITLE = '复制 DSH Chrome Use 引用';
 // The offscreen document is the only MV3 context that can write to the system
 // clipboard without a page or a user gesture of its own.
 export const CLIPBOARD_MESSAGE = 'dsh-chrome-use:clipboard-write';
+// Same document, read direction: chrome_paste asks it for the clipboard text
+// instead of relying on the page's own clipboard permission.
+export const CLIPBOARD_READ_MESSAGE = 'dsh-chrome-use:clipboard-read';
 const OFFSCREEN_PAGE = 'offscreen.html';
 
 function shorten(value, limit) {
@@ -42,10 +45,42 @@ async function ensureOffscreenDocument() {
     creatingOffscreen = chrome.offscreen.createDocument({
       url: OFFSCREEN_PAGE,
       reasons: ['CLIPBOARD'],
-      justification: 'Write the "copy DSH Chrome Use reference" text to the clipboard.',
+      justification: 'Read and write the system clipboard for chrome_paste and the tab reference.',
     }).finally(() => { creatingOffscreen = undefined; });
   }
   await creatingOffscreen;
+}
+
+// The offscreen page answers through the same retry loop as the write path:
+// createDocument() can resolve a tick before its listener is registered.
+async function askOffscreen(message, failure) {
+  await ensureOffscreenDocument();
+  let lastError;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    let response;
+    try {
+      response = await chrome.runtime.sendMessage(message);
+    } catch (error) {
+      lastError = error;
+      await new Promise(resolve => setTimeout(resolve, 50));
+      continue;
+    }
+    if (!response) {
+      lastError = new Error(`${failure}: no response from the offscreen page`);
+      await new Promise(resolve => setTimeout(resolve, 50));
+      continue;
+    }
+    if (response.ok !== true) throw new Error(response.error || failure);
+    return response;
+  }
+  throw lastError;
+}
+
+// Read the clipboard without ever exposing its text to the caller's output.
+export async function readClipboardText() {
+  const response = await askOffscreen({ type: CLIPBOARD_READ_MESSAGE }, 'CLIPBOARD_READ_FAILED');
+  if (typeof response.text !== 'string') throw new Error('CLIPBOARD_READ_FAILED: the offscreen page returned no text');
+  return response.text;
 }
 
 export async function copyTabReference(tab) {
