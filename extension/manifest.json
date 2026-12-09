@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "dsh-chrome-use",
   "description": "Let DeepSeek Harness control Chrome tabs, with several agent sessions working in parallel.",
-  "version": "0.25.1",
+  "version": "0.26.0",
   "minimum_chrome_version": "120",
   "permissions": [
     "debugger",
@@ -14,7 +14,8 @@
     "webNavigation",
     "contextMenus",
     "offscreen",
-    "clipboardWrite"
+    "clipboardWrite",
+    "clipboardRead"
   ],
   "background": {
     "service_worker": "background.js",

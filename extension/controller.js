@@ -4,6 +4,7 @@ import { validateArgs } from './protocol.js';
 import { CHALLENGE_FN, DEEP_SELECTOR_HELPER, MARKDOWN_FN, TEXT_EXPRESSION } from './page-content.js';
 import { CDP_INPUT_METHOD, failureFromError, failureSummary } from './failures.js';
 import { fillIndependentFields } from './form-batch.js';
+import { readClipboardText } from './tab-reference.js';
 
 export function pageUrl(value) {
   const url = new URL(value);
@@ -711,6 +712,9 @@ export class BrowserController {
     const state = this.attached.get(tabId);
     const saved = state?.refs.get(args.ref);
     if (!saved?.frameId) throw new Error('STALE_ELEMENT: take a fresh snapshot');
+    // The clipboard path works in a same-site subframe through execCommand;
+    // the frame cannot receive a trusted paste keystroke of its own.
+    if (action === 'paste') return this.framePaste(tabId, args, signal);
     if (action === 'click' && (args.mode === 'trusted' || args.chooser)) {
       throw new Error('FRAME_UNSUPPORTED: trusted clicks and chooser interception are unavailable for this subframe');
     }
@@ -1700,6 +1704,135 @@ export class BrowserController {
     return options.withInput ? options.withInput(fillInOrder) : fillInOrder();
   }
 
+  // macOS reports "mac"; everything else pastes with ctrl.
+  async platformOs() {
+    if (this.platformName === undefined) {
+      try { this.platformName = String((await this.api.runtime.getPlatformInfo())?.os ?? '') || 'other'; } catch { this.platformName = 'other'; }
+    }
+    return this.platformName;
+  }
+
+  // The clipboard is the one input that must never reach this conversation:
+  // the value travels from the system clipboard into the page and only its
+  // length comes back, so a token never lands in a transcript.
+  async paste(tabId, args, signal) {
+    const text = await readClipboardText();
+    if (!text) throw new Error('CLIPBOARD_EMPTY: the system clipboard holds no text; copy the value to paste first');
+    await this.reveal(tabId, signal);
+    const objectId = await this.element(tabId, args.ref, signal);
+    const readValue = async () => {
+      const result = await this.command(tabId, 'Runtime.callFunctionOn', {
+        objectId, returnByValue: true,
+        functionDeclaration: 'function() { try { return String(this.isContentEditable ? this.innerText : this.value ?? ""); } catch { return null; } }',
+      }, signal);
+      return result?.exceptionDetails ? null : (result?.result?.value ?? null);
+    };
+    // Length is the only thing this tool may reveal; a field that normalizes
+    // whitespace around rich text is still a success.
+    const kept = value => typeof value === 'string' && (value === text || (value.trim() === text.trim() && text.trim().length > 0));
+    try {
+      const location = await this.command(tabId, 'Runtime.callFunctionOn', { objectId, returnByValue: true, functionDeclaration: POINT_FN }, signal);
+      if (location.exceptionDetails) throw new Error(clip(location.exceptionDetails.exception?.description ?? 'ELEMENT_ERROR'));
+      const position = location.result.value;
+      const textField = ['INPUT', 'TEXTAREA'].includes(position.tag) && !position.readOnly && !['file', 'checkbox', 'radio', 'submit', 'button', 'hidden'].includes(position.type);
+      if (!textField && !position.editable) throw new Error('NOT_TEXT_INPUT: chrome_paste needs text input, a textarea or a contenteditable element');
+      // Focus the way a user would, then select everything: pasting onto a
+      // selection replaces it, so the result is the clipboard text and not it
+      // appended to a caret the model cannot see.
+      await Promise.all([
+        this.command(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: position.x, y: position.y, buttons: 0 }, signal),
+        this.command(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: position.x, y: position.y, button: 'left', buttons: 1, clickCount: 1 }, signal),
+        this.command(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: position.x, y: position.y, button: 'left', buttons: 0, clickCount: 1 }, signal),
+      ]);
+      await this.command(tabId, 'Runtime.callFunctionOn', {
+        objectId, returnByValue: true,
+        functionDeclaration: `function() {
+          if (this.isContentEditable) {
+            const range = document.createRange();
+            range.selectNodeContents(this);
+            const selection = window.getSelection();
+            selection.removeAllRanges();
+            selection.addRange(range);
+          } else if (typeof this.select === 'function') this.select();
+          return true;
+        }`,
+      }, signal);
+      const os = await this.platformOs();
+      const shortcut = { key: 'v', code: 'KeyV', windowsVirtualKeyCode: 86, nativeVirtualKeyCode: 86, modifiers: os === 'mac' ? 4 : 2 };
+      await this.command(tabId, 'Input.dispatchKeyEvent', { ...shortcut, type: 'keyDown', commands: ['paste'] }, signal);
+      await this.command(tabId, 'Input.dispatchKeyEvent', { ...shortcut, type: 'keyUp' }, signal);
+      let inputMode;
+      for (let attempt = 0; attempt < 12 && inputMode === undefined; attempt++) {
+        if (kept(await readValue())) inputMode = 'keys';
+        else await sleep(25);
+      }
+      if (inputMode === undefined) {
+        // An editor that swallows a synthesized paste still takes the text
+        // through browser insertion; nothing is written to the clipboard here.
+        await this.command(tabId, 'Input.insertText', { text }, signal);
+        for (let attempt = 0; attempt < 8 && inputMode === undefined; attempt++) {
+          if (kept(await readValue())) inputMode = 'insertText';
+          else await sleep(25);
+        }
+      }
+      if (inputMode === undefined) {
+        const value = await readValue();
+        const length = typeof value === 'string' ? value.length : 0;
+        throw new Error(`CLIPBOARD_PASTE_REJECTED: the field kept ${length} of ${text.length} characters from both an OS paste and direct insertion; confirm the field accepts text, then retry`);
+      }
+      return {
+        tabId, action: 'paste', completed: true, inputMode, length: text.length,
+        note: inputMode === 'insertText'
+          ? 'The clipboard arrived through browser insertion instead of a paste event. The value was never returned; check the field before submitting.'
+          : 'Pasted from the system clipboard into the focused field and replaced its previous content. The value was never returned.',
+      };
+    } finally {
+      const cleanup = AbortSignal.timeout(1000);
+      await Promise.allSettled([this.command(tabId, 'Runtime.releaseObject', { objectId }, cleanup)]);
+    }
+  }
+
+  // A same-site subframe gets the same guarantee through execCommand: paste
+  // events do not cross into it, but its own editing command does.
+  async framePaste(tabId, args, signal) {
+    const text = await readClipboardText();
+    if (!text) throw new Error('CLIPBOARD_EMPTY: the system clipboard holds no text; copy the value to paste first');
+    const state = this.attached.get(tabId);
+    const saved = state?.refs.get(args.ref);
+    if (!saved?.frameId) throw new Error('STALE_ELEMENT: take a fresh snapshot');
+    await this.reveal(tabId, signal);
+    const lookup = `document.querySelectorAll(${JSON.stringify(FRAME_SELECTOR)})[${saved.index}]`;
+    const frameEval = async expression => {
+      try {
+        return (await this.command(tabId, 'Runtime.evaluate', { expression, contextId: saved.contextId, returnByValue: true }, signal))?.result?.value;
+      } catch (error) {
+        if (/context/i.test(String(error?.message ?? ''))) throw new Error('STALE_ELEMENT: the frame navigated while pasting; take a fresh snapshot');
+        throw error;
+      }
+    };
+    const value = await frameEval(`(() => {
+      const node = ${lookup};
+      if (!node) return 'MISSING';
+      node.focus();
+      if (node.isContentEditable) {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+      } else if ('value' in node && typeof node.select === 'function') node.select();
+      else return 'NOT_EDITABLE';
+      if (!document.execCommand('insertText', false, ${JSON.stringify(text)})) return 'REJECTED';
+      return String(node.isContentEditable ? node.innerText : node.value ?? '');
+    })()`);
+    if (value === 'MISSING') throw new Error('STALE_ELEMENT: the frame no longer holds this element; take a fresh snapshot');
+    if (value === 'NOT_EDITABLE') throw new Error('NOT_TEXT_INPUT: chrome_paste needs text input, a textarea or a contenteditable element');
+    if (value === 'REJECTED') throw new Error(`CLIPBOARD_PASTE_REJECTED: the subframe editor rejected all ${text.length} characters; confirm the field accepts text, then retry`);
+    const kept = typeof value === 'string' && (value === text || (value.trim() === text.trim() && text.trim().length > 0));
+    if (!kept) throw new Error(`CLIPBOARD_PASTE_REJECTED: the subframe field kept ${typeof value === 'string' ? value.length : 0} of ${text.length} characters; confirm the field accepts text, then retry`);
+    return { tabId, action: 'paste', frame: true, completed: true, inputMode: 'insertText', length: text.length, note: 'The clipboard text went into a same-site subframe through its own editing command and was replaced in-place; it was never returned. Confirm the result before the next step.' };
+  }
+
   async perform(action, raw, signal = new AbortController().signal, options = {}) {
     const args = validateArgs(`chrome_${action}`, raw);
     signal.throwIfAborted();
@@ -2011,6 +2144,10 @@ export class BrowserController {
       });
       const tab = await bounded(this.api.tabs.get(tabId), signal, 'tabs.get');
       return { tabId, url: clip(tab.url, 4096), title: clip(tab.title, 300), matched: matched.length, elements, truncated: matched.length > max };
+    }
+    if (action === 'paste') {
+      if (this.isFrameRef(tabId, args.ref)) return this.frameAct(tabId, 'paste', args, signal, options);
+      return this.paste(tabId, args, signal);
     }
     if (action === 'click' || action === 'fill') {
       if (this.isFrameRef(tabId, args.ref)) return this.frameAct(tabId, action, args, signal, options);

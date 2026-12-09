@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeClipboard } from '../extension/offscreen.js';
+import { readClipboard, writeClipboard } from '../extension/offscreen.js';
 
 function fakeDocument({ copyResult = true } = {}) {
   const fields = [];
@@ -15,6 +15,7 @@ function fakeDocument({ copyResult = true } = {}) {
         removed: false,
         setAttribute() {},
         select() { this.selected = true; },
+        focus() {},
         remove() { this.removed = true; },
       };
       fields.push(field);
@@ -57,4 +58,28 @@ test('a rejected copy command surfaces a write failure', async () => {
 test('text is not copied when the clipboard API is unavailable and the command rejects', async () => {
   const { document } = fakeDocument({ copyResult: false });
   await assert.rejects(writeClipboard('x', { document }), /CLIPBOARD_WRITE_FAILED/);
+});
+
+test('readClipboard prefers the async Clipboard API', async () => {
+  const { document } = fakeDocument();
+  const navigator = { clipboard: { async readText() { return '从剪贴板来的文本'; } } };
+  assert.equal(await readClipboard({ navigator, document }), '从剪贴板来的文本');
+});
+
+test('readClipboard falls back to the paste command when the async API is unavailable', async () => {
+  const { document, fields } = fakeDocument();
+  document.execCommand = name => {
+    assert.equal(name, 'paste');
+    fields.at(-1).value = '回退路径';
+    return true;
+  };
+  assert.equal(await readClipboard({ navigator: {}, document }), '回退路径');
+  assert.equal(fields.length, 1);
+  assert.equal(fields[0].removed, true, 'the temporary field is removed again');
+});
+
+test('readClipboard fails loudly when Chrome rejects the paste command', async () => {
+  const { document } = fakeDocument();
+  document.execCommand = name => { assert.equal(name, 'paste'); return false; };
+  await assert.rejects(readClipboard({ navigator: {}, document }), /CLIPBOARD_READ_FAILED/);
 });
