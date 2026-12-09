@@ -7,6 +7,7 @@ import { PORT, MAX_MESSAGE, DEADLINE_MS, PARALLEL_TABS, MESSAGE_UNREAD_MAX, CAPA
 import { classifyPairingCode, generatePairingCode, normalizePairingCode } from '../extension/pairing-code.js';
 import { portStateDir, preferencePath, readPreferredPort, writePreferredPort } from './port-selector.js';
 import { DEFAULT_HOST, normalizeServerHost } from '../extension/host.js';
+import { BrowserPerformance } from './performance.js';
 
 const equal = (a, b) => typeof a === 'string' && typeof b === 'string' && a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 const extensionOrigin = /^chrome-extension:\/\/[a-p]{32}$/;
@@ -59,6 +60,7 @@ export class Bridge {
     this.claims = new Map();
     // One in-flight command per tab. Commands without a tabId may run together.
     this.pending = new Map();
+    this.performance = new BrowserPerformance();
     this.busyTabs = new Map();
     // Chats queue here when they want a tab another chat already claimed.
     this.claimWaiters = new Map();
@@ -334,6 +336,7 @@ export class Bridge {
             this.wake(task.tabId);
             return;
           }
+          task.observeMetrics(message.metrics);
           if (message.error) {
             const error = new Error(String(message.error).slice(0, 2000));
             if (message.failure && typeof message.failure === 'object' && typeof message.failure.code === 'string') error.failure = message.failure;
@@ -420,6 +423,26 @@ export class Bridge {
   }
 
   async call(action, args, owner, signal = new AbortController().signal) {
+    if (action === 'performance') {
+      signal.throwIfAborted();
+      if (!owner) throw new Error('MISSING_CHAT_ID');
+      return this.performance.report(owner, args.reset === true);
+    }
+    const finish = this.performance.start(owner, action);
+    let metrics;
+    let ok = false;
+    try {
+      const result = await this.dispatch(action, args, owner, signal, value => {
+        if (value && typeof value === 'object' && Number.isFinite(value.browserMs)) metrics = value;
+      });
+      ok = result.completed !== false && result.expectation?.matched !== false;
+      return result;
+    } finally {
+      finish(ok, metrics);
+    }
+  }
+
+  async dispatch(action, args, owner, signal, observeMetrics) {
     signal.throwIfAborted();
     if (this.closed) throw new Error('BRIDGE_STOPPED');
     const peer = this.peer;
@@ -458,7 +481,7 @@ export class Bridge {
         closing = true;
       }
       const result = await new Promise((resolve, reject) => {
-        const task = { resolve, reject, tabId, action, interrupted: false, cleanupTimer: undefined };
+        const task = { resolve, reject, tabId, action, observeMetrics, interrupted: false, cleanupTimer: undefined };
         this.pending.set(id, task);
         if (tabId !== undefined) this.busyTabs.set(tabId, id);
         const uncertain = (code) => {

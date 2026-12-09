@@ -1,6 +1,6 @@
 # Chrome Web Store 条目 — dsh-chrome-use
 
-> Last Updated: 2026-11-26
+> Last Updated: 2026-12-05
 >
 > 本文件是 Chrome 应用商店（CWS）条目的唯一事实源：简介、详细描述、权限说明、数据披露、版本历史都以这里为准。更新商店条目前先改这里，再复制到开发者后台。
 
@@ -21,8 +21,8 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 它把 Chrome 接到本机 DeepSeek Harness，不用复制链接，也不用重复登录；首次配对后保存连接凭据，后续自动重连。
 
 能做什么
-• 点击、双击、右键、悬停、拖拽页面元素、下拉选择
-• 填写表单，按 Enter、Tab、Esc、Home、End、PageUp、PageDown，以及 meta+a、ctrl+shift+k 等组合键
+• 在后台点击常规按钮和选择下拉选项。需要真实输入时，自动切到目标标签页
+• 批量填写独立的文本框，或按顺序填写联动表单和富文本
 • 一次上传一个或多个文件
 • 等待元素出现、文字出现、网址变化或网络空闲
 • 刷新、后退、前进，把标签页切到前台
@@ -139,6 +139,8 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
+| 0.25.0 | 2026-12-07 | 关闭「前台模式」后，普通单击、原生下拉、滚动到元素直接在页面内执行，需要真实输入时才在该窗口内切换标签页；新增 `chrome_fill_many` 批量填写（按字段报告结果）、`chrome_click` 的 `expect` 等待与快照翻页；`wait_response` 只匹配本次等待开始后发出的请求。`chrome_performance` 只是排障用的耗时报告，不是面向用户的功能。默认仍是前台模式，权限清单不变。 | 待发布 |
+| 0.24.1 | 2026-12-07 | 扩展代码无变化，升版只为重新提交商店：0.24.0 的发布停在 tag 守卫（`release-v0.24.0` 落后 main 的文档提交），没有走到上传。权限清单不变。 | 已提交审核（2026-12-07） |
 | 0.23.0 | 2026-12-07 | 仅 Harness 侧 bridge 变更：端口固定为 `port.json` 记住的那个（首次 18791），被占用先重试再报错，不再自动顺延；扩展按端口保存的配对令牌因此长期有效。扩展代码与权限清单不变。 | 待发布 |
 | 0.22.0 | 2026-12-03 | `chrome_fill` 对富文本编辑器与受控输入框改为真实输入并回读确认；`chrome_storage` 默认脱敏、按 `includeValues=true` 返回明文；`chrome_cdp` 拒绝清单补充直接改页面的方法。权限清单不变。 | Published（2026-12-03 审核通过） |
 | 0.21.0 | 2026-12-03 | 新增 `chrome_cdp` 原始协议通道（带禁止清单）、`chrome_wait changed=true`、`chrome_network headers=true` 与耗时字段。权限清单不变。 | Published（2026-12-03 审核通过） |

@@ -13,6 +13,8 @@ export const CAPABILITIES = [
   ['右键复制标签页引用', '复制 DSH Chrome Use 引用'],
   ['正文与结构化抽取', 'chrome_scrape'],
   ['表单填写（含富文本编辑器）与文件上传', 'chrome_upload'],
+  ['批量填写独立字段', 'chrome_fill_many'],
+  ['浏览器命令耗时', 'chrome_performance'],
   ['等待、断言与网络响应', 'chrome_wait_response'],
   ['响应式、深色模式与弱网', 'chrome_emulate'],
   ['截图与 PDF 导出', 'chrome_pdf'],
@@ -74,6 +76,12 @@ ${CAPABILITIES.map(([label]) => `- ${label}`).join('\n')}
 
 ## 操作流程
 
+需要填写多个独立的普通文本框时，优先用 chrome_fill_many（mode="independent"，最多 20 个）。字段有联动或包含富文本编辑器时，用 mode="ordered"。查看各字段状态，再决定是否补填。页面可能已经收到部分输入。
+
+点按钮并核对结果时，用 chrome_click 的 expect.response（如 urlContains）或 expect.change（selector）。点击前会建立观察点。验证超时后先检查页面，不要再次点击。快照翻页请把 snapshotId 与 nextOffset 一起用于下一次调用的 snapshotId 和 offset。只找主页面控件时可传 includeFrames=false。
+
+分析任务用时可在开始前调用 chrome_performance（reset=true），完成后再调用一次获取统计。
+
 1. 打开新页面用 chrome_open，必须带 group（1-40 字符）。同一系列任务复用同一个组名，页面会进同一个 Chrome 标签页组。
 2. 操作已有页面时，先用 chrome_tabs 找到标签页，再用 chrome_claim 占用。一个标签页同时只能被一个会话占用；不同会话可以同时操作不同标签页。用户消息里带「[Chrome 标签页 #123]」时（用户在输入框 @ 选中的标签页，或者在标签页上右键选择“复制 DSH Chrome Use 引用”后粘贴），直接用其中的 tabId，不要再靠 chrome_tabs 从标题里猜；仍然要先 chrome_claim 占用，没权限时按 TAB_NOT_OWNED / TAB_BUSY 处理。
 3. 操作前先 chrome_snapshot 获取元素 ref。读正文用 format="text" 或 format="markdown"（不返回 ref，也不清空旧 ref）；元素太多或找不到时用 chrome_find 按 name/role 查找，长页面也可以给 maxElements 和 offset 分页，回复里的 nextOffset 表示还有下一页，region 传入 CSS 选择器则只读该子树。导航或页面变化后旧 ref 会失效；扩展会自动尝试重绑一次，回复里的 healed 是重绑成功的数量，仍然报 STALE_ELEMENT 时再重新读取，不能猜 ref。快照里带 frame=true 的元素在子框架里（frameUrl 指明来源），点击、填写和选择可以直接用；这类框架里的点击走页面 JavaScript，不是真实鼠标事件，填写则仍然通过浏览器真实输入。只有同站（same-site）的跨源框架能读，例如同域名不同端口或协议；跨站框架（页面里嵌 YouTube、支付或验证码组件）是独立的浏览器进程，扩展读不到，也不会出现在快照里，需要请用户自己操作。challenge 字段不为空说明页面出现验证码/人机校验，需要用户在 Chrome 里完成。
@@ -114,8 +122,8 @@ ${CAPABILITIES.map(([label]) => `- ${label}`).join('\n')}
 - TAB_BUSY 表示这个标签页还有命令或取消清理在运行，等它结束再操作。不同标签页的读取、等待可以并行；点击、输入、拖拽、激活等前台操作会自动排队，排队计入命令超时。
 - 多个 Harness 同时连接时，标签页占用由扩展统一管理。TAB_OWNED_BY_ANOTHER_HARNESS 不会跨 Harness 排队，不要循环重试。
 - 超时或取消会请求停止当前命令，清理确认前保留操作锁，不会自动重放。其他页面通常不受影响；清理超过 8 秒或使用旧版扩展时会断开连接。重新占用并读取页面，确认之前的操作是否已经发生。
-- 扩展弹窗有「前台模式」开关，默认开着：开着时点击、输入会把浏览器窗口抬到最前，会抢走用户正在用的应用的焦点；关掉后是后台静默模式，只在浏览器窗口内切标签页、不抢焦点。用户抱怨输入被打断时，提示他在扩展弹窗里关掉「前台模式」。chrome_activate 在任何模式都会把窗口抬到最前，除非用户明确要求看到页面，否则不要调用。
-- 后台静默模式下，窗口最小化或被系统判定完全遮挡时标签页是 hidden，操作会返回 PAGE_HIDDEN。不要为了继续任务自动调用 chrome_activate 把窗口弹出来，先告诉用户发生了什么，由用户决定。
+- 默认优先在目标标签页后台执行普通单击、下拉选择和滚动到元素。有些控件依赖真实输入，可用 chrome_click mode="trusted"。确实需要可见页面时，扩展会自动切到目标标签，有时还会抬起浏览器窗口。
+- chrome_activate 用来主动展示标签页。只有用户要求查看页面时才用它。目标页仍不可见并返回 PAGE_HIDDEN 时，说明哪一步受阻。
 - 锁只能协调本插件的操作，不能阻止用户手动切页、其他工具或网页脚本改变焦点。
 - 只支持普通 HTTP(S) 页面；不支持 chrome:// 内部页、本地文件、扩展页。同源和同站跨源 iframe 的快照、点击、填写支持（框架内的点击由页面 JavaScript 完成，个别站点可能拒绝合成事件）；跨站 iframe（如 YouTube 嵌入、第三方验证码）不可见，也不要假装点到了里面；shadow DOM 的元素会出现在快照里，open 的可以用 CSS 选择器选中，closed 的只能用 ref 操作。
 - 连接后可调用 chrome_status 查看扩展自报的 capabilities 和 version；如果 Harness 侧告诉你 missingCapabilities 不为空，说明已安装的扩展比插件旧，让用户更新扩展后再依赖那项能力。

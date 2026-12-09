@@ -19,6 +19,8 @@ test('Markdown rendering covers headings, links, lists and buttons', () => {
     element('P', [text('Read '), element('A', [text('docs')], { href: '/docs' })]),
     element('UL', [element('LI', [text('one')]), element('LI', [text('two')])]),
     element('BUTTON', [text('Save')]),
+    { ...element('INPUT', [], { 'aria-label': 'Password' }), type: 'password', value: 'fixture-secret' },
+    { ...element('INPUT'), type: 'password', value: 'unlabelled-fixture-secret' },
     element('SCRIPT', [text('ignored()')]),
   ]);
   globalThis.document = { body };
@@ -30,8 +32,21 @@ test('Markdown rendering covers headings, links, lists and buttons', () => {
     assert.match(markdown, /\[docs\]\(https:\/\/example\.com\/docs\)/);
     assert.match(markdown, /- one/);
     assert.match(markdown, /\[button: Save\]/);
+    assert.match(markdown, /\[input\(password\): Password\]/);
+    assert.ok(!markdown.includes('fixture-secret'));
     assert.ok(!markdown.includes('ignored()'));
   } finally {
     delete globalThis.document; delete globalThis.location; delete globalThis.getComputedStyle;
   }
+});
+
+test('Markdown stops traversing after the requested prefix', () => {
+  const longText = { nodeType: 3, nodeValue: 'long content '.repeat(2000) };
+  const untouched = { get nodeType() { throw new Error('content after the prefix was read'); } };
+  const body = { nodeType: 1, tagName: 'BODY', childNodes: [longText, untouched] };
+  const render = new Function(`return (${MARKDOWN_FN})`)();
+  const summary = render(body, 100, true);
+  assert.equal(summary.value, longText.nodeValue.slice(0, 100));
+  assert.equal(summary.truncated, true);
+  assert.equal(summary.charsExact, false);
 });

@@ -51,6 +51,26 @@ function hold(ws, shouldHold = () => true) {
   return { held, sent };
 }
 
+test('browser command metrics reach only the calling chat through the local report', async t => {
+  const bridge = await fixture(t);
+  const { ws } = await pair(bridge);
+  ws.on('message', bytes => {
+    const request = JSON.parse(bytes);
+    if (request.type === 'command') ws.send(JSON.stringify({
+      type: 'result', id: request.id, result: { tabs: [] },
+      metrics: { browserMs: 5, inputQueueMs: 2, pageWaitMs: 1, tabSwitches: 0 },
+    }));
+  });
+  assert.deepEqual(await bridge.call('tabs', {}, 'chat-a'), { tabs: [] });
+  const report = await bridge.call('performance', {}, 'chat-a');
+  assert.equal(report.browserMs, 5);
+  assert.equal(report.inputQueueMs, 2);
+  assert.equal(report.pageWaitMs, 1);
+  assert.equal(report.tabSwitches, 0);
+  assert.equal((await bridge.call('performance', {}, 'chat-b')).calls, 0);
+  assert.equal((await bridge.call('performance', { reset: true }, 'chat-a')).calls, 0);
+});
+
 test('reports the occupied fixed port without switching ports', async t => {
   const blocker = createServer();
   await new Promise(resolve => blocker.listen(0, '127.0.0.1', resolve));
