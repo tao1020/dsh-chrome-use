@@ -331,6 +331,14 @@ export const frameCollect = (offset, limit) => `(() => {
 })()`;
 const FRAME_COUNT = `document.querySelectorAll(${JSON.stringify(FRAME_SELECTOR)}).length`;
 
+// Actions that change the page, so the pause switch and the protected-site
+// confirmation must gate them. Read-only tools stay available while paused so
+// the model can still inspect what happened.
+const MUTATING_ACTIONS = new Set(['click', 'fill', 'fill_many', 'select', 'key', 'paste', 'upload', 'drag', 'batch']);
+const PROTECTION_MS = 15 * 60 * 1000;
+const SECRET_MS = 15000;
+const OBSERVED_ACTIONS = new Set(['click', 'fill', 'fill_many', 'select', 'key', 'paste', 'upload', 'drag', 'scroll', 'scroll_to', 'evaluate']);
+
 export class BrowserController {
   constructor(api, detached = () => {}) {
     this.api = api;
@@ -345,6 +353,12 @@ export class BrowserController {
     this.chooserPendingMs = 30000;
     this.chooserWaitMs = 500;
     this.attached = new Map();
+    // The emergency shortcut pauses every page-changing action until the user
+    // resumes; a handoff blocks one tab while the user takes over.
+    this.paused = false;
+    this.protectedOrigins = undefined;
+    this.allowances = new Map();
+    this.pendingProtections = new Map();
     // Tabs whose Chrome target vanished while the tab stayed open. Chrome does
     // not announce their later close with another detach, so onRemoved must
     // finish that notification without double-reporting an explicit release.
@@ -1059,6 +1073,26 @@ export class BrowserController {
     }
   }
 
+  // A click can legitimately open a new tab (target=_blank, window.open). Chrome
+  // reports it through onCreated with openerTabId, but only after the click has
+  // returned, so the click waits a short beat before answering.
+  async watchOpenedTab(tabId, run) {
+    const onCreated = this.api.tabs?.onCreated;
+    if (!onCreated?.addListener) return { result: await run(), openedTabId: undefined };
+    let openedTabId;
+    const listener = tab => {
+      if (openedTabId === undefined && tab?.openerTabId === tabId) openedTabId = tab.id;
+    };
+    onCreated.addListener(listener);
+    try {
+      const result = await run();
+      if (openedTabId === undefined) await new Promise(resolve => setTimeout(resolve, 200));
+      return { result, openedTabId };
+    } finally {
+      onCreated.removeListener?.(listener);
+    }
+  }
+
   async tryDomClick(tabId, ref, signal, beforeClick) {
     const state = this.attached.get(tabId);
     const objectId = await this.element(tabId, ref, signal);
@@ -1090,13 +1124,15 @@ export class BrowserController {
         if (!await dispatch(true)) return null;
         await beforeClick();
       }
-      const dispatched = await this.dispatchWithDialog(state, () => {
+      const watched = await this.watchOpenedTab(tabId, () => this.dispatchWithDialog(state, () => {
         started = true;
         return dispatch(false);
-      }, signal);
+      }, signal));
+      const dispatched = watched.result;
+      const opened = watched.openedTabId === undefined ? {} : { openedTabId: watched.openedTabId };
       dialog = dispatched.dialog;
-      if (dialog) return { tabId, action: 'click', button: 'left', count: 1, completed: true, inputMode: 'dom', dialog };
-      if (dispatched.result) return { tabId, action: 'click', button: 'left', count: 1, completed: true, inputMode: 'dom' };
+      if (dialog) return { tabId, action: 'click', button: 'left', count: 1, completed: true, inputMode: 'dom', dialog, ...opened };
+      if (dispatched.result) return { tabId, action: 'click', button: 'left', count: 1, completed: true, inputMode: 'dom', ...opened };
       if (beforeClick) throw new Error('STALE_ELEMENT: the element changed before the DOM click');
       return null;
     } catch (error) {
@@ -1594,11 +1630,21 @@ export class BrowserController {
     const tabId = Number.isSafeInteger(raw?.tabId) ? raw.tabId : undefined;
     const waitStarted = options.stats && ['wait', 'assert', 'wait_response'].includes(action) ? performance.now() : undefined;
     try {
+      // Read-only tools must not pay an extra await before they install their
+      // listeners; only page-changing actions are gated.
+      if (tabId !== undefined && (MUTATING_ACTIONS.has(action) || this.attached.get(tabId)?.handoff)) await this.guard(tabId, action, signal);
       const result = action === 'click' && raw?.expect !== undefined
         ? await this.clickWithExpectation(raw, signal, options)
         : await this.perform(action, raw, signal, options);
+      const observed = action !== 'batch' && raw?.observe === 'diff' && OBSERVED_ACTIONS.has(action) && tabId !== undefined
+        ? await this.observeDiff(tabId, signal).catch(error => {
+          signal.throwIfAborted();
+          return { obs: 'unavailable', error: String(error.message).slice(0, 300) };
+        })
+        : undefined;
       this.recordAction(tabId, action, raw, { ok: result.completed !== false && result.expectation?.matched !== false });
-      return result;
+      const redacted = this.redactResult(tabId, action, result);
+      return observed === undefined ? redacted : { ...redacted, observed };
     } catch (error) {
       error.failure = failureFromError(error, action);
       this.recordAction(tabId, action, raw, { ok: false, failure: error.failure });
@@ -1831,6 +1877,276 @@ export class BrowserController {
     const kept = typeof value === 'string' && (value === text || (value.trim() === text.trim() && text.trim().length > 0));
     if (!kept) throw new Error(`CLIPBOARD_PASTE_REJECTED: the subframe field kept ${typeof value === 'string' ? value.length : 0} of ${text.length} characters; confirm the field accepts text, then retry`);
     return { tabId, action: 'paste', frame: true, completed: true, inputMode: 'insertText', length: text.length, note: 'The clipboard text went into a same-site subframe through its own editing command and was replaced in-place; it was never returned. Confirm the result before the next step.' };
+  }
+
+  setPaused(paused, reason = 'shortcut') {
+    this.paused = Boolean(paused);
+    this.pausedReason = this.paused ? reason : undefined;
+    return { paused: this.paused, reason: this.pausedReason };
+  }
+
+  async tabOrigin(tabId, signal) {
+    const tab = await bounded(this.api.tabs.get(tabId), signal, 'tabs.get').catch(() => undefined);
+    try { return tab?.url ? new URL(tab.url).origin : undefined; } catch { return undefined; }
+  }
+
+  async loadProtections() {
+    if (this.protectedOrigins) return this.protectedOrigins;
+    let stored = [];
+    try {
+      const result = await this.api.storage?.local.get('protectedOrigins');
+      stored = Array.isArray(result?.protectedOrigins) ? result.protectedOrigins : [];
+    } catch { stored = []; }
+    this.protectedOrigins = new Set(stored.filter(origin => typeof origin === 'string'));
+    return this.protectedOrigins;
+  }
+
+  async saveProtections(origins) {
+    this.protectedOrigins = origins;
+    await this.api.storage?.local.set({ protectedOrigins: [...origins] });
+    return origins;
+  }
+
+  // Runs before any page-changing action: the emergency pause wins, then a
+  // protected origin needs either a fresh user approval or a confirmation
+  // window the user can see.
+  async guard(tabId, action, signal) {
+    const state = this.attached.get(tabId);
+    if (state?.handoff && action !== 'handoff') {
+      throw new Error('HANDOFF_ACTIVE: the user has control of this tab; wait for chrome_handoff to finish before acting');
+    }
+    if (!MUTATING_ACTIONS.has(action)) return;
+    if (this.paused) {
+      throw new Error('PAUSED: the user stopped this extension with the emergency shortcut; ask them to resume, then call chrome_protect with action=resume');
+    }
+    const origins = await this.loadProtections();
+    if (!origins.size) return;
+    const origin = await this.tabOrigin(tabId, signal);
+    if (!origin || !origins.has(origin)) return;
+    if ((this.allowances.get(origin) ?? 0) > Date.now()) return;
+    if (this.api.windows?.create && this.api.runtime?.getURL) {
+      const nonce = crypto.randomUUID();
+      const url = `${this.api.runtime.getURL('confirm.html')}?nonce=${encodeURIComponent(nonce)}&origin=${encodeURIComponent(origin)}`;
+      const win = await this.api.windows.create({ url, type: 'popup', width: 460, height: 240, focused: true }).catch(() => undefined);
+      this.pendingProtections.set(nonce, { origin, windowId: win?.id, at: Date.now() });
+    }
+    throw new Error(`PROTECTED_SITE_CONFIRM: ${origin} is protected; approve it in the confirmation window the user can see, then retry`);
+  }
+
+  async resolveProtection(nonce, allow) {
+    const pending = this.pendingProtections.get(nonce);
+    if (!pending) return { resolved: false };
+    this.pendingProtections.delete(nonce);
+    if (pending.windowId !== undefined) await this.api.windows?.remove?.(pending.windowId).catch(() => {});
+    if (allow) this.allowances.set(pending.origin, Date.now() + PROTECTION_MS);
+    return { resolved: true, origin: pending.origin, allowed: Boolean(allow) };
+  }
+
+  // A password field the model just wrote into holds a value that must not come
+  // back through a later snapshot or text read; remember it briefly.
+  rememberSecret(tabId, value) {
+    const text = String(value ?? '');
+    if (text.length < 4) return;
+    const state = this.attached.get(tabId);
+    if (!state) return;
+    const now = Date.now();
+    state.secrets = (state.secrets ?? []).filter(item => item.expires > now);
+    state.secrets.push({ value: text, expires: now + SECRET_MS });
+  }
+
+  // Mask anything remembered as secret in the outputs that carry page text.
+  redactResult(tabId, action, result) {
+    if (!result || typeof result !== 'object') return result;
+    const scrub = value => this.redact(tabId, value);
+    if (action === 'snapshot') {
+      const elements = Array.isArray(result.elements)
+        ? result.elements.map(entry => (entry && typeof entry === 'object'
+          ? { ...entry, name: scrub(entry.name), value: scrub(entry.value) }
+          : entry))
+        : result.elements;
+      return {
+        ...result,
+        ...(elements === undefined ? {} : { elements }),
+        ...(typeof result.content === 'string' ? { content: scrub(result.content) } : {}),
+      };
+    }
+    if (action === 'text' && typeof result.content === 'string') return { ...result, content: scrub(result.content) };
+    if (action === 'network') {
+      if (typeof result.text === 'string') return { ...result, text: scrub(result.text) };
+      if (typeof result.body === 'string') return { ...result, body: scrub(result.body) };
+    }
+    return result;
+  }
+
+  redact(tabId, output) {
+    if (typeof output !== 'string' || !output) return output;
+    const state = this.attached.get(tabId);
+    const now = Date.now();
+    const secrets = (state?.secrets ?? []).filter(item => item.expires > now);
+    if (!secrets.length) return output;
+    return secrets.reduce((text, item) => text.split(item.value).join('••••'), output);
+  }
+
+  async documentToken(tabId, signal) {
+    try {
+      const result = await this.command(tabId, 'Runtime.evaluate', {
+        returnByValue: true,
+        expression: `location.href + "\u0000" + String(performance.timeOrigin ?? 0) + "\u0000" + String(document.readyState)`,
+      }, signal);
+      return typeof result.result?.value === 'string' ? result.result.value : undefined;
+    } catch { return undefined; }
+  }
+
+  diffEntries(before, after) {
+    // Refs can be renumbered by a fresh snapshot, so match by ref first and
+    // fall back to role+name for whatever is left.
+    const remaining = [...before];
+    const matched = new Map();
+    for (const entry of after) {
+      const at = remaining.findIndex(candidate => candidate.ref && candidate.ref === entry.ref);
+      if (at >= 0) matched.set(entry, remaining.splice(at, 1)[0]);
+    }
+    for (const entry of after) {
+      if (matched.has(entry)) continue;
+      const at = remaining.findIndex(candidate => candidate.role === entry.role && (candidate.name ?? '') === (entry.name ?? ''));
+      if (at >= 0) matched.set(entry, remaining.splice(at, 1)[0]);
+    }
+    const addedEntries = after.filter(entry => !matched.has(entry));
+    const lines = [];
+    for (const entry of addedEntries) lines.push(`+ ${entry.role} ${JSON.stringify(entry.name ?? '')}`);
+    for (const entry of remaining) lines.push(`- ${entry.role} ${JSON.stringify(entry.name ?? '')}`);
+    let updated = 0;
+    for (const [entry, old] of matched) {
+      const changes = ['name', 'value', 'checked', 'selected', 'disabled', 'expanded']
+        .filter(field => JSON.stringify(old[field]) !== JSON.stringify(entry[field]))
+        .map(field => `${field} ${JSON.stringify(old[field] ?? null)} → ${JSON.stringify(entry[field] ?? null)}`);
+      if (!changes.length) continue;
+      updated += 1;
+      lines.push(`~ ${entry.role} ${JSON.stringify(entry.name ?? '')}: ${changes.join(', ')}`);
+    }
+    return { added: addedEntries.length, removed: remaining.length, updated, lines };
+  }
+
+  async observeDiff(tabId, signal) {
+    const state = this.attached.get(tabId);
+    if (!state) return { obs: 'unavailable' };
+    // The observation is an internal read: keep the caller's refs and revision
+    // valid, or the very ref it just clicked would turn stale.
+    const savedRefs = new Map(state.refs);
+    const savedRevision = state.revision;
+    const savedSnapshotId = state.snapshotId;
+    let snapshot;
+    try {
+      snapshot = await this.perform('snapshot', { tabId, maxElements: 200 }, signal);
+    } finally {
+      state.refs = savedRefs;
+      state.revision = savedRevision;
+      state.snapshotId = savedSnapshotId;
+    }
+    const before = state.obsBaseline;
+    state.obsBaseline = snapshot.elements;
+    if (!before) return { obs: 'baseline', elements: snapshot.elements.length, note: 'First observation: this is the baseline; later actions report what changed.' };
+    const diff = this.diffEntries(before, snapshot.elements);
+    const shown = diff.lines.slice(0, 60);
+    return {
+      obs: diff.lines.length ? 'changed' : 'unchanged',
+      added: diff.added, removed: diff.removed, updated: diff.updated,
+      lines: shown,
+      ...(diff.lines.length > shown.length ? { truncated: diff.lines.length - shown.length } : {}),
+    };
+  }
+
+  async batch(tabId, args, signal, options) {
+    const steps = args.steps ?? [];
+    const stopOnNav = args.stopOnNav !== false;
+    const results = [];
+    let token = stopOnNav ? await this.documentToken(tabId, signal) : undefined;
+    for (let index = 0; index < steps.length; index += 1) {
+      signal.throwIfAborted();
+      const step = steps[index];
+      if (stopOnNav) {
+        const current = await this.documentToken(tabId, signal);
+        if (token !== undefined && current !== undefined && current !== token) {
+          return { tabId, completed: false, stopped: 'navigated', stoppedAt: index, steps: results.length, results };
+        }
+      }
+      try {
+        await this.guard(tabId, step.action, signal);
+        const result = await this.perform(step.action, { tabId, ...(step.args ?? {}) }, signal, options);
+        results.push({ action: step.action, ...result });
+        if (result?.dialog) return { tabId, completed: false, stopped: 'dialog', stoppedAt: index, steps: results.length, results };
+      } catch (error) {
+        error.message = `batch step ${index} (${step.action}) failed: ${error.message}`;
+        throw error;
+      }
+    }
+    return { tabId, completed: true, steps: results.length, results };
+  }
+
+  async handoff(tabId, args, signal) {
+    const state = this.attached.get(tabId);
+    if (!state) throw new Error('TAB_NOT_ATTACHED: claim the tab again');
+    const timeout = Math.min(Math.max(args.timeoutSec ?? 300, 10), 600) * 1000;
+    const started = Date.now();
+    if (args.focus !== false) await this.reveal(tabId, signal).catch(() => {});
+    const banner = `(() => {
+      document.getElementById('__dsh_handoff__')?.remove();
+      const box = document.createElement('div');
+      box.id = '__dsh_handoff__';
+      box.setAttribute('role', 'status');
+      box.setAttribute('aria-live', 'polite');
+      box.textContent = ${JSON.stringify(String(args.reason)).slice(0, 220)};
+      Object.assign(box.style, { position: 'fixed', left: '50%', bottom: '24px', transform: 'translateX(-50%)',
+        zIndex: '2147483647', maxWidth: '70vw', padding: '12px 16px', borderRadius: '10px', color: '#fff',
+        background: '#111827', font: '14px/1.4 system-ui, sans-serif', boxShadow: '0 8px 24px rgba(0,0,0,.35)' });
+      const done = document.createElement('button');
+      done.textContent = '我做完了';
+      Object.assign(done.style, { marginLeft: '12px', padding: '4px 10px', borderRadius: '6px', border: '0',
+        background: '#22c55e', color: '#fff', font: '13px system-ui, sans-serif', cursor: 'pointer' });
+      done.addEventListener('click', () => { window.__dshHandoffDone = true; box.remove(); });
+      box.append(done);
+      (document.body ?? document.documentElement).append(box);
+      window.__dshHandoffDone = false;
+      return true;
+    })()`;
+    state.handoff = { reason: args.reason, started };
+    try {
+      await this.command(tabId, 'Runtime.evaluate', { returnByValue: true, expression: banner }, signal).catch(() => {});
+      while (Date.now() - started < timeout) {
+        signal.throwIfAborted();
+        await new Promise(resolve => setTimeout(resolve, 500));
+        let done = false;
+        try {
+          const answer = await this.command(tabId, 'Runtime.evaluate', { returnByValue: true, expression: 'Boolean(window.__dshHandoffDone)' }, signal);
+          done = answer.result?.value === true;
+        } catch { done = false; }
+        if (done) return { tabId, done: true, waitedMs: Date.now() - started };
+      }
+      return { tabId, done: false, timedOut: true, waitedMs: Date.now() - started, note: 'The user did not confirm in time; ask what happened instead of acting on the page.' };
+    } finally {
+      state.handoff = undefined;
+      await this.command(tabId, 'Runtime.evaluate', { returnByValue: true, expression: "document.getElementById('__dsh_handoff__')?.remove(); true" }).catch(() => {});
+    }
+  }
+
+  async protect(tabId, args, signal) {
+    if (args.action === 'resume') {
+      this.setPaused(false);
+      return { tabId, paused: false, origins: [...(await this.loadProtections())].sort() };
+    }
+    const origins = await this.loadProtections();
+    if (args.action === 'list') return { tabId, paused: this.paused, origins: [...origins].sort() };
+    let origin;
+    try { origin = new URL(args.url).origin; } catch { throw new Error('INVALID_URL: give an absolute http(s) URL'); }
+    if (!/^https?:$/.test(new URL(args.url).protocol)) throw new Error('INVALID_URL: only HTTP(S) URLs can be protected');
+    if (args.action === 'add') {
+      origins.add(origin);
+      await this.saveProtections(origins);
+      return { tabId, added: origin, origins: [...origins].sort() };
+    }
+    origins.delete(origin);
+    await this.saveProtections(origins);
+    return { tabId, removed: origin, origins: [...origins].sort() };
   }
 
   async perform(action, raw, signal = new AbortController().signal, options = {}) {
@@ -2145,6 +2461,9 @@ export class BrowserController {
       const tab = await bounded(this.api.tabs.get(tabId), signal, 'tabs.get');
       return { tabId, url: clip(tab.url, 4096), title: clip(tab.title, 300), matched: matched.length, elements, truncated: matched.length > max };
     }
+    if (action === 'batch') return this.batch(tabId, args, signal, options);
+    if (action === 'handoff') return this.handoff(tabId, args, signal);
+    if (action === 'protect') return this.protect(tabId, args, signal);
     if (action === 'paste') {
       if (this.isFrameRef(tabId, args.ref)) return this.frameAct(tabId, 'paste', args, signal, options);
       return this.paste(tabId, args, signal);
@@ -2177,14 +2496,19 @@ export class BrowserController {
         const count = action === 'fill' ? 1 : (args.count ?? 1);
         const buttons = button === 'left' ? 1 : button === 'right' ? 2 : 4;
         const state = this.attached.get(tabId);
+        // A password field's value must never come back through a later read;
+        // remember it briefly so snapshots and page text can mask it.
+        if (action === 'fill' && position.type === 'password') this.rememberSecret(tabId, args.text);
         if (args.chooser) await this.armChooser(tabId, signal);
         if (action === 'click') await options.beforeClick?.();
-        const { dialog } = await this.dispatchWithDialog(state, () => Promise.all([
+        const watched = await this.watchOpenedTab(tabId, () => this.dispatchWithDialog(state, () => Promise.all([
           cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: position.x, y: position.y, buttons: 0 }),
           cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: position.x, y: position.y, button, buttons, clickCount: count }),
           cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: position.x, y: position.y, button, buttons: 0, clickCount: count }),
-        ]), signal);
-        if (dialog) return { tabId, action, button, count, completed: true, dialog };
+        ]), signal));
+        const { dialog } = watched.result;
+        const opened = watched.openedTabId === undefined ? {} : { openedTabId: watched.openedTabId };
+        if (dialog) return { tabId, action, button, count, completed: true, dialog, ...opened };
         if (action === 'fill') {
           const selected = await cdp('Runtime.callFunctionOn', {
             objectId, returnByValue: true,
@@ -2204,13 +2528,13 @@ export class BrowserController {
           });
           if (selected.exceptionDetails) throw new Error(`INPUT_SELECTION_FAILED: ${clip(selected.exceptionDetails.exception?.description ?? 'page error', 1000)}`);
           const typed = await this.typeText(tabId, objectId, String(args.text ?? ''), signal);
-          if (typed.fallback) return { tabId, action, button, count, completed: true, note: 'The editor ignored the raw keystroke; the text went in through execCommand instead.' };
+          if (typed.fallback) return { tabId, action, button, count, completed: true, ...opened, note: 'The editor ignored the raw keystroke; the text went in through execCommand instead.' };
         }
         if (args.chooser) {
           const caught = await this.waitChooser(tabId, this.chooserWaitMs, signal);
           return { tabId, action, button, count, completed: true, chooserArmed: true, chooserMode: caught?.mode ?? null, chooserFrameId: caught?.frameId ?? null };
         }
-        return { tabId, action, button, count, completed: true };
+        return { tabId, action, button, count, completed: true, ...opened };
       } finally {
         // Release remotely allocated handles even after a failed action. Detach also releases them on disconnect.
         await this.command(tabId, 'Runtime.releaseObject', { objectId }, AbortSignal.timeout(1000)).catch(() => {});
@@ -2606,13 +2930,23 @@ export class BrowserController {
     if (action === 'screenshot') {
       if (args.fullPage && (args.ref || args.selector)) throw new Error('SCREENSHOT_TARGET: fullPage cannot be combined with ref or selector');
       if (args.ref && args.selector) throw new Error('SCREENSHOT_TARGET: give only one of ref or selector');
+      const format = args.format ?? 'png';
+      const shot = { format, ...(format === 'jpeg' ? { quality: Math.round(args.quality ?? 75) } : {}) };
+      // Downscaling keeps inline screenshots small: clip.scale is the only knob
+      // that resizes without a second decode, and it preserves the aspect ratio.
+      const scaleFor = width => args.maxWidth && width > args.maxWidth ? args.maxWidth / width : 1;
+      const capture = async (clip, beyondViewport) => {
+        const image = await cdp('Page.captureScreenshot', { ...shot, captureBeyondViewport: beyondViewport, ...(clip ? { clip } : {}) });
+        const scale = clip ? clip.scale : 1;
+        return { tabId, ...image, format, ...(scale < 1 ? { scale } : {}) };
+      };
       if (args.fullPage) {
         const metrics = await cdp('Page.getLayoutMetrics');
         const size = metrics.cssContentSize ?? metrics.contentSize;
         const width = Math.ceil(size?.width ?? 0), height = Math.ceil(size?.height ?? 0);
         if (!width || !height) throw new Error('SCREENSHOT_EMPTY: the page has no layout size');
         if (width > 8000 || height > 20000) throw new Error(`SCREENSHOT_TOO_LARGE: ${width}x${height}`);
-        return cdp('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true, clip: { x: 0, y: 0, width, height, scale: 1 } });
+        return capture({ x: 0, y: 0, width, height, scale: scaleFor(width) }, true);
       }
       if (args.ref || args.selector) {
         let rect;
@@ -2644,9 +2978,16 @@ export class BrowserController {
         }
         if (!rect.width || !rect.height) throw new Error('SCREENSHOT_EMPTY: the element has no visible size');
         if (rect.width > 8000 || rect.height > 20000) throw new Error(`SCREENSHOT_TOO_LARGE: ${rect.width}x${rect.height}`);
-        return cdp('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true, clip: { x: rect.x, y: rect.y, width: rect.width, height: rect.height, scale: 1 } });
+        return capture({ x: rect.x, y: rect.y, width: rect.width, height: rect.height, scale: scaleFor(rect.width) }, true);
       }
-      return cdp('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+      if (!args.maxWidth && format === 'png') return capture(null, false);
+      // A viewport capture needs an explicit clip for either jpeg or a scale,
+      // otherwise Chrome ignores both options.
+      const metrics = await cdp('Page.getLayoutMetrics');
+      const viewport = metrics.cssLayoutViewport ?? metrics.layoutViewport;
+      const width = Math.ceil(viewport?.clientWidth ?? 0), height = Math.ceil(viewport?.clientHeight ?? 0);
+      if (!width || !height) throw new Error('SCREENSHOT_EMPTY: the page has no viewport size');
+      return capture({ x: 0, y: 0, width, height, scale: scaleFor(width) }, false);
     }
     if (action === 'pdf') {
       const result = await cdp('Page.printToPDF', {

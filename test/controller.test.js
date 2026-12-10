@@ -8,6 +8,7 @@ function fixture(overrides = {}) {
   const listeners = {};
   const groups = [];
   const api = {
+    runtime: { getURL: path => `chrome-extension://test/${path}` },
     tabs: {
       onRemoved: { addListener(fn) { listeners.removed = fn; } },
       get: async id => ({ id, url: 'https://example.com/', title: 'Example', windowId: 1 }),
@@ -17,7 +18,15 @@ function fixture(overrides = {}) {
       update: async (id, info) => { calls.push(['tabs.update', { id, ...info }]); return { id, ...info }; },
       remove: async id => { calls.push(['tabs.remove', id]); },
     },
-    windows: { update: async (id, info) => { calls.push(['windows.update', { id, ...info }]); return { id, ...info }; } },
+    windows: {
+      update: async (id, info) => { calls.push(['windows.update', { id, ...info }]); return { id, ...info }; },
+      create: async options => { calls.push(['windows.create', options]); return { id: 91, ...options }; },
+      remove: async id => { calls.push(['windows.remove', id]); },
+    },
+    storage: { local: {
+      get: async key => ({ [key]: (overrides.storage ?? {})[key] }),
+      set: async values => { overrides.storage = { ...(overrides.storage ?? {}), ...values }; calls.push(['storage.set', values]); },
+    } },
     downloads: { search: async options => { calls.push(['downloads.search', options]); return overrides['downloads.search'] ? overrides['downloads.search'](options) : []; } },
     tabGroups: {
       query: async info => { calls.push(['tabGroups.query', info]); return groups; },
@@ -1052,7 +1061,7 @@ test('reload waits for load and reports the refreshed tab', async () => {
 
 test('screenshot captures the full page or one element with a page clip', async () => {
   const { controller, calls } = fixture({
-    'Page.getLayoutMetrics': () => ({ cssContentSize: { width: 1200, height: 3000 } }),
+    'Page.getLayoutMetrics': () => ({ cssContentSize: { width: 1200, height: 3000 }, cssLayoutViewport: { clientWidth: 1200, clientHeight: 800 } }),
     'Page.captureScreenshot': () => ({ data: 'png' }),
   });
   await controller.execute('claim', { tabId: 7 });
@@ -1067,6 +1076,47 @@ test('screenshot captures the full page or one element with a page clip', async 
   assert.deepEqual(shot.clip, { x: 10, y: 20, width: 100, height: 50, scale: 1 });
 
   await assert.rejects(controller.execute('screenshot', { tabId: 7, fullPage: true, ref: 'r' }), /SCREENSHOT_TARGET/);
+});
+
+test('screenshot downscales with maxWidth and passes jpeg options through', async () => {
+  const { controller, calls } = fixture({
+    'Page.getLayoutMetrics': () => ({ cssContentSize: { width: 1200, height: 3000 }, cssLayoutViewport: { clientWidth: 1200, clientHeight: 800 } }),
+    'Page.captureScreenshot': params => ({ data: 'png', format: params.format }),
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const full = await controller.execute('screenshot', { tabId: 7, fullPage: true, maxWidth: 600, format: 'jpeg', quality: 80 });
+  let shot = calls.filter(([method]) => method === 'Page.captureScreenshot').at(-1)[1];
+  assert.deepEqual(shot.clip, { x: 0, y: 0, width: 1200, height: 3000, scale: 0.5 });
+  assert.equal(shot.format, 'jpeg');
+  assert.equal(shot.quality, 80);
+  assert.equal(full.scale, 0.5);
+  assert.equal(full.format, 'jpeg');
+
+  await controller.execute('screenshot', { tabId: 7 });
+  shot = calls.filter(([method]) => method === 'Page.captureScreenshot').at(-1)[1];
+  assert.equal(shot.clip, undefined, 'a plain PNG viewport still captures beyond no clip');
+
+  const viewport = await controller.execute('screenshot', { tabId: 7, format: 'jpeg' });
+  shot = calls.filter(([method]) => method === 'Page.captureScreenshot').at(-1)[1];
+  assert.deepEqual(shot.clip, { x: 0, y: 0, width: 1200, height: 800, scale: 1 });
+  assert.equal(shot.format, 'jpeg');
+  assert.equal(viewport.format, 'jpeg');
+});
+
+test('a click reports the tab it opened and stops listening afterwards', async () => {
+  const { controller, api } = fixture();
+  let created;
+  api.tabs.onCreated = {
+    addListener(fn) { created = fn; },
+    removeListener(fn) { if (created === fn) created = undefined; },
+  };
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  const click = controller.execute('click', { tabId: 7, ref: snapshot.elements[0].ref });
+  setTimeout(() => created?.({ id: 99, openerTabId: 7 }), 30);
+  const result = await click;
+  assert.equal(result.openedTabId, 99);
+  assert.equal(created, undefined, 'the listener is removed after the click');
 });
 
 test('click hit-testing accepts the shadow host that renders the target', async () => {
@@ -2210,7 +2260,99 @@ test('chrome_paste reports a hidden page instead of waiting on input that would 
 test('chrome_paste is a tool with tabId and ref, and rejects the fill-only text argument', () => {
   const tool = TOOLS.find(entry => entry.name === 'chrome_paste');
   assert.ok(tool);
-  assert.deepEqual(Object.keys(tool.parameters.properties), ['tabId', 'ref']);
+  assert.deepEqual(Object.keys(tool.parameters.properties), ['tabId', 'ref', 'observe']);
   validateArgs('chrome_paste', { tabId: 7, ref: 't1-e1' });
   assert.throws(() => validateArgs('chrome_paste', { tabId: 7, ref: 't1-e1', text: 'secret' }), /text/);
+});
+
+test('observe diff reports a baseline first and then only what changed', async () => {
+  const { controller } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  const ref = snapshot.elements[0].ref;
+  const first = await controller.execute('click', { tabId: 7, ref, mode: 'trusted', observe: 'diff' });
+  assert.equal(first.observed.obs, 'baseline');
+  const second = await controller.execute('click', { tabId: 7, ref, mode: 'trusted', observe: 'diff' });
+  assert.equal(second.observed.obs, 'unchanged');
+});
+
+test('batch stops at the step that navigated', async () => {
+  let token = 'A';
+  const { controller } = fixture({
+    'Runtime.evaluate': params => ({ result: { value: String(params.expression).includes('location.href') ? token : true } }),
+    'Input.dispatchKeyEvent': () => { token = 'B'; return {}; },
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const result = await controller.execute('batch', {
+    tabId: 7,
+    steps: [{ action: 'key', args: { key: 'Tab' } }, { action: 'key', args: { key: 'Tab' } }],
+  });
+  assert.equal(result.completed, false);
+  assert.equal(result.stopped, 'navigated');
+  assert.equal(result.stoppedAt, 1);
+  assert.equal(result.results.length, 1);
+});
+
+test('handoff blocks other actions until the user presses its banner button', async () => {
+  const { controller } = fixture({ 'Runtime.evaluate': () => ({ result: { value: true } }) });
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  const ref = snapshot.elements[0].ref;
+  const running = controller.execute('handoff', { tabId: 7, reason: 'log in with 2FA', focus: false, timeoutSec: 10 });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await assert.rejects(controller.execute('click', { tabId: 7, ref, mode: 'trusted' }), /HANDOFF_ACTIVE/);
+  const result = await running;
+  assert.equal(result.done, true);
+  const after = await controller.execute('click', { tabId: 7, ref, mode: 'trusted' });
+  assert.equal(after.completed, true);
+});
+
+test('a protected origin asks the user once and then allows the action', async () => {
+  const { controller, calls } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const { origins } = await controller.execute('protect', { tabId: 7, action: 'add', url: 'https://example.com/secret' });
+  assert.deepEqual(origins, ['https://example.com']);
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  const ref = snapshot.elements[0].ref;
+  await assert.rejects(controller.execute('click', { tabId: 7, ref, mode: 'trusted' }), /PROTECTED_SITE_CONFIRM/);
+  assert.ok(calls.some(([name, options]) => name === 'windows.create' && String(options.url).includes('confirm.html')));
+  const nonce = [...controller.pendingProtections.keys()][0];
+  await controller.resolveProtection(nonce, true);
+  const allowed = await controller.execute('click', { tabId: 7, ref, mode: 'trusted' });
+  assert.equal(allowed.completed, true);
+});
+
+test('the emergency pause rejects page changes until resumed', async () => {
+  const { controller } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  const ref = snapshot.elements[0].ref;
+  controller.setPaused(true, 'shortcut');
+  await assert.rejects(controller.execute('click', { tabId: 7, ref, mode: 'trusted' }), /PAUSED/);
+  await controller.execute('protect', { tabId: 7, action: 'resume' });
+  const resumed = await controller.execute('click', { tabId: 7, ref, mode: 'trusted' });
+  assert.equal(resumed.completed, true);
+});
+
+test('remembered secrets are masked in network and snapshot output', async () => {
+  const { controller } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  controller.rememberSecret(7, 'hunter2-secret');
+  const snapshot = controller.redactResult(7, 'snapshot', { content: 'token hunter2-secret here', elements: [{ ref: 'a', name: 'hunter2-secret' }] });
+  assert.equal(snapshot.content, 'token •••• here');
+  assert.equal(snapshot.elements[0].name, '••••');
+  const network = controller.redactResult(7, 'network', { text: 'value=hunter2-secret' });
+  assert.equal(network.text, 'value=••••');
+});
+
+test('diffEntries falls back to role and name when a snapshot renumbers refs', () => {
+  const { controller } = fixture();
+  const diff = controller.diffEntries(
+    [{ ref: 'e1', role: 'button', name: 'Save' }, { ref: 'e2', role: 'textbox', name: 'Query' }],
+    [{ ref: 'e9', role: 'button', name: 'Save' }, { ref: 'e10', role: 'button', name: 'Cancel' }],
+  );
+  assert.equal(diff.added, 1);
+  assert.equal(diff.removed, 1);
+  assert.equal(diff.updated, 0);
+  assert.deepEqual(diff.lines, ['+ button "Cancel"', '- textbox "Query"']);
 });

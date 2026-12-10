@@ -87,6 +87,13 @@ function closeSourceFor(tabId) {
   return note.source;
 }
 
+// The emergency shortcut stops page-changing actions even when the popup is
+// closed; resuming is explicit through chrome_protect action=resume.
+try {
+  chrome.commands.onCommand.addListener(command => {
+    if (command === 'emergency-stop') controller.setPaused(true, 'shortcut');
+  });
+} catch {}
 const controller = new BrowserController(chrome, (tabId, reason, details = {}) => {
   const owner = leases.get(tabId)?.client;
   if (!owner) return;
@@ -1114,7 +1121,17 @@ async function restoreConnections() {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
-  if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('popup.html')) return false;
+  if (sender.id !== chrome.runtime.id) return false;
+  // The confirmation window answers for a protected origin; it is a separate
+  // extension page with no other privileges.
+  if (sender.url === chrome.runtime.getURL('confirm.html')) {
+    if (message?.type !== 'protected-site-answer') return false;
+    Promise.resolve(controller.resolveProtection(String(message.nonce ?? ''), Boolean(message.allow)))
+      .then(result => respond({ ok: true, ...result }))
+      .catch(error => respond({ ok: false, error: String(error?.message ?? error).slice(0, 500) }));
+    return true;
+  }
+  if (sender.url !== chrome.runtime.getURL('popup.html')) return false;
   (async () => {
     if (message.action === 'connect') {
       const raw = String(message.code ?? '').trim();

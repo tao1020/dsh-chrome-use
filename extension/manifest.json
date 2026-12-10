@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "dsh-chrome-use",
   "description": "Let DeepSeek Harness control Chrome tabs, with several agent sessions working in parallel.",
-  "version": "0.26.0",
+  "version": "0.28.0",
   "minimum_chrome_version": "120",
   "permissions": [
     "debugger",
@@ -39,5 +39,13 @@
     "32": "icon-32.png",
     "48": "icon-48.png",
     "128": "icon-128.png"
+  },
+  "commands": {
+    "emergency-stop": {
+      "suggested_key": {
+        "default": "Alt+Shift+X"
+      },
+      "description": "Stop dsh-chrome-use: reject every page-changing action until resumed"
+    }
   }
 }
