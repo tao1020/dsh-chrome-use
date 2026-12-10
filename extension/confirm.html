@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Allow one protected-site action?</title>
+  <style>
+    body { margin: 0; padding: 18px; font: 13px/1.5 -apple-system, system-ui, sans-serif; color: #1d1d1f; }
+    p { margin: 0 0 12px; }
+    strong { word-break: break-all; }
+    button { padding: 5px 14px; border-radius: 6px; border: 1px solid #c9c9cf; background: #fff; font: inherit; cursor: pointer; }
+    button#allow { background: #1d6ff2; border-color: #1d6ff2; color: #fff; margin-right: 8px; }
+  </style>
+</head>
+<body>
+  <p>Allow <strong id="origin">this site</strong> to receive page-changing actions for the next 15 minutes?</p>
+  <button id="allow">Allow 15 minutes</button><button id="deny">Don't allow</button>
+  <script src="confirm.js"></script>
+</body>
+</html>

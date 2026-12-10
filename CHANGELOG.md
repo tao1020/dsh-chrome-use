@@ -1,5 +1,28 @@
 # 更新日志
 
+## [0.28.0] - 2026-12-10
+
+### 新增
+
+- 动作后的页面变化：`chrome_click`、`chrome_fill`、`chrome_fill_many`、`chrome_select`、`chrome_key`、`chrome_paste` 等改页面动作支持 `observe: "diff"`。第一次调用记录基线，之后每次只回报新增、消失和被改动的元素（`added` / `removed` / `updated` 和 `+ - ~` 行），不用再整页重读一遍快照。
+- `chrome_batch`：一次调用串行执行最多 12 个动作（click、fill、select、key、hover、scroll、wait、assert 等）。页面在两步之间跳转时默认停下并回报 `stopped: "navigated"`，避免拿旧 ref 在导航后的新页面上乱点。
+- 敏感值脱敏：写进密码框的值会在 15 秒内从快照、正文、网络响应里被替换成 `••••`，模型读过页面也拿不到刚填的密码或 token。
+- `chrome_handoff`：把标签页暂时交还给用户（比如扫二维码、输短信验证码）。页面上显示一条“我做完了”的横幅，在此期间其他操作会被拒绝（`HANDOFF_ACTIVE`），用户点完之后返回 `done: true`。
+- `chrome_protect`：把某个站点登记为受保护站点（`action=add|remove|list`）。受保护站点上的改页面动作会先弹一个确认窗口，用户点“允许 15 分钟”后同类操作才放行，否则返回 `PROTECTED_SITE_CONFIRM`。
+- 紧急暂停：`Alt+Shift+X` 立即停掉所有改页面动作，直到调用 `chrome_protect` 的 `action=resume`；扩展在被怀疑跑偏时有这个总闸。
+
+### 说明
+
+- 插入反射（diff、脱敏、暂停）都不改变既有工具的参数和返回结构；不开 `observe` 时行为与 0.27.0 相同。
+
+
+## [0.27.0] - 2026-12-10
+
+### 新增
+
+- `chrome_screenshot` 支持 `format`、`quality` 和 `maxWidth`：`format=jpeg` 配 `quality` 显著减小体积，`maxWidth` 按 CSS 像素等比缩小整张图（整页、元素、视口都支持）。桥接层按真实格式校验文件头并按 `.jpg` / `.png` 落盘，`inline=true` 也按对应 MIME 返回，方便先缩图再送模型以省 token。
+- `chrome_click` 的回执增加 `openedTabId`：点击打开新标签页（`target=_blank`、`window.open`）时直接告诉调用方新标签的 id，不用再靠 `chrome_tabs` 猜。
+
 ## [0.26.0] - 2026-12-09
 
 ### 新增

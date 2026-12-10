@@ -568,6 +568,28 @@ try {
   await action('release', { tabId: backgroundTab });
   await setForegroundMode(true);
 
+  // A plain click that opens a tab must say so, and a jpeg screenshot must come
+  // back as jpeg and actually be scaled down.
+  await pageEval(`(() => {
+    const link = document.createElement('a');
+    link.id = 'new-tab-link';
+    link.href = 'about:blank';
+    link.target = '_blank';
+    link.textContent = 'Open in a new tab';
+    document.body.append(link);
+    return true;
+  })()`);
+  const newTabLink = (await action('find', { tabId, role: 'link', name: 'Open in a new tab' })).elements[0]?.ref;
+  check(newTabLink, 'the new-tab fixture link is missing from the snapshot');
+  const opened = await action('click', { tabId, ref: newTabLink });
+  check(Number.isSafeInteger(opened.openedTabId) && opened.openedTabId !== tabId,
+    'a click that opened a tab did not report openedTabId');
+  await workerEval(`chrome.tabs.remove(${JSON.stringify(opened.openedTabId)}).catch(() => {})`);
+  const jpeg = await action('screenshot', { tabId, format: 'jpeg', maxWidth: 400 });
+  check(jpeg.format === 'jpeg' && jpeg.scale < 1 && /^\/9j\//.test(String(jpeg.data)),
+    'the jpeg screenshot did not return scaled jpeg data');
+  console.log(`integration ok: a click that opened a tab reported openedTabId; a jpeg screenshot came back at scale ${jpeg.scale}`);
+
   console.log(`integration ok: extension ${expectedId} (v${packageVersion}) drove claim -> fill -> click -> wait -> assert through the extension page; plain, controlled, rich-text, date and subframe targets kept their text and a field that cancels typing was refused and the result appeared after ${waited.waitedMs}ms`);
   console.log('integration ok: a regular click stayed in the background; trusted input switched to the test tab');
 } catch (error) {

@@ -238,24 +238,28 @@ export async function apply(ctx) {
         }
         if (definition.name !== 'chrome_screenshot') return result;
         const data = result.data;
+        const format = result.format === 'jpeg' ? 'jpeg' : 'png';
         if (typeof data !== 'string' || !/^[A-Za-z0-9+/]*={0,2}$/.test(data)) throw new Error('INVALID_SCREENSHOT');
         if (data.length > 7 * 1024 * 1024) throw new Error('SCREENSHOT_TOO_LARGE: the encoded image exceeds the bridge limit; capture a smaller element or viewport');
         const bytes = Buffer.from(data, 'base64');
-        if (bytes.toString('base64') !== data || !bytes.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]))) throw new Error('INVALID_SCREENSHOT');
+        const signature = format === 'jpeg' ? [0xff, 0xd8, 0xff] : [137,80,78,71,13,10,26,10];
+        if (bytes.toString('base64') !== data || !bytes.subarray(0, signature.length).equals(Buffer.from(signature))) throw new Error('INVALID_SCREENSHOT');
         exec.signal.throwIfAborted();
         const directory = join(stateDir, 'screenshots');
         await mkdir(directory, { recursive: true, mode: 0o700 });
-        const path = join(directory, `${randomUUID()}.png`);
+        const extension = format === 'jpeg' ? 'jpg' : 'png';
+        const mimeType = `image/${format}`;
+        const path = join(directory, `${randomUUID()}.${extension}`);
         await writeFile(path, bytes, { mode: 0o600, flag: 'wx' });
         const kind = args.fullPage ? 'full page' : args.ref || args.selector ? 'element' : 'viewport';
-        const saved = { path, mimeType: 'image/png', bytes: bytes.length, kind, note: `${kind} screenshot saved locally. Files remain until you remove them.` };
+        const saved = { path, mimeType, bytes: bytes.length, kind, note: `${kind} screenshot saved locally. Files remain until you remove them.` };
         if (!args.inline) return saved;
         let attachments;
         try { attachments = ctx.get?.('attachments'); } catch { attachments = undefined; }
         if (typeof attachments?.saveImages !== 'function') throw new Error(`SCREENSHOT_INLINE_UNAVAILABLE: this Harness exposes no attachment service; the screenshot is at ${path}. Call again without inline=true to get the path.`);
         try { await assertImageRoute(ctx, exec); }
         catch (error) { throw new Error(`${error.message}; the screenshot is at ${path}`); }
-        const [image] = await attachments.saveImages([{ data: bytes, mediaType: 'image/png', name: 'screenshot.png' }]);
+        const [image] = await attachments.saveImages([{ data: bytes, mediaType: mimeType, name: `screenshot.${extension}` }]);
         return { ...saved, width: image.width, height: image.height, image, note: `${kind} screenshot returned to the model and saved locally. Files remain until you remove them.` };
       }, definition.name),
     });
