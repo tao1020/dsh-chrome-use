@@ -3,58 +3,105 @@
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>dsh-chrome-use</title><link rel="stylesheet" href="popup.css"></head>
 <body>
   <header>
-    <div class="brand"><img class="mark" src="icon-48.png" alt=""><div><h1>dsh-chrome-use</h1><p>连接你的所有 Harness 与浏览器</p></div></div>
-    <p class="star"><a href="https://github.com/tao1020/dsh-chrome-use" target="_blank" rel="noreferrer">喜欢这个插件？点个 Star，让更多人发现它 ⭐</a></p>
+    <img class="mark" src="icon-48.png" alt="">
+    <div class="brand-text">
+      <h1>dsh-chrome-use</h1>
+      <p class="tagline">连接你的所有 Harness 与浏览器</p>
+    </div>
+    <a class="star" href="https://github.com/tao1020/dsh-chrome-use" target="_blank" rel="noreferrer"><span aria-hidden="true">★ Star</span><span class="sr-only">喜欢这个插件？点个 Star，让更多人发现它 ⭐</span></a>
   </header>
   <main>
-    <p id="status" role="status">正在检查连接…</p>
-    <ul id="connections" aria-label="已配对的 Harness"></ul>
-    <form id="pair-form">
-      <p class="help permission" id="permission-help">连接后，Harness 可以读取和操作此 Chrome 中的所有普通网页，包括已经登录的网站。网页内容、截图和调试信息可能发送给你配置的模型服务。</p>
-      <div class="pair-row">
-        <input id="code" aria-label="配对码" inputmode="text" autocapitalize="characters" autocomplete="off" spellcheck="false" maxlength="8" placeholder="粘贴 8 位配对码">
-        <button type="submit">连接</button>
+    <section class="card" aria-label="连接状态">
+      <div class="status-row"><span class="status-dot" aria-hidden="true"></span><p id="status" role="status">正在检查连接…</p></div>
+      <ul id="connections" aria-label="已配对的 Harness"></ul>
+    </section>
+
+    <section class="card" aria-label="配对">
+      <form id="pair-form">
+        <p class="notice" id="permission-help">连接后，Harness 可以读取和操作此 Chrome 中的所有普通网页，包括已经登录的网站。网页内容、截图和调试信息可能发送给你配置的模型服务。</p>
+        <div class="pair-row">
+          <input id="code" aria-label="配对码" inputmode="text" autocapitalize="characters" autocomplete="off" spellcheck="false" maxlength="8" placeholder="粘贴 8 位配对码">
+          <button class="primary" type="submit">连接</button>
+        </div>
+        <p id="error" role="alert"></p>
+        <details class="advanced">
+          <summary>进阶：服务器地址</summary>
+          <label class="setting-title" for="server-host">Harness 所在机器</label>
+          <input id="server-host" aria-label="服务器地址" inputmode="text" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="127.0.0.1">
+          <p class="meta">默认 127.0.0.1。只接受环回或内网 IP（10/8、172.16/12、192.168/16、169.254/16、::1、fc00::/7、fe80::/10），不接受域名。改完请重新连接。</p>
+          <p class="meta">页面正文、截图和调试信息会以明文发到这台机器，所以这里只允许内网和环回地址。公网服务器请用 SSH 隧道映射到本机。</p>
+        </details>
+        <p class="pair-help"><a href="https://github.com/tao1020/dsh-chrome-use/blob/main/README.md#安装" target="_blank" rel="noreferrer">使用帮助（Help: install and pair）</a></p>
+      </form>
+    </section>
+
+    <section class="card panel" aria-label="正在调试的标签页">
+      <div class="setting">
+        <div class="setting-row">
+          <div class="setting-head">
+            <h2 class="card-title">正在调试的标签页</h2>
+            <button type="button" class="q" aria-expanded="false" aria-controls="tip-tabs" aria-label="正在调试的标签页的说明">?</button>
+          </div>
+        </div>
+        <div class="tip" id="tip-tabs"><p>连接后，AI 自动选择网页，无需逐页授权。点击“断开全部连接”可以停止全部操作。</p></div>
       </div>
-      <details class="advanced">
-        <summary>进阶：服务器地址</summary>
-        <label class="help" for="server-host">Harness 所在机器，默认 127.0.0.1。只接受环回或内网 IP（10/8、172.16/12、192.168/16、169.254/16、::1、fc00::/7、fe80::/10），不接受域名。改完请重新连接。</label>
-        <input id="server-host" aria-label="服务器地址" inputmode="text" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="127.0.0.1">
-        <p class="help">页面正文、截图和调试信息会以明文发到这台机器，所以这里只允许内网和环回地址。公网服务器请用 SSH 隧道映射到本机。</p>
-      </details>
-      <p id="error" role="alert"></p>
-      <p class="help pair-help"><a href="https://github.com/tao1020/dsh-chrome-use/blob/main/README.md#安装" target="_blank" rel="noreferrer">使用帮助（Help: install and pair）</a></p>
-    </form>
-    <section>
-      <p class="help">连接后，AI 自动选择网页，无需逐页授权。点击“断开全部连接”可以停止全部操作。</p>
-      <h2>正在调试的标签页</h2><ul id="tabs"><li>当前没有调试中的标签页</li></ul>
+      <ul id="tabs"><li>当前没有调试中的标签页</li></ul>
     </section>
-    <section aria-label="运行模式">
-      <h2>运行模式</h2>
-      <label class="mode-row"><input type="checkbox" id="foreground" checked> <span>前台模式：需要真实输入时直接前置 Chrome</span></label>
-      <p class="help">默认保持前台，行为与 0.24.0 相同。取消勾选后，普通单击、原生下拉和按元素滚动直接在页面内执行，不抢窗口焦点。</p>
-      <p class="help">后台模式下真实输入仍会在 Chrome 窗口内切换标签；窗口被最小化或完全遮挡时返回 PAGE_HIDDEN，由你恢复窗口。</p>
-    </section>
-    <section aria-label="关闭行为">
-      <h2>关闭行为</h2>
-      <label class="mode-row"><input type="checkbox" id="force-close" checked> <span>关闭时不再确认</span></label>
-      <p class="help">开：Agent 关闭标签页时直接关掉，不再弹出网页的“离开此网站？”提示，页面未保存的修改会丢弃。</p>
-      <p class="help">关：保留这个提示，由你选择离开或取消。改完立即生效。空闲标签页的自动关闭不受这里影响：它始终直接关闭，避免清扫卡在弹窗上。</p>
-    </section>
-    <section aria-label="空闲标签页">
-      <h2>空闲标签页</h2>
-      <label class="mode-row"><input type="checkbox" id="idle-close"> <span>关闭空闲标签页（默认开启）</span></label>
-      <div class="duration-row">
-        <span>空闲超过</span>
-        <input class="duration-input" id="idle-minutes" type="number" min="0" max="600" step="1" value="30" inputmode="numeric" aria-label="空闲分钟" aria-describedby="idle-error">
-        <span>分</span>
-        <input class="duration-input" id="idle-seconds" type="number" min="0" max="59" step="1" value="0" inputmode="numeric" aria-label="空闲秒" aria-describedby="idle-error">
-        <span>秒后自动关闭</span>
+
+    <section class="card settings" aria-label="行为设置">
+      <div class="setting">
+        <div class="setting-row">
+          <div class="setting-head">
+            <label class="setting-title" for="foreground">运行模式</label>
+            <button type="button" class="q" aria-expanded="false" aria-controls="tip-foreground" aria-label="运行模式的说明">?</button>
+          </div>
+          <label class="switch"><input type="checkbox" id="foreground" checked><span class="track"><span class="knob"></span></span></label>
+        </div>
+        <div class="tip" id="tip-foreground">
+          <p>前台模式：需要真实输入时直接前置 Chrome。默认保持前台，行为与 0.24.0 相同。关掉这个开关后，普通单击、原生下拉和按元素滚动直接在页面内执行，不抢窗口焦点。</p>
+          <p>后台模式下真实输入仍会在 Chrome 窗口内切换标签；窗口被最小化或完全遮挡时返回 PAGE_HIDDEN，由你恢复窗口。</p>
+        </div>
       </div>
-      <p id="idle-error" class="help error" role="alert"></p>
-      <p id="idle-tracking" class="help"></p>
-      <p class="help">默认 30 分 0 秒，可设置 1 秒到 600 分钟。开启时：Agent 打开、已经不在调试，并且超过这个时间没有操作的标签页会自动关闭。只处理 Agent 打开的页面；你自己开的、正在调试的、被占用的、固定（pinned）的标签页都不会被关。</p>
-      <p class="help">取消勾选：保留这些标签页，需要时手动用 chrome_cleanup 清理。改完立即生效。</p>
+
+      <div class="setting">
+        <div class="setting-row">
+          <div class="setting-head">
+            <label class="setting-title" for="force-close">关闭时不再确认</label>
+            <span class="setting-note">默认开</span>
+            <button type="button" class="q" aria-expanded="false" aria-controls="tip-force-close" aria-label="关闭时不再确认的说明">?</button>
+          </div>
+          <label class="switch"><input type="checkbox" id="force-close" checked><span class="track"><span class="knob"></span></span></label>
+        </div>
+        <div class="tip" id="tip-force-close">
+          <p>开：Agent 关闭标签页时直接关掉，不再弹出网页的“离开此网站？”提示，页面未保存的修改会丢弃。</p>
+          <p>关：保留这个提示，由你选择离开或取消。改完立即生效。空闲标签页的自动关闭不受这里影响：它始终直接关闭，避免清扫卡在弹窗上。</p>
+        </div>
+      </div>
+
+      <div class="setting">
+        <div class="setting-row">
+          <div class="setting-head">
+            <label class="setting-title" for="idle-close">关闭空闲标签页（默认开启）</label>
+            <button type="button" class="q" aria-expanded="false" aria-controls="tip-idle" aria-label="关闭空闲标签页的说明">?</button>
+          </div>
+          <label class="switch"><input type="checkbox" id="idle-close"><span class="track"><span class="knob"></span></span></label>
+        </div>
+        <div class="duration-row">
+          <span>空闲超过</span>
+          <input class="duration-input" id="idle-minutes" type="number" min="0" max="600" step="1" value="30" inputmode="numeric" aria-label="空闲分钟" aria-describedby="idle-error">
+          <span>分</span>
+          <input class="duration-input" id="idle-seconds" type="number" min="0" max="59" step="1" value="0" inputmode="numeric" aria-label="空闲秒" aria-describedby="idle-error">
+          <span>秒后自动关闭</span>
+        </div>
+        <p id="idle-error" class="error" role="alert"></p>
+        <p id="idle-tracking" class="meta"></p>
+        <div class="tip" id="tip-idle">
+          <p>默认 30 分 0 秒，可设置 1 秒到 600 分钟。开启时：Agent 打开、已经不在调试，并且超过这个时间没有操作的标签页会自动关闭。只处理 Agent 打开的页面；你自己开的、正在调试的、被占用的、固定（pinned）的标签页都不会被关。</p>
+          <p>关掉这个开关：保留这些标签页，需要时手动用 chrome_cleanup 清理。改完立即生效。</p>
+        </div>
+      </div>
     </section>
+
     <button id="disconnect" class="secondary">断开全部连接</button>
   </main>
   <footer>
