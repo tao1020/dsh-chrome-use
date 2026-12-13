@@ -159,6 +159,31 @@ chrome.storage.local.get('autoCloseIdleTabs').then(
   () => { idleClose.checked = true; }, // Match the default when settings cannot be read.
 );
 idleClose.addEventListener('change', () => { chrome.storage.local.set({ autoCloseIdleTabs: idleClose.checked }); });
+// Each setting keeps its long explanation behind the "?" button: hovering peeks
+// at it, clicking pins it so the text can be read (and selected) at leisure.
+// One open at a time, Escape closes, and a click elsewhere dismisses it.
+const helpButtons = [...document.querySelectorAll('.q')];
+function setTip(button, open) {
+  button.setAttribute('aria-expanded', String(open));
+  const tip = document.getElementById(button.getAttribute('aria-controls'));
+  if (tip) tip.toggleAttribute('data-open', open);
+}
+for (const button of helpButtons) {
+  button.addEventListener('click', event => {
+    event.stopPropagation();
+    const open = button.getAttribute('aria-expanded') !== 'true';
+    for (const other of helpButtons) if (other !== button) setTip(other, false);
+    setTip(button, open);
+  });
+}
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape') for (const button of helpButtons) setTip(button, false);
+});
+document.addEventListener('click', event => {
+  if (event.target.closest('.q')) return;
+  for (const button of helpButtons) setTip(button, false);
+});
+
 // Show the saved address so the popup always says which machine it dials.
 const version = chrome.runtime.getManifest().version;
 $('version').textContent = `v${version}`;

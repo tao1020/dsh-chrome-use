@@ -137,13 +137,13 @@ Agent 用 `chrome_open` 打开的标签页，在任务结束、连接断开后�
 - 默认 30 分钟，弹窗里可以改成 1 秒到 600 分钟。
 - 只处理 Agent 打开、已经不在调试、也没有被占用的标签页；你自己开的标签页、正在调试的、被 claim/lease 的、固定（pinned）的都不会被关。
 - 连接断开（Harness 退出或崩溃）时，该连接打开过的标签页仍会立刻关闭，不用等超时。
-- 弹窗的「空闲标签页」一栏会显示正在跟踪几个标签页、最早什么时候到期，便于确认清理确实在跑。
-- 不想要就取消弹窗里的勾选，设置会保存下来，清理由 `chrome_cleanup` 手动做。
+- 弹窗的「关闭空闲标签页」下面会显示正在跟踪几个标签页、最早什么时候到期，便于确认清理确实在跑。
+- 不想要就在弹窗里关掉「关闭空闲标签页」这个开关，设置会保存下来，清理由 `chrome_cleanup` 手动做。
 - 自动关闭始终直接关，不弹网页的「离开此网站？」确认（清扫等不了人工点击）；手动 `chrome_close` 仍按「关闭时不再确认」的开关执行。
 
 ### 10. 后台操作和耗时
 
-在弹窗里关闭「前台模式」后，普通单击、原生下拉和滚动到元素直接在页面内执行，不再把 Chrome 窗口抬到最前。需要真实鼠标或键盘输入时，扩展仍会切换到目标标签页（只在该窗口内切换，不抢焦点）；窗口被最小化或完全遮挡时返回 `PAGE_HIDDEN`。需要双击、右键或浏览器用户手势时，可用 `mode="trusted"` 强制走真实鼠标事件。前台模式仍是默认行为；点击、填写等真实输入在前台模式下照旧抬窗口，原生下拉和滚动到元素不抬窗口。
+在弹窗里关掉「运行模式」的开关后，普通单击、原生下拉和滚动到元素直接在页面内执行，不再把 Chrome 窗口抬到最前。需要真实鼠标或键盘输入时，扩展仍会切换到目标标签页（只在该窗口内切换，不抢焦点）；窗口被最小化或完全遮挡时返回 `PAGE_HIDDEN`。需要双击、右键或浏览器用户手势时，可用 `mode="trusted"` 强制走真实鼠标事件。前台模式仍是默认行为；点击、填写等真实输入在前台模式下照旧抬窗口，原生下拉和滚动到元素不抬窗口。
 
 - 相互独立的普通文本框，用 `chrome_fill_many` 的 `mode="independent"` 一次填写，最多 20 个。字段依赖前一个字段或需要富文本编辑时，用 `mode="ordered"`。返回按字段给出 `filled` / `unverified` / `unavailable`：只读或禁用的字段单独标记，其余字段照常写入。
 - 密码、API 令牌、会话密钥这类不能写进对话记录的值，先用系统剪贴板复制好，再用 `chrome_paste` 填：扩展先全选目标字段再粘贴（失败时退回浏览器直接插入同一段文本），只回报字符数、输入方式和是否完成，绝不返回内容。剪贴板为空返回 `CLIPBOARD_EMPTY`，窗口被最小化或遮挡返回 `PAGE_HIDDEN`。
@@ -277,12 +277,12 @@ Tabs an agent opened with `chrome_open` used to outlive the task and pile up. Th
 - Only tabs this extension opened, with no debugger attached and no lease, are closed. Your own tabs, tabs under the debugger, claimed/leased tabs and pinned tabs are never closed.
 - When a connection drops (Harness exits or crashes), the tabs that connection opened are still closed immediately rather than waiting for the timeout.
 - The popup shows how many tabs are tracked and when the oldest one is due, so cleanup is visible.
-- Clear the checkbox in the popup to keep tabs instead; that choice is stored, and `chrome_cleanup` remains available for manual cleanup.
+- Turn the "close idle tabs" switch off in the popup to keep tabs instead; that choice is stored, and `chrome_cleanup` remains available for manual cleanup.
 - The sweep always closes without the page's "Leave site?" prompt (nobody is there to answer it); manual `chrome_close` still follows the "close without confirming" setting.
 
 ### 10. Background actions and timings
 
-Turn 「foreground mode」 off in the popup and ordinary clicks, native select controls, and scroll-to-element run inside the page without raising the Chrome window. Real mouse or keyboard input still switches the target tab within that window; a minimized or fully covered window returns `PAGE_HIDDEN`. `mode="trusted"` forces real mouse events even in background mode. Foreground mode stays the default: real input still raises the window, while native selects and scroll-to-element never do.
+Turn the run-mode switch off in the popup and ordinary clicks, native select controls, and scroll-to-element run inside the page without raising the Chrome window. Real mouse or keyboard input still switches the target tab within that window; a minimized or fully covered window returns `PAGE_HIDDEN`. `mode="trusted"` forces real mouse events even in background mode. Foreground mode stays the default: real input still raises the window, while native selects and scroll-to-element never do.
 
 - Use `chrome_fill_many` with `mode="independent"` for up to 20 independent native text fields; `mode="ordered"` for linked fields or rich-text editors. Each field reports `filled`, `unverified`, or `unavailable`; one read-only field no longer abandons the rest of the batch.
 - For a value that must never appear in the transcript (password, API token, session key), copy it first and fill it with `chrome_paste`: the extension selects the field's content and pastes from the system clipboard, falling back to browser insertion of the same text, and returns only the character count, the input mode and the completion flag — never the value. An empty clipboard fails with `CLIPBOARD_EMPTY`; a minimized or covered window fails with `PAGE_HIDDEN`.

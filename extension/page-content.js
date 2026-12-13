@@ -127,9 +127,12 @@ export const CHALLENGE_FN = String.raw`function() {
 }`;
 
 // A selector lookup that also walks open shadow roots, so pages built from web
-// components can be read and scraped without a special mode.
-export const DEEP_SELECTOR_HELPER = String.raw`const queryDeep = (root, selector) => {
+// components can be read and scraped without a special mode. deep=false keeps
+// only the cheap document-root query, for callers that poll and can afford to
+// miss a shadow root until their next deep pass.
+export const DEEP_SELECTOR_HELPER = String.raw`const queryDeep = (root, selector, deep = true) => {
   try { const direct = root.querySelector(selector); if (direct) return direct; } catch { return null; }
+  if (!deep) return null;
   let seen = 0;
   for (const element of root.querySelectorAll('*')) {
     if (++seen > 20000) break;
@@ -139,10 +142,11 @@ export const DEEP_SELECTOR_HELPER = String.raw`const queryDeep = (root, selector
   }
   return null;
 };
-const queryDeepAll = (root, selector, limit = 200) => {
+const queryDeepAll = (root, selector, limit = 200, deep = true) => {
   const found = [];
   const push = node => { if (found.length >= limit) return; if (!found.includes(node)) found.push(node); };
   try { for (const node of root.querySelectorAll(selector)) push(node); } catch { return []; }
+  if (!deep) return found;
   let seen = 0;
   for (const element of root.querySelectorAll('*')) {
     if (++seen > 20000 || found.length >= limit) break;

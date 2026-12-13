@@ -581,6 +581,98 @@ test('wait requires exactly one condition and returns as soon as it is visible',
   assert.ok(result.waitedMs >= 0);
 });
 
+test('wait deep-scans shadow roots on a bounded rhythm while it keeps polling', async () => {
+  const { controller, api, listeners } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  controller.attached.get(7).mainFrameId = 'main';
+  const expressions = [];
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === 'Page.createIsolatedWorld') return { executionContextId: 42 };
+    if (method === 'Runtime.evaluate' && params.contextId === 42) return { result: { value: true } };
+    if (method === 'Runtime.evaluate') {
+      expressions.push(params.expression);
+      return { result: { value: false } };
+    }
+    return {};
+  };
+  // A busy page wakes the poll every few milliseconds; before the rhythm existed
+  // every one of those wakes ran the full shadow-root walk.
+  const wake = setInterval(() => {
+    listeners.event({ tabId: 7 }, 'Runtime.bindingCalled', { name: '__dshChromeDomChanged', executionContextId: 42 });
+  }, 5);
+  try {
+    await assert.rejects(
+      controller.execute('wait', { tabId: 7, selector: '#missing', timeoutMs: 1000 }),
+      /WAIT_TIMEOUT/,
+    );
+  } finally {
+    clearInterval(wake);
+  }
+  const shallow = expressions.filter(text => text.includes('queryDeep(document, "#missing", false)'));
+  const deep = expressions.filter(text => text.includes('queryDeep(document, "#missing", true)'));
+  assert.ok(deep.length >= 1, 'the first round deep-scans');
+  assert.ok(shallow.length > deep.length, `most polls stay on document.querySelector (shallow=${shallow.length}, deep=${deep.length})`);
+  // timeoutMs 1000 is entirely inside the last-second tail, where a deep pass is
+  // allowed at most once per 250ms: the first at 0ms, then at 250/500/750/1000,
+  // so five at most even when the loop is woken every 5ms. The old code deep
+  // scanned once per poll, which this wake rate turns into ~100+.
+  assert.ok(deep.length <= 5, `deep scans stay bounded per wait (deep=${deep.length})`);
+});
+
+test('a wait shorter than the poll gap still deep-scans after the first round', async () => {
+  const { controller, api, listeners } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  controller.attached.get(7).mainFrameId = 'main';
+  const expressions = [];
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === 'Page.createIsolatedWorld') return { executionContextId: 42 };
+    if (method === 'Runtime.evaluate' && params.contextId === 42) return { result: { value: true } };
+    if (method === 'Runtime.evaluate') {
+      expressions.push(params.expression);
+      return { result: { value: false } };
+    }
+    return {};
+  };
+  const wake = setInterval(() => {
+    listeners.event({ tabId: 7 }, 'Runtime.bindingCalled', { name: '__dshChromeDomChanged', executionContextId: 42 });
+  }, 5);
+  try {
+    await assert.rejects(
+      controller.execute('wait', { tabId: 7, selector: '#late', timeoutMs: 200 }),
+      /WAIT_TIMEOUT/,
+    );
+  } finally {
+    clearInterval(wake);
+  }
+  const deep = expressions.filter(text => text.includes('queryDeep(document, "#late", true)'));
+  // 200ms is shorter than the 250ms gap itself, so on the throttled path only the
+  // first round could ever deep-scan.
+  // after the first: a shadow-root element appearing at 100ms would be missed and
+  // the wait would time out even though it was there. Only waits at least one
+  // tail long pay the gap.
+  assert.ok(deep.length >= 2, `a short wait keeps deep-scanning (deep=${deep.length})`);
+});
+
+test('wait gone never decides absence from a shallow selector pass', async () => {
+  const { controller, api } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const expressions = [];
+  api.debugger.sendCommand = async (target, method, params) => {
+    if (method === 'Runtime.evaluate') {
+      expressions.push(params.expression);
+      // Present for the first polls, then gone, so the loop really iterates.
+      return { result: { value: expressions.length <= 2 } };
+    }
+    return {};
+  };
+  const result = await controller.execute('wait', { tabId: 7, selector: '#gone', gone: true, timeoutMs: 2000 });
+  assert.equal(result.gone, true);
+  assert.ok(expressions.length >= 3, `the absence wait polled more than once (polls=${expressions.length})`);
+  // "Gone" is decided by a miss, so a shallow pass would call a live shadow-root
+  // element gone. Every poll of an absence wait has to take the deep pass.
+  for (const expression of expressions) assert.match(expression, /queryDeep\(document, "#gone", true\)/);
+});
+
 test('the text digest notices a same-length change in the middle', async () => {
   const { TEXT_DIGEST_JS } = await import('../extension/controller.js');
   const digestOf = text => new Function('el', `${TEXT_DIGEST_JS} return digest;`)({ innerText: text, isConnected: true });

@@ -135,6 +135,28 @@ const sleep = (ms, signal) => new Promise((resolve, reject) => {
 
 const DOM_WAIT_BINDING = '__dshChromeDomChanged';
 const DOM_WAIT_WORLD = 'dsh-chrome-use-wait';
+const DEEP_POLL_TAIL_MS = 1000;
+const DEEP_POLL_MIN_GAP_MS = 250;
+
+// A deep pass walks every element to reach open shadow roots, so a selector poll
+// only pays for it on the first round, every fourth round, and inside the last
+// second before the deadline. Two passes never run closer than the nominal 250ms
+// pause: otherwise a 32ms MutationObserver would turn that last second into
+// about 31 full-tree walks instead of at most five.
+//
+// The gap only applies to waits at least one tail long. A shorter wait has too
+// few rounds for the gap to help, and applying it would skip every deep pass
+// after the first: a shadow-root element that appeared at 100ms would never be
+// seen, which is a regression against the unthrottled behaviour.
+function deepScanDue(poll, deadline) {
+  const due = poll.round === 0 || poll.round % 4 === 0 || deadline - Date.now() <= DEEP_POLL_TAIL_MS;
+  poll.round += 1;
+  if (!due) return false;
+  const throttled = deadline - poll.startedAt >= DEEP_POLL_TAIL_MS;
+  if (throttled && Date.now() - poll.lastDeepAt < DEEP_POLL_MIN_GAP_MS) return false;
+  poll.lastDeepAt = Date.now();
+  return true;
+}
 
 function waitForTabEvent(state, match, timeout, signal) {
   signal.throwIfAborted();
@@ -1418,7 +1440,7 @@ export class BrowserController {
   }
 
   // One condition evaluation shared by chrome_wait and chrome_assert.
-  async condition(tabId, args, signal, cdp, objectId) {
+  async condition(tabId, args, signal, cdp, objectId, deep = true) {
     if (args.urlContains) {
       const tab = await bounded(this.api.tabs.get(tabId), signal, 'tabs.get');
       return String(tab.url ?? '').includes(args.urlContains);
@@ -1426,7 +1448,7 @@ export class BrowserController {
     if (args.selector) {
       const result = await cdp('Runtime.evaluate', {
         returnByValue: true,
-        expression: `(() => { ${DEEP_SELECTOR_HELPER} const el = queryDeep(document, ${JSON.stringify(args.selector)}); if (!el) return false; const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && Number(s.opacity) !== 0; })()`,
+        expression: `(() => { ${DEEP_SELECTOR_HELPER} const el = queryDeep(document, ${JSON.stringify(args.selector)}, ${deep}); if (!el) return false; const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && Number(s.opacity) !== 0; })()`,
       });
       return Boolean(result.result?.value);
     }
@@ -2737,10 +2759,14 @@ export class BrowserController {
         }
         let observer;
         let observed = false;
+        const poll = { round: 0, lastDeepAt: 0, startedAt: Date.now() };
         while (true) {
           signal.throwIfAborted();
           const generation = observer?.generation;
-          const matched = await this.condition(tabId, args, signal, cdp, objectId);
+          // Absence is decided by a miss, so a shallow pass would report a
+          // shadow-root element as already gone: gone waits always deep-scan.
+          const deep = gone || deepScanDue(poll, deadline);
+          const matched = await this.condition(tabId, args, signal, cdp, objectId, deep);
           if (matched !== gone) return { tabId, waitedMs: Date.now() - started, gone };
           if (Date.now() >= deadline) throw timeoutError();
           if (!observed && (args.selector || args.ref || args.text)) {
@@ -2774,11 +2800,13 @@ export class BrowserController {
         }
         let observer;
         let observed = false;
+        const poll = { round: 0, lastDeepAt: 0, startedAt: Date.now() };
         while (true) {
           signal.throwIfAborted();
           const generation = observer?.generation;
           let matched;
-          try { matched = await this.condition(tabId, args, signal, cdp, objectId); }
+          const deep = gone || deepScanDue(poll, deadline);
+          try { matched = await this.condition(tabId, args, signal, cdp, objectId, deep); }
           catch (error) {
             if (!gone || !/WAIT_PREDICATE_ERROR/.test(error.message)) throw error;
             matched = false;
