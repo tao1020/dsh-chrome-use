@@ -1,17 +1,21 @@
 import { popupState } from './popup-state.js';
 import { DEFAULT_HOST, normalizeServerHost } from './host.js';
 import { IDLE_CLOSE_SECONDS, MAX_IDLE_CLOSE_SECONDS, IDLE_TIMEOUT_SETTING } from './idle-tabs.js';
+import { t, translateDocument } from './i18n.js';
 
+translateDocument(document);
 const $ = id => document.getElementById(id);
 // Idle tracking is otherwise invisible: show how many tabs are waiting and when
 // the oldest one is due, so "nothing is being cleaned up" is diagnosable.
 function idleTrackingText(idle) {
   if (!idle) return '';
-  if (!idle.enabled) return '自动关闭已关闭，Agent 打开的标签页会一直保留。';
-  if (!idle.tracked) return '当前没有跟踪中的标签页。';
+  if (!idle.enabled) return t('idleDisabled');
+  if (!idle.tracked) return t('idleNoTabs');
   const due = idle.nextDueAt ? new Date(idle.nextDueAt) : null;
   const clock = due ? `${String(due.getHours()).padStart(2, '0')}:${String(due.getMinutes()).padStart(2, '0')}` : '';
-  return `正在跟踪 ${idle.tracked} 个标签页${clock ? `，最早 ${clock} 到期` : ''}。`;
+  return clock
+    ? t('idleTrackingDue', [String(idle.tracked), clock])
+    : t('idleTracking', [String(idle.tracked)]);
 }
 function connectionItem(row) {
   const li = document.createElement('li');
@@ -34,7 +38,7 @@ function connectionItem(row) {
     icon.className = 'conn-warn';
     icon.textContent = '!';
     icon.title = row.error;
-    icon.setAttribute('aria-label', `连接问题：${row.error}`);
+    icon.setAttribute('aria-label', t('connectionIssue', row.error));
     detail = document.createElement('p');
     detail.className = 'conn-error';
     detail.textContent = `${row.error} ${row.hint}`;
@@ -51,7 +55,7 @@ function connectionItem(row) {
     const connect = document.createElement('button');
     connect.type = 'button';
     connect.className = 'link';
-    connect.textContent = '连接';
+    connect.textContent = t('connect');
     connect.addEventListener('click', () => act('connect', { port: row.port, ...(row.host ? { host: row.host } : {}) }));
     actions.append(connect);
   }
@@ -59,7 +63,7 @@ function connectionItem(row) {
     const forget = document.createElement('button');
     forget.type = 'button';
     forget.className = 'link';
-    forget.textContent = '忘记';
+    forget.textContent = t('forget');
     forget.addEventListener('click', () => act('forget', { port: row.port }));
     actions.append(forget);
   }
@@ -71,7 +75,7 @@ function connectionItem(row) {
 // top level), sendMessage resolves with nothing or rejects, and the popup used
 // to show a generic "no response". Probe the worker first so the user gets the
 // version and the actual fix instead of a dead end.
-const WORKER_DOWN_MESSAGE = `扩展后台脚本没有启动（v${chrome.runtime.getManifest().version}）。请打开 chrome://extensions，看这张卡片有没有红色「错误」按钮；有就先禁用再启用扩展，仍不行请到 https://github.com/tao1020/dsh-chrome-use/issues 报告版本号。`;
+const WORKER_DOWN_MESSAGE = t('workerDown', chrome.runtime.getManifest().version);
 // Any answer, including {ok:false, error}, proves the worker is running; only a
 // missing channel does not. Reading result.ok here used to call a live worker
 // with a failing status handler "not started" and hid the real error.
@@ -92,15 +96,15 @@ async function act(action, extra = {}) {
     // The dead worker's real message ("extension is not running yet", an English
     // lastError string) must not win over the version-specific hint.
     if (result === undefined && !(await workerAvailable())) throw new Error(WORKER_DOWN_MESSAGE);
-    if (!result?.ok) throw new Error(result?.error ?? '扩展没有响应，请重新打开。');
-    const show = popupState(result);
+    if (!result?.ok) throw new Error(result?.error ?? t('noResponse'));
+    const show = popupState(result, t);
     $('status').textContent = show.statusText;
     $('status').classList.toggle('connected', show.connected);
     $('connections').replaceChildren(...show.connections.map(connectionItem));
     $('tabs').replaceChildren();
-    for (const tab of result.tabs.length ? result.tabs : [{ title: '当前没有调试中的标签页' }]) {
+    for (const tab of result.tabs.length ? result.tabs : [{ title: t('tabsEmpty') }]) {
       const li = document.createElement('li');
-      li.textContent = `${tab.attached ? '正在调试 · ' : ''}${tab.title || `标签页 ${tab.id}`}`;
+      li.textContent = `${tab.attached ? t('debuggingPrefix') : ''}${tab.title || t('tabLabel', String(tab.id))}`;
       $('tabs').append(li);
     }
     $('idle-tracking').textContent = idleTrackingText(result.idle);
@@ -142,7 +146,7 @@ function readIdleTimeout() {
 function saveIdleTimeout() {
   const total = readIdleTimeout();
   if (total === null) {
-    idleError.textContent = '请输入 1 秒到 600 分钟之间的时间。';
+    idleError.textContent = t('idleError');
     return;
   }
   idleError.textContent = '';

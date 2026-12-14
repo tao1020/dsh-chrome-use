@@ -1,10 +1,10 @@
-import { mkdir, readdir, copyFile, readFile, writeFile, rm } from 'node:fs/promises';
+import { cp, mkdir, copyFile, readFile, writeFile, rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 const pkg = JSON.parse(await readFile('package.json', 'utf8'));
 await rm('dist/extension', { recursive: true, force: true });
-await mkdir('dist/extension', { recursive: true });
-for (const file of await readdir('extension')) await copyFile(`extension/${file}`, `dist/extension/${file}`);
+await mkdir('dist', { recursive: true });
+await cp('extension', 'dist/extension', { recursive: true });
 // The extension zip is a distributed copy, so carry the licence notices with it.
 for (const file of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) await copyFile(file, `dist/extension/${file}`);
 const archive = `dsh-chrome-use-${pkg.version}.zip`;

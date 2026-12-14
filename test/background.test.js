@@ -64,6 +64,13 @@ async function fixture(t, initial = {}) {
   };
   const api = {
     runtime,
+    i18n: {
+      getMessage(key) {
+        if (key === 'tabReferenceMenuTitle') return '复制 DSH Chrome Use 引用';
+        if (key === 'handoffDone') return '我做完了';
+        return '';
+      },
+    },
     contextMenus: {
       onClicked: event('contextMenuClicked'),
       create(options, callback) {

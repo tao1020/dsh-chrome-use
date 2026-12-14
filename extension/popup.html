@@ -1,111 +1,111 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>dsh-chrome-use</title><link rel="stylesheet" href="popup.css"></head>
 <body>
   <header>
     <img class="mark" src="icon-48.png" alt="">
     <div class="brand-text">
       <h1>dsh-chrome-use</h1>
-      <p class="tagline">连接你的所有 Harness 与浏览器</p>
+      <p class="tagline" data-i18n="tagline">Connect all your Harness instances with your browser</p>
     </div>
-    <a class="star" href="https://github.com/tao1020/dsh-chrome-use" target="_blank" rel="noreferrer"><span aria-hidden="true">★ Star</span><span class="sr-only">喜欢这个插件？点个 Star，让更多人发现它 ⭐</span></a>
+    <a class="star" href="https://github.com/tao1020/dsh-chrome-use" target="_blank" rel="noreferrer"><span aria-hidden="true">★ Star</span><span class="sr-only" data-i18n="starSr">Like this extension? Star it on GitHub so more people can find it ⭐</span></a>
   </header>
   <main>
-    <section class="card" aria-label="连接状态">
-      <div class="status-row"><span class="status-dot" aria-hidden="true"></span><p id="status" role="status">正在检查连接…</p></div>
-      <ul id="connections" aria-label="已配对的 Harness"></ul>
+    <section class="card" aria-label="Connection status" data-i18n-aria-label="sectionConnectionStatus">
+      <div class="status-row"><span class="status-dot" aria-hidden="true"></span><p id="status" role="status" data-i18n="statusChecking">Checking connections…</p></div>
+      <ul id="connections" aria-label="Paired Harness connections" data-i18n-aria-label="connectionsAria"></ul>
     </section>
 
-    <section class="card" aria-label="配对">
+    <section class="card" aria-label="Pairing" data-i18n-aria-label="sectionPair">
       <form id="pair-form">
-        <p class="notice" id="permission-help">连接后，Harness 可以读取和操作此 Chrome 中的所有普通网页，包括已经登录的网站。网页内容、截图和调试信息可能发送给你配置的模型服务。</p>
+        <p class="notice" id="permission-help" data-i18n="permissionHelp">Once connected, Harness can read and operate every normal web page in this Chrome, including sites you're already signed in to. Page content, screenshots, and debugging data may be sent to the model service you configured.</p>
         <div class="pair-row">
-          <input id="code" aria-label="配对码" inputmode="text" autocapitalize="characters" autocomplete="off" spellcheck="false" maxlength="8" placeholder="粘贴 8 位配对码">
-          <button class="primary" type="submit">连接</button>
+          <input id="code" aria-label="Pairing code" data-i18n-aria-label="pairCodeAria" inputmode="text" autocapitalize="characters" autocomplete="off" spellcheck="false" maxlength="8" placeholder="Paste the 8-character pairing code" data-i18n-placeholder="pairCodePlaceholder">
+          <button class="primary" type="submit" data-i18n="connect">Connect</button>
         </div>
         <p id="error" role="alert"></p>
         <details class="advanced">
-          <summary>进阶：服务器地址</summary>
-          <label class="setting-title" for="server-host">Harness 所在机器</label>
-          <input id="server-host" aria-label="服务器地址" inputmode="text" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="127.0.0.1">
-          <p class="meta">默认 127.0.0.1。只接受环回或内网 IP（10/8、172.16/12、192.168/16、169.254/16、::1、fc00::/7、fe80::/10），不接受域名。改完请重新连接。</p>
-          <p class="meta">页面正文、截图和调试信息会以明文发到这台机器，所以这里只允许内网和环回地址。公网服务器请用 SSH 隧道映射到本机。</p>
+          <summary data-i18n="advancedServer">Advanced: server address</summary>
+          <label class="setting-title" for="server-host" data-i18n="serverMachine">Machine running Harness</label>
+          <input id="server-host" aria-label="Server address" data-i18n-aria-label="serverAddressAria" inputmode="text" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="127.0.0.1">
+          <p class="meta" data-i18n="serverHintDefault">Defaults to 127.0.0.1. Only loopback or private IP addresses are accepted (10/8, 172.16/12, 192.168/16, 169.254/16, ::1, fc00::/7, fe80::/10); hostnames are not allowed. Reconnect after changing it.</p>
+          <p class="meta" data-i18n="serverHintPlaintext">Page content, screenshots, and debugging data are sent to this machine in plain text, so only private and loopback addresses are allowed here. For a public server, use an SSH tunnel to this machine.</p>
         </details>
-        <p class="pair-help"><a href="https://github.com/tao1020/dsh-chrome-use/blob/main/README.md#安装" target="_blank" rel="noreferrer">使用帮助（Help: install and pair）</a></p>
+        <p class="pair-help"><a href="https://github.com/tao1020/dsh-chrome-use/blob/main/README.md#安装" target="_blank" rel="noreferrer" data-i18n="pairHelp">Help: install and pair</a></p>
       </form>
     </section>
 
-    <section class="card panel" aria-label="正在调试的标签页">
+    <section class="card panel" aria-label="Tabs being debugged" data-i18n-aria-label="sectionTabs">
       <div class="setting">
         <div class="setting-row">
           <div class="setting-head">
-            <h2 class="card-title">正在调试的标签页</h2>
-            <button type="button" class="q" aria-expanded="false" aria-controls="tip-tabs" aria-label="正在调试的标签页的说明">?</button>
+            <h2 class="card-title" data-i18n="tabsTitle">Tabs being debugged</h2>
+            <button type="button" class="q" aria-expanded="false" aria-controls="tip-tabs" aria-label="About tabs being debugged" data-i18n-aria-label="tabsHelpAria">?</button>
           </div>
         </div>
-        <div class="tip" id="tip-tabs"><p>连接后，AI 自动选择网页，无需逐页授权。点击“断开全部连接”可以停止全部操作。</p></div>
+        <div class="tip" id="tip-tabs"><p data-i18n="tabsTip">After connecting, the AI picks pages automatically with no per-page approval. Click “Disconnect all” to stop everything.</p></div>
       </div>
-      <ul id="tabs"><li>当前没有调试中的标签页</li></ul>
+      <ul id="tabs"><li data-i18n="tabsEmpty">No tabs are being debugged right now</li></ul>
     </section>
 
-    <section class="card settings" aria-label="行为设置">
+    <section class="card settings" aria-label="Behavior settings" data-i18n-aria-label="sectionSettings">
       <div class="setting">
         <div class="setting-row">
           <div class="setting-head">
-            <label class="setting-title" for="foreground">运行模式</label>
-            <button type="button" class="q" aria-expanded="false" aria-controls="tip-foreground" aria-label="运行模式的说明">?</button>
+            <label class="setting-title" for="foreground" data-i18n="runMode">Run mode</label>
+            <button type="button" class="q" aria-expanded="false" aria-controls="tip-foreground" aria-label="About run mode" data-i18n-aria-label="runModeAria">?</button>
           </div>
           <label class="switch"><input type="checkbox" id="foreground" checked><span class="track"><span class="knob"></span></span></label>
         </div>
         <div class="tip" id="tip-foreground">
-          <p>前台模式：需要真实输入时直接前置 Chrome。默认保持前台，行为与 0.24.0 相同。关掉这个开关后，普通单击、原生下拉和按元素滚动直接在页面内执行，不抢窗口焦点。</p>
-          <p>后台模式下真实输入仍会在 Chrome 窗口内切换标签；窗口被最小化或完全遮挡时返回 PAGE_HIDDEN，由你恢复窗口。</p>
+          <p data-i18n="runModeTipP1">Foreground mode: brings Chrome to the front whenever real input is needed. This is the default and behaves like 0.24.0. Turn this switch off to run ordinary clicks, native selects, and element-based scrolling inside the page without stealing window focus.</p>
+          <p data-i18n="runModeTipP2">In background mode, real input still switches tabs within the Chrome window; if the window is minimized or fully covered, the action returns PAGE_HIDDEN and you restore the window.</p>
         </div>
       </div>
 
       <div class="setting">
         <div class="setting-row">
           <div class="setting-head">
-            <label class="setting-title" for="force-close">关闭时不再确认</label>
-            <span class="setting-note">默认开</span>
-            <button type="button" class="q" aria-expanded="false" aria-controls="tip-force-close" aria-label="关闭时不再确认的说明">?</button>
+            <label class="setting-title" for="force-close" data-i18n="forceClose">Close without asking</label>
+            <span class="setting-note" data-i18n="defaultOn">On by default</span>
+            <button type="button" class="q" aria-expanded="false" aria-controls="tip-force-close" aria-label="About closing without asking" data-i18n-aria-label="forceCloseAria">?</button>
           </div>
           <label class="switch"><input type="checkbox" id="force-close" checked><span class="track"><span class="knob"></span></span></label>
         </div>
         <div class="tip" id="tip-force-close">
-          <p>开：Agent 关闭标签页时直接关掉，不再弹出网页的“离开此网站？”提示，页面未保存的修改会丢弃。</p>
-          <p>关：保留这个提示，由你选择离开或取消。改完立即生效。空闲标签页的自动关闭不受这里影响：它始终直接关闭，避免清扫卡在弹窗上。</p>
+          <p data-i18n="forceCloseTipP1">On: when the agent closes a tab, close it directly without the page's “Leave site?” prompt; unsaved page changes are discarded.</p>
+          <p data-i18n="forceCloseTipP2">Off: keep the prompt so you can choose to leave or cancel. Changes take effect immediately. Automatic cleanup of idle tabs isn't affected: it always closes directly so cleanup can't get stuck on a dialog.</p>
         </div>
       </div>
 
       <div class="setting">
         <div class="setting-row">
           <div class="setting-head">
-            <label class="setting-title" for="idle-close">关闭空闲标签页（默认开启）</label>
-            <button type="button" class="q" aria-expanded="false" aria-controls="tip-idle" aria-label="关闭空闲标签页的说明">?</button>
+            <label class="setting-title" for="idle-close" data-i18n="idleClose">Close idle tabs (on by default)</label>
+            <button type="button" class="q" aria-expanded="false" aria-controls="tip-idle" aria-label="About closing idle tabs" data-i18n-aria-label="idleCloseAria">?</button>
           </div>
           <label class="switch"><input type="checkbox" id="idle-close"><span class="track"><span class="knob"></span></span></label>
         </div>
         <div class="duration-row">
-          <span>空闲超过</span>
-          <input class="duration-input" id="idle-minutes" type="number" min="0" max="600" step="1" value="30" inputmode="numeric" aria-label="空闲分钟" aria-describedby="idle-error">
-          <span>分</span>
-          <input class="duration-input" id="idle-seconds" type="number" min="0" max="59" step="1" value="0" inputmode="numeric" aria-label="空闲秒" aria-describedby="idle-error">
-          <span>秒后自动关闭</span>
+          <span data-i18n="idlePrefix">Close tabs idle for</span>
+          <input class="duration-input" id="idle-minutes" type="number" min="0" max="600" step="1" value="30" inputmode="numeric" aria-label="Idle minutes" data-i18n-aria-label="idleMinutesAria" aria-describedby="idle-error">
+          <span data-i18n="idleMinutesUnit">min</span>
+          <input class="duration-input" id="idle-seconds" type="number" min="0" max="59" step="1" value="0" inputmode="numeric" aria-label="Idle seconds" data-i18n-aria-label="idleSecondsAria" aria-describedby="idle-error">
+          <span data-i18n="idleSecondsUnit">sec</span>
         </div>
         <p id="idle-error" class="error" role="alert"></p>
         <p id="idle-tracking" class="meta"></p>
         <div class="tip" id="tip-idle">
-          <p>默认 30 分 0 秒，可设置 1 秒到 600 分钟。开启时：Agent 打开、已经不在调试，并且超过这个时间没有操作的标签页会自动关闭。只处理 Agent 打开的页面；你自己开的、正在调试的、被占用的、固定（pinned）的标签页都不会被关。</p>
-          <p>关掉这个开关：保留这些标签页，需要时手动用 chrome_cleanup 清理。改完立即生效。</p>
+          <p data-i18n="idleTipP1">Defaults to 30 min 0 sec; set anything from 1 second to 600 minutes. When on, tabs opened by the agent that are no longer being debugged and have had no activity for that long are closed automatically. Only pages opened by the agent are handled; your own tabs, tabs being debugged, leased tabs, and pinned tabs are never closed.</p>
+          <p data-i18n="idleTipP2">Turn this switch off to keep those tabs and clean them up manually with chrome_cleanup when needed. Changes take effect immediately.</p>
         </div>
       </div>
     </section>
 
-    <button id="disconnect" class="secondary">断开全部连接</button>
+    <button id="disconnect" class="secondary" data-i18n="disconnectAll">Disconnect all</button>
   </main>
   <footer>
-    <p>本机连接 · 不上传到插件作者的服务器 · <span id="version"></span></p>
+    <p><span data-i18n="footerNote">Local connection · Not sent to the extension author's servers</span> · <span id="version"></span></p>
   </footer>
   <script type="module" src="popup.js"></script>
 </body>

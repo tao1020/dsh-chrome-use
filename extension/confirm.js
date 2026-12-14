@@ -1,5 +1,8 @@
+import { t, translateDocument } from './i18n.js';
+
+translateDocument(document);
 const params = new URLSearchParams(location.search);
-const origin = params.get('origin') ?? 'this site';
+const origin = params.get('origin') ?? t('confirmThisSite');
 const nonce = params.get('nonce') ?? '';
 document.getElementById('origin').textContent = origin;
 

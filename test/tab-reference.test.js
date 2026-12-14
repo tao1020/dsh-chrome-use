@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mentionSerializeText } from '../src/mention.js';
-import { TAB_REFERENCE_MENU_ID, TAB_REFERENCE_MENU_TITLE, createTabReferenceMenu, tabReferenceText } from '../extension/tab-reference.js';
+import { TAB_REFERENCE_MENU_ID, createTabReferenceMenu, tabReferenceMenuTitle, tabReferenceText } from '../extension/tab-reference.js';
 
 test('the copied reference matches what the @ tab source serializes', () => {
   const cases = [
@@ -23,15 +23,27 @@ test('a reference without a usable tab id is rejected instead of copied', () => 
   }
 });
 
-test('the menu entry names the extension and the copy action', () => {
+test('the menu entry names the extension and the copy action in the browser language', () => {
   assert.equal(TAB_REFERENCE_MENU_ID, 'dsh-chrome-use-copy-reference');
-  assert.equal(TAB_REFERENCE_MENU_TITLE, '复制 DSH Chrome Use 引用');
+  globalThis.chrome = { i18n: { getMessage: key => key === 'tabReferenceMenuTitle' ? '复制 DSH Chrome Use 引用' : '' } };
+  try {
+    assert.equal(tabReferenceMenuTitle(), '复制 DSH Chrome Use 引用');
+  } finally {
+    delete globalThis.chrome;
+  }
+  globalThis.chrome = { i18n: { getMessage: key => key === 'tabReferenceMenuTitle' ? 'Copy DSH Chrome Use reference' : '' } };
+  try {
+    assert.equal(tabReferenceMenuTitle(), 'Copy DSH Chrome Use reference');
+  } finally {
+    delete globalThis.chrome;
+  }
 });
 
 test('the menu is created with the tab context when the browser supports it', () => {
   const calls = [];
   globalThis.chrome = {
     runtime: { lastError: undefined },
+    i18n: { getMessage: () => 'Copy DSH Chrome Use reference' },
     contextMenus: { create: (options) => { calls.push(options); } },
   };
   try {
@@ -41,13 +53,14 @@ test('the menu is created with the tab context when the browser supports it', ()
   }
   assert.deepEqual(calls.map(options => options.contexts), [['tab']]);
   assert.equal(calls[0].id, TAB_REFERENCE_MENU_ID);
-  assert.equal(calls[0].title, TAB_REFERENCE_MENU_TITLE);
+  assert.equal(calls[0].title, 'Copy DSH Chrome Use reference');
 });
 
 test('a browser without the tab context gets a page-level menu instead of a dead service worker', () => {
   const calls = [];
   globalThis.chrome = {
     runtime: { lastError: undefined },
+    i18n: { getMessage: () => 'Copy DSH Chrome Use reference' },
     contextMenus: {
       create: (options) => {
         // Chrome 143 and older reject "tab" with a synchronous TypeError.

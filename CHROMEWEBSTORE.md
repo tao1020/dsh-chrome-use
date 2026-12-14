@@ -55,6 +55,8 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 
 **Primary Language**：中文（简体）
 
+界面语言：扩展弹窗与 Harness 插件设置页跟随浏览器 / Harness 界面语言自动切换中文或英文，其他语言回退英文；商店条目文字仍为中文（简体）。
+
 ## Graphics & Assets
 
 | Asset | Dimensions | Status | Filename |
@@ -142,6 +144,7 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
+| 0.29.2 | 2026-12-14 | 扩展弹窗、确认框、右键菜单、交接横幅按浏览器语言显示中英文；Harness 插件设置页与 `@` 标签页菜单跟随 Harness 界面语言实时切换中英文。无新增权限。 | 待发布 |
 | 0.29.1 | 2026-12-14 | 弹窗支持深色模式和按需展开的帮助说明。等待元素时减少整页扫描。Harness 插件支持通过 Docker 宿主机的内网地址配对。无新增权限。 | 待发布 |
 | 0.26.0 | 2026-12-09 | 新增 `chrome_paste`：从系统剪贴板读取文本、先全选再粘贴进目标字段，只回报字符数和输入方式，不回传内容；页面忽略粘贴时退回浏览器直接插入同一段文本；剪贴板为空或窗口隐藏时明确报错。新增 `clipboardRead` 权限（仅此动作使用）。 | 待发布 |
 | 0.25.0 | 2026-12-07 | 关闭「前台模式」后，普通单击、原生下拉、滚动到元素直接在页面内执行，需要真实输入时才在该窗口内切换标签页；新增 `chrome_fill_many` 批量填写（按字段报告结果）、`chrome_click` 的 `expect` 等待与快照翻页；`wait_response` 只匹配本次等待开始后发出的请求。`chrome_performance` 只是排障用的耗时报告，不是面向用户的功能。默认仍是前台模式，权限清单不变。 | 待发布 |

@@ -91,47 +91,49 @@ function parseMentionRef(ref) {
   return match ? Number(match[1]) : undefined;
 }
 
-function mentionLabel(tab) {
-  return shorten(tab.title || tab.url || `标签页 #${tab.tabId}`, 80);
+function mentionLabel(tab, t = key => key) {
+  return shorten(tab.title || tab.url || t('mentionTabLabel', { id: tab.tabId }), 80);
 }
 
 // One row per tab, plus a single explanatory row when there is nothing to pick.
 // `value` is opaque to the menu; onPick parses it back. A hint row carries the
 // text to insert, because picking it must not leave a dangling @ token.
-function hintRow(name, description, hint, text) {
-  return { name: shorten(name, 80), description, icon: 'session', value: JSON.stringify({ hint, text }) };
+function hintRow(name, description, hint, text, section) {
+  return { name: shorten(name, 80), description, icon: 'session', section, value: JSON.stringify({ hint, text }) };
 }
 
-function mentionCandidates(value, query) {
+function mentionCandidates(value, query, t = key => key) {
   if (!value) return [];
+  const section = t('mentionSection');
   if (!value.connected) {
-    return [hintRow('Chrome 扩展没有连接', '在 dsh-chrome-use 设置页生成配对码，再在扩展弹窗里连接', 'disconnected', mentionHintText('disconnected'))];
+    return [hintRow(t('mentionDisconnectedTitle'), t('mentionDisconnectedDesc'), 'disconnected', mentionHintText('disconnected', t), section)];
   }
   const needle = String(query ?? '').trim().toLowerCase();
   const matched = value.tabs.filter(tab => !needle || tab.title.toLowerCase().includes(needle) || tab.url.toLowerCase().includes(needle));
   if (!matched.length) {
     if (!value.tabs.length) {
-      if (value.reason) return [hintRow(value.reason, '稍等一下再打开 @ 菜单', 'busy', `${value.reason}。稍等一下再试。`)];
-      return [hintRow('Chrome 里没有可操作的标签页', '先在 Chrome 里打开要操作的网页', 'empty', mentionHintText('empty'))];
+      if (value.reason) return [hintRow(value.reason, t('mentionBusyDesc'), 'busy', t('mentionBusyText', { reason: value.reason }), section)];
+      return [hintRow(t('mentionEmptyTitle'), t('mentionEmptyDesc'), 'empty', mentionHintText('empty', t), section)];
     }
-    return [hintRow('没有匹配的标签页', '换个关键词再试', 'nomatch', mentionHintText('nomatch'))];
+    return [hintRow(t('mentionNoMatchTitle'), t('mentionNoMatchDesc'), 'nomatch', mentionHintText('nomatch', t), section)];
   }
   const rows = matched.slice(0, MENTION_LIMIT).map(tab => ({
-    name: mentionLabel(tab),
-    description: tab.attached ? `${tab.url} · 正在调试` : tab.url,
+    name: mentionLabel(tab, t),
+    description: tab.attached ? t('mentionDebugging', { url: tab.url }) : tab.url,
     icon: 'session',
+    section,
     value: JSON.stringify({ tabId: tab.tabId, title: tab.title, url: tab.url }),
   }));
-  if (matched.length > MENTION_LIMIT) rows.push(hintRow(`还有 ${matched.length - MENTION_LIMIT} 个标签页没显示`, '继续输入可以缩小范围', 'more'));
+  if (matched.length > MENTION_LIMIT) rows.push(hintRow(t('mentionMoreTitle', { count: matched.length - MENTION_LIMIT }), t('mentionMoreDesc'), 'more', undefined, section));
   return rows;
 }
 
 // Fallback text for a hint row that carries none.
-function mentionHintText(hint) {
-  if (hint === 'disconnected') return 'Chrome 扩展没有连接：请先在 dsh-chrome-use 设置页生成配对码，再在 Chrome 工具栏打开扩展粘贴并连接。';
-  if (hint === 'nomatch') return '没有匹配这个关键词的 Chrome 标签页：换个关键词再试，或者先在 Chrome 里切到要操作的页面。';
-  if (hint === 'busy') return '浏览器正忙，稍等一下再打开 @ 菜单。';
-  return '没有可以 @ 的 Chrome 标签页：先在 Chrome 里打开要操作的网页，或换个关键词再试。';
+function mentionHintText(hint, t = key => key) {
+  if (hint === 'disconnected') return t('mentionDisconnectedHint');
+  if (hint === 'nomatch') return t('mentionNoMatchHint');
+  if (hint === 'busy') return t('mentionBusyHint');
+  return t('mentionEmptyHint');
 }
 
 // This text replaces the chip in the sent message. It stays terse — the tab id
@@ -153,36 +155,227 @@ function clipUrl(value) {
   return ` ${url.length > 300 ? `${url.slice(0, 299)}…` : url}`;
 }
 
-function newerVersion(latest, current) {
+const RELEASE_TEXT_ZH = {
+  updateBadVersion: '无法识别版本号',
+  updateNoRelease: '暂时没有正式发布的版本。',
+  updateHttpFailed: '检查失败（HTTP {status}），请稍后重试或查看发布页面。',
+  updateTooLarge: '版本信息过大，请查看发布页面。',
+  updateNoStable: '未找到稳定版本',
+  updateFound: '发现新版本 {version}',
+  updateLatest: '当前已是最新版本（{current}）',
+  updateTimeout: '检查更新超时，请重试。',
+};
+function releaseText(key, params = {}) {
+  const template = RELEASE_TEXT_ZH[key] ?? key;
+  return template.replace(/\{(\w+)\}/g, (match, name) => name in params ? String(params[name]) : match);
+}
+function newerVersion(latest, current, t = releaseText) {
   const parse = value => /^\d+\.\d+\.\d+$/.test(value) ? value.split('.').map(Number) : null;
   const a = parse(latest), b = parse(current);
-  if (!a || !b) throw new Error('无法识别版本号');
+  if (!a || !b) throw new Error(t('updateBadVersion'));
   for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] > b[i];
   return false;
 }
-async function checkRelease(current, fetcher = fetch) {
+async function checkRelease(current, fetcher = fetch, t = releaseText) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
   try {
     const response = await fetcher('https://api.github.com/repos/tao1020/dsh-chrome-use/releases/latest', { signal: controller.signal, credentials: 'omit', redirect: 'error', headers: { Accept: 'application/vnd.github+json' } });
-    if (response.status === 404) return { message: '暂时没有正式发布的版本。' };
-    if (!response.ok) throw new Error(`检查失败（HTTP ${response.status}），请稍后重试或查看发布页面。`);
+    if (response.status === 404) return { message: t('updateNoRelease') };
+    if (!response.ok) throw new Error(t('updateHttpFailed', { status: response.status }));
     const text = await response.text();
-    if (text.length > 262144) throw new Error('版本信息过大，请查看发布页面。');
+    if (text.length > 262144) throw new Error(t('updateTooLarge'));
     const release = JSON.parse(text);
     const version = String(release.tag_name).replace(/^release-v/, '');
-    if (release.draft || release.prerelease) throw new Error('未找到稳定版本');
-    return { message: newerVersion(version, current) ? `发现新版本 ${version}` : `当前已是最新版本（${current}）`, version };
+    if (release.draft || release.prerelease) throw new Error(t('updateNoStable'));
+    return { message: newerVersion(version, current, t) ? t('updateFound', { version }) : t('updateLatest', { current }), version };
   } catch (error) {
-    if (controller.signal.aborted) throw new Error('检查更新超时，请重试。');
+    if (controller.signal.aborted) throw new Error(t('updateTimeout'));
     throw error;
   } finally { clearTimeout(timer); }
 }
 
-const packageVersion = "0.29.1";
+const packageVersion = "0.29.2";
 // Wrapped by scripts/build-client.mjs for the Harness browser module loader.
 const React = require('react');
 const { createElement: h, useState, useEffect, useRef } = React;
+
+// Visible UI copy follows the Harness client locale. English is the fallback
+// language in the Harness locale service, so any locale other than Chinese
+// reads the English dictionary.
+const SETTINGS_LOCALE_NS = 'dsh-chrome-use';
+const TEXTS_ZH = {
+  queryTimeout: '查询超时，请确认 Harness 服务正常后重试。',
+  statusReadFailed: '无法读取连接状态：[{code}] {message}',
+  harnessRejectedQuery: 'Harness 拒绝了查询',
+  pairingNoResult: 'Harness 没有返回配对结果',
+  errorWithCode: '[{code}] {message}',
+  harnessRejectedPairing: 'Harness 拒绝了配对请求',
+  pairAlreadyConnected: 'Chrome 已连接，无需新的配对码。如需重新配对，请先在扩展弹窗中点击“断开全部连接”。',
+  pairBridgeStopped: 'Harness 插件已停止，请重启 Harness 后再试。',
+  pairFailed: '生成配对码失败：{message}',
+  copyFailed: '复制失败，请手动抄写配对码。',
+  statusChecking: '正在查询 Chrome 连接…',
+  statusUnavailable: '无法读取连接状态',
+  statusConnected: '已连接 Chrome',
+  statusDisconnected: '未连接 Chrome',
+  hintWaitingHarness: '正在等待 Harness 返回扩展状态。',
+  hintConnected: '扩展已连上本机端口 {port}，可以直接读取标签页。',
+  hintWaitingExtension: '正在等待扩展连接，配对成功后本页会自动更新。',
+  hintGetStarted: '完成下面的两步即可连接，或点右侧按钮重新查询。',
+  sectionStatus: '连接状态',
+  refreshing: '刷新中…',
+  refresh: '刷新状态',
+  extensionVersion: '扩展版本',
+  unknown: '未知',
+  debuggedTabs: '调试中的标签页',
+  localPort: '本机端口',
+  rePairNote: '需要重新配对时，先在扩展弹窗点“断开全部连接”，再回到这里生成新配对码。',
+  sectionInstall: '安装 Chrome 扩展',
+  installBody: '从 Chrome 应用商店安装。之后的版本由 Chrome 自动更新，不用下载文件，也不用开启开发者模式。',
+  openStore: '打开 Chrome 应用商店',
+  sectionPair: '配对 Chrome 扩展',
+  pairBody: '生成 8 位配对码，在 Chrome 工具栏打开扩展粘贴即可。配对码自带端口，10 分钟内有效；重新生成会让旧码立即失效。',
+  generating: '正在生成…',
+  generateCode: '生成配对码',
+  pairCode: '配对码',
+  copied: '已复制',
+  copy: '复制',
+  expired: '已过期',
+  remaining: '剩余 {countdown}',
+  regenerate: '重新生成',
+  another: '换一个',
+  pairExpiredNote: '配对码已过期，点“重新生成”拿一个新的。',
+  legacySummary: '旧版扩展（仅 18791 可用）',
+  legacyNote: '旧版扩展只认纯数字兼容码，并且固定走 18791：{code}',
+  pairHelpNote: '按钮不可用时，也可以在对话里让 Harness 调用 chrome_pair，拿到的是同一种临时码。',
+  sectionUpdate: '版本更新',
+  pluginVersionLabel: '当前 Harness 插件版本',
+  checkingUpdates: '正在检查…',
+  checkUpdates: '检查更新',
+  updateHint: '检查时向 GitHub 查询最新正式 Release，只发送一次版本查询。',
+  updateFootnote: 'Chrome 扩展跟商店自动更新，也可以在 chrome://extensions 手动检查；Harness 插件从插件管理入口更新。',
+  releaseNotes: '发布记录',
+  lede: '让 Harness 直接读写你正在浏览的 Chrome 标签页',
+  starProject: 'Star 项目 ⭐',
+  tabsNoResult: 'Harness 没有返回标签页列表',
+  harnessRejectedTabs: 'Harness 拒绝了标签页查询',
+  mentionSection: 'Chrome 标签页',
+  mentionDisconnectedTitle: 'Chrome 扩展没有连接',
+  mentionDisconnectedDesc: '在 dsh-chrome-use 设置页生成配对码，再在扩展弹窗里连接',
+  mentionDisconnectedHint: 'Chrome 扩展没有连接：请先在 dsh-chrome-use 设置页生成配对码，再在 Chrome 工具栏打开扩展粘贴并连接。',
+  mentionBusyDesc: '稍等一下再打开 @ 菜单',
+  mentionBusyText: '{reason}。稍等一下再试。',
+  mentionBusyHint: '浏览器正忙，稍等一下再打开 @ 菜单。',
+  mentionEmptyTitle: 'Chrome 里没有可操作的标签页',
+  mentionEmptyDesc: '先在 Chrome 里打开要操作的网页',
+  mentionEmptyHint: '没有可以 @ 的 Chrome 标签页：先在 Chrome 里打开要操作的网页，或换个关键词再试。',
+  mentionNoMatchTitle: '没有匹配的标签页',
+  mentionNoMatchDesc: '换个关键词再试',
+  mentionNoMatchHint: '没有匹配这个关键词的 Chrome 标签页：换个关键词再试，或者先在 Chrome 里切到要操作的页面。',
+  mentionDebugging: '{url} · 正在调试',
+  mentionMoreTitle: '还有 {count} 个标签页没显示',
+  mentionMoreDesc: '继续输入可以缩小范围',
+  mentionTabLabel: '标签页 #{id}',
+  mentionReadFailed: '无法读取 Chrome 标签页',
+  updateBadVersion: '无法识别版本号',
+  updateNoRelease: '暂时没有正式发布的版本。',
+  updateHttpFailed: '检查失败（HTTP {status}），请稍后重试或查看发布页面。',
+  updateTooLarge: '版本信息过大，请查看发布页面。',
+  updateNoStable: '未找到稳定版本',
+  updateFound: '发现新版本 {version}',
+  updateLatest: '当前已是最新版本（{current}）',
+  updateTimeout: '检查更新超时，请重试。',
+};
+const TEXTS_EN = {
+  queryTimeout: 'The query timed out. Check that the Harness service is running and try again.',
+  statusReadFailed: "Couldn't read connection status: [{code}] {message}",
+  harnessRejectedQuery: 'Harness rejected the query',
+  pairingNoResult: 'Harness returned no pairing result',
+  errorWithCode: '[{code}] {message}',
+  harnessRejectedPairing: 'Harness rejected the pairing request',
+  pairAlreadyConnected: 'Chrome is already connected, so no new pairing code is needed. To pair again, click “Disconnect all” in the extension popup first.',
+  pairBridgeStopped: 'The Harness plugin has stopped. Restart Harness and try again.',
+  pairFailed: 'Failed to generate a pairing code: {message}',
+  copyFailed: 'Copy failed. Copy the pairing code manually.',
+  statusChecking: 'Checking the Chrome connection…',
+  statusUnavailable: "Couldn't read connection status",
+  statusConnected: 'Chrome connected',
+  statusDisconnected: 'Chrome not connected',
+  hintWaitingHarness: 'Waiting for Harness to return the extension status.',
+  hintConnected: 'The extension is connected to local port {port}; tabs can be read directly.',
+  hintWaitingExtension: 'Waiting for the extension to connect. This page updates automatically after pairing succeeds.',
+  hintGetStarted: 'Complete the two steps below to connect, or click the button on the right to check again.',
+  sectionStatus: 'Connection status',
+  refreshing: 'Refreshing…',
+  refresh: 'Refresh status',
+  extensionVersion: 'Extension version',
+  unknown: 'Unknown',
+  debuggedTabs: 'Tabs being debugged',
+  localPort: 'Local port',
+  rePairNote: 'To pair again, click “Disconnect all” in the extension popup first, then come back here to generate a new pairing code.',
+  sectionInstall: 'Install the Chrome extension',
+  installBody: 'Install from the Chrome Web Store. Chrome updates future versions automatically—no file downloads or developer mode needed.',
+  openStore: 'Open Chrome Web Store',
+  sectionPair: 'Pair the Chrome extension',
+  pairBody: 'Generate an 8-character pairing code and paste it into the extension from the Chrome toolbar. The code carries its own port and is valid for 10 minutes; generating a new one invalidates the old code immediately.',
+  generating: 'Generating…',
+  generateCode: 'Generate pairing code',
+  pairCode: 'Pairing code',
+  copied: 'Copied',
+  copy: 'Copy',
+  expired: 'Expired',
+  remaining: 'Remaining {countdown}',
+  regenerate: 'Regenerate',
+  another: 'New code',
+  pairExpiredNote: 'The pairing code expired. Click “Regenerate” to get a new one.',
+  legacySummary: 'Legacy extension (works only on 18791)',
+  legacyNote: 'The legacy extension accepts only the numeric compatibility code and always uses port 18791: {code}',
+  pairHelpNote: 'If the button is unavailable, you can also ask Harness in a conversation to call chrome_pair to get the same kind of temporary code.',
+  sectionUpdate: 'Updates',
+  pluginVersionLabel: 'Current Harness plugin version',
+  checkingUpdates: 'Checking…',
+  checkUpdates: 'Check for updates',
+  updateHint: 'When checked, asks GitHub for the latest stable Release once.',
+  updateFootnote: 'The Chrome extension updates automatically through the store, or you can check manually at chrome://extensions; update the Harness plugin from the plugin manager.',
+  releaseNotes: 'Release notes',
+  lede: "Let Harness read and control the Chrome tabs you're browsing",
+  starProject: 'Star on GitHub ⭐',
+  tabsNoResult: 'Harness returned no tab list',
+  harnessRejectedTabs: 'Harness rejected the tab list query',
+  mentionSection: 'Chrome tabs',
+  mentionDisconnectedTitle: 'Chrome extension is not connected',
+  mentionDisconnectedDesc: 'Generate a pairing code on the dsh-chrome-use settings page, then connect in the extension popup',
+  mentionDisconnectedHint: 'Chrome extension is not connected: generate a pairing code on the dsh-chrome-use settings page, then open the extension from the Chrome toolbar, paste it, and connect.',
+  mentionBusyDesc: 'Wait a moment before opening the @ menu again',
+  mentionBusyText: '{reason}. Wait a moment and try again.',
+  mentionBusyHint: 'The browser is busy. Wait a moment and open the @ menu again.',
+  mentionEmptyTitle: 'No operable tabs in Chrome',
+  mentionEmptyDesc: 'Open the page you want to work with in Chrome first',
+  mentionEmptyHint: 'No Chrome tabs available to @: open the page you want in Chrome first, or try a different keyword.',
+  mentionNoMatchTitle: 'No matching tabs',
+  mentionNoMatchDesc: 'Try a different keyword',
+  mentionNoMatchHint: 'No Chrome tab matches this keyword: try another keyword, or switch to the page you want in Chrome first.',
+  mentionDebugging: '{url} · Debugging',
+  mentionMoreTitle: '{count} more tabs not shown',
+  mentionMoreDesc: 'Keep typing to narrow the results',
+  mentionTabLabel: 'Tab #{id}',
+  mentionReadFailed: "Couldn't read Chrome tabs",
+  updateBadVersion: 'Unrecognized version number',
+  updateNoRelease: 'No stable release has been published yet.',
+  updateHttpFailed: 'Update check failed (HTTP {status}). Try again later or check the release page.',
+  updateTooLarge: 'The release information is too large. Check the release page.',
+  updateNoStable: 'No stable version found',
+  updateFound: 'New version available: {version}',
+  updateLatest: "You're on the latest version ({current})",
+  updateTimeout: 'The update check timed out. Try again.',
+};
+function formatText(dict, key, params) {
+  const template = Object.prototype.hasOwnProperty.call(dict, key) ? dict[key] : key;
+  if (!params) return template;
+  return template.replace(/\{(\w+)\}/g, (match, name) => name in params ? String(params[name]) : match);
+}
+const zhText = (key, params) => formatText(TEXTS_ZH, key, params);
 
 /*
  * The settings page borrows the Harness design tokens (--dsw-*) instead of
@@ -705,7 +898,7 @@ function actionRow(kind, size, items) {
   })));
 }
 
-function StatusPage({ read, pair }) {
+function StatusPage({ read, pair, t = zhText }) {
   const [state, setState] = useState({ loading: true });
   const [pairing, setPairing] = useState({});
   const [update, setUpdate] = useState({});
@@ -716,7 +909,7 @@ function StatusPage({ read, pair }) {
   ensureSettingsStyles();
   async function checkUpdates() {
     setUpdate({ loading: true });
-    try { const result = await checkRelease(packageVersion); if (alive.current) setUpdate(result); }
+    try { const result = await checkRelease(packageVersion, fetch, t); if (alive.current) setUpdate(result); }
     catch (error) { if (alive.current) setUpdate({ message: error.message }); }
   }
   const link = (url, text) => h('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, text);
@@ -725,10 +918,10 @@ function StatusPage({ read, pair }) {
     setState(previous => ({ ...previous, loading: true }));
     let timer;
     try {
-      const result = await Promise.race([read(), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('查询超时，请确认 Harness 服务正常后重试。')), 5000); })]);
+      const result = await Promise.race([read(), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(t('queryTimeout'))), 5000); })]);
       if (!result.ok) {
         const failure = result.error ?? {};
-        throw new Error(`无法读取连接状态：[${failure.code ?? 'unknown'}] ${failure.message ?? 'Harness 拒绝了查询'}`);
+        throw new Error(t('statusReadFailed', { code: failure.code ?? 'unknown', message: failure.message ?? t('harnessRejectedQuery') }));
       }
       const value = parseStatus(result.value);
       if (id === generation.current) setState({ value });
@@ -742,10 +935,10 @@ function StatusPage({ read, pair }) {
     setPairing({ loading: true });
     try {
       const result = await pair();
-      if (!result) throw new Error('Harness 没有返回配对结果');
+      if (!result) throw new Error(t('pairingNoResult'));
       if (!result.ok) {
         const failure = result.error ?? {};
-        throw new Error(`[${failure.code ?? 'unknown'}] ${failure.message ?? 'Harness 拒绝了配对请求'}`);
+        throw new Error(t('errorWithCode', { code: failure.code ?? 'unknown', message: failure.message ?? t('harnessRejectedPairing') }));
       }
       const value = parsePairing(result.value);
       const stamp = Date.now();
@@ -756,12 +949,12 @@ function StatusPage({ read, pair }) {
     } catch (error) {
       if (!alive.current) return;
       const message = String(error && error.message ? error.message : error);
-      setPairing({ error: message.includes('ALREADY_CONNECTED') ? 'Chrome 已连接，无需新的配对码。如需重新配对，请先在扩展弹窗中点击“断开全部连接”。' : message.includes('BRIDGE_STOPPED') ? 'Harness 插件已停止，请重启 Harness 后再试。' : `生成配对码失败：${message}` });
+      setPairing({ error: message.includes('ALREADY_CONNECTED') ? t('pairAlreadyConnected') : message.includes('BRIDGE_STOPPED') ? t('pairBridgeStopped') : t('pairFailed', { message }) });
     }
   }
   async function copyCode() {
     try { await navigator.clipboard.writeText(pairing.code); setPairing(previous => ({ ...previous, copied: true })); }
-    catch (error) { setPairing(previous => ({ ...previous, error: '复制失败，请手动抄写配对码。' })); }
+    catch (error) { setPairing(previous => ({ ...previous, error: t('copyFailed') })); }
   }
   useEffect(() => {
     if (!pairing.expiresAt) return;
@@ -786,17 +979,17 @@ function StatusPage({ read, pair }) {
   // A live code means the page is polling for the extension: that is waiting,
   // not offline, so the dot turns amber instead of grey.
   const stateName = state.loading && !value ? 'wait' : state.error && !value ? 'fail' : connected ? 'on' : waiting ? 'wait' : 'off';
-  const statusValue = state.loading && !value ? '正在查询 Chrome 连接…'
-    : state.error && !value ? '无法读取连接状态'
-      : connected ? '已连接 Chrome'
-        : '未连接 Chrome';
+  const statusValue = state.loading && !value ? t('statusChecking')
+    : state.error && !value ? t('statusUnavailable')
+      : connected ? t('statusConnected')
+        : t('statusDisconnected');
   const statusHint = state.error && !value ? state.error
-    : state.loading && !value ? '正在等待 Harness 返回扩展状态。'
-      : connected ? `扩展已连上本机端口 ${value?.port ?? '—'}，可以直接读取标签页。`
-        : waiting ? '正在等待扩展连接，配对成功后本页会自动更新。'
-          : '完成下面的两步即可连接，或点右侧按钮重新查询。';
+    : state.loading && !value ? t('hintWaitingHarness')
+      : connected ? t('hintConnected', { port: value?.port ?? '—' })
+        : waiting ? t('hintWaitingExtension')
+          : t('hintGetStarted');
 
-  const statusBlock = h(SettingsGroup, { key: 'status', section: 'status', title: '连接状态' },
+  const statusBlock = h(SettingsGroup, { key: 'status', section: 'status', title: t('sectionStatus') },
     h('div', { className: 'dcu-card' },
       h('div', { className: 'dcu-status', 'data-state': stateName },
         h('span', { className: 'dcu-dot', 'aria-hidden': 'true' }),
@@ -804,26 +997,26 @@ function StatusPage({ read, pair }) {
           h('p', { className: 'dcu-status-value', role: 'status' }, statusValue),
           h('p', { className: 'dcu-status-hint' }, statusHint)),
         h('button', { className: 'dcu-btn dcu-btn-sm dcu-btn-outline', onClick: refresh, disabled: state.loading },
-          state.loading ? '刷新中…' : '刷新状态')),
+          state.loading ? t('refreshing') : t('refresh'))),
       value && h('dl', { className: 'dcu-meta' },
         h('div', { className: 'dcu-meta-cell' },
-          h('dt', { className: 'dcu-meta-term' }, '扩展版本'),
-          h('dd', { className: 'dcu-meta-value dcu-mono' }, value.extensionVersion || '未知')),
+          h('dt', { className: 'dcu-meta-term' }, t('extensionVersion')),
+          h('dd', { className: 'dcu-meta-value dcu-mono' }, value.extensionVersion || t('unknown'))),
         h('div', { className: 'dcu-meta-cell' },
-          h('dt', { className: 'dcu-meta-term' }, '调试中的标签页'),
+          h('dt', { className: 'dcu-meta-term' }, t('debuggedTabs')),
           h('dd', { className: 'dcu-meta-value dcu-mono' }, String(value.tabCount))),
         h('div', { className: 'dcu-meta-cell' },
-          h('dt', { className: 'dcu-meta-term' }, '本机端口'),
+          h('dt', { className: 'dcu-meta-term' }, t('localPort')),
           h('dd', { className: 'dcu-meta-value dcu-mono' }, value.port ? String(value.port) : '—')))),
-    connected && h('p', { className: 'dcu-note' }, '需要重新配对时，先在扩展弹窗点“断开全部连接”，再回到这里生成新配对码。'));
+    connected && h('p', { className: 'dcu-note' }, t('rePairNote')));
 
   // The number is onboarding only: once Chrome is connected there is no second
   // step on this page, so a "1" beside the heading would promise one.
-  const installBlock = h(SettingsGroup, { key: 'install', section: 'install', step: connected ? 0 : 1, title: '安装 Chrome 扩展' },
+  const installBlock = h(SettingsGroup, { key: 'install', section: 'install', step: connected ? 0 : 1, title: t('sectionInstall') },
     h('div', { className: 'dcu-card' },
-      h('p', { className: 'dcu-body' }, '从 Chrome 应用商店安装。之后的版本由 Chrome 自动更新，不用下载文件，也不用开启开发者模式。'),
+      h('p', { className: 'dcu-body' }, t('installBody')),
       actionRow('outline', null, [
-        { tag: 'a', href: storeUrl, target: '_blank', rel: 'noopener noreferrer', children: '打开 Chrome 应用商店' },
+        { tag: 'a', href: storeUrl, target: '_blank', rel: 'noopener noreferrer', children: t('openStore') },
       ])));
 
   const prettyCode = pairing.code && /^[A-Za-z0-9]{8}$/.test(pairing.code)
@@ -833,42 +1026,42 @@ function StatusPage({ read, pair }) {
     ? Math.max(0, Math.min(100, (remaining * 1000 / pairing.lifetime) * 100))
     : 0;
 
-  const pairBlock = h(SettingsGroup, { key: 'pair', section: 'pair', step: 2, title: '配对 Chrome 扩展' },
+  const pairBlock = h(SettingsGroup, { key: 'pair', section: 'pair', step: 2, title: t('sectionPair') },
     h('div', { className: 'dcu-card' },
-      h('p', { className: 'dcu-body' }, '生成 8 位配对码，在 Chrome 工具栏打开扩展粘贴即可。配对码自带端口，10 分钟内有效；重新生成会让旧码立即失效。'),
+      h('p', { className: 'dcu-body' }, t('pairBody')),
       !pairing.code && actionRow('primary', null, [
-        { onClick: requestPairing, disabled: pairing.loading, children: pairing.loading ? '正在生成…' : '生成配对码' },
+        { onClick: requestPairing, disabled: pairing.loading, children: pairing.loading ? t('generating') : t('generateCode') },
       ]),
       pairing.error && h('p', { className: 'dcu-alert', role: 'alert' }, pairing.error),
       pairing.code && h('div', { className: 'dcu-code', 'data-expired': String(expired) },
         h('div', { className: 'dcu-code-head' },
-          h('span', { className: 'dcu-code-label' }, '配对码'),
+          h('span', { className: 'dcu-code-label' }, t('pairCode')),
           h('button', { className: 'dcu-btn dcu-btn-sm dcu-btn-ghost', onClick: copyCode, disabled: expired },
-            pairing.copied ? '已复制' : '复制')),
-        h('code', { className: 'dcu-code-value', 'aria-label': '配对码' }, prettyCode),
+            pairing.copied ? t('copied') : t('copy'))),
+        h('code', { className: 'dcu-code-value', 'aria-label': t('pairCode') }, prettyCode),
         h('div', { className: 'dcu-code-foot' },
           h('span', { className: 'dcu-progress', role: 'presentation' }, h('span', { style: { width: `${progress}%` } })),
-          h('span', { className: 'dcu-countdown' }, expired ? '已过期' : `剩余 ${countdown}`),
+          h('span', { className: 'dcu-countdown' }, expired ? t('expired') : t('remaining', { countdown })),
           h('button', { className: 'dcu-btn dcu-btn-sm dcu-btn-ghost', onClick: requestPairing, disabled: pairing.loading },
-            expired ? '重新生成' : '换一个'))),
-      expired && h('p', { className: 'dcu-note', role: 'status' }, '配对码已过期，点“重新生成”拿一个新的。'),
+            expired ? t('regenerate') : t('another')))),
+      expired && h('p', { className: 'dcu-note', role: 'status' }, t('pairExpiredNote')),
       pairing.pairingCode && pairing.port === 18791 && h('details', { className: 'dcu-details' },
-        h('summary', null, '旧版扩展（仅 18791 可用）'),
-        h('p', null, `旧版扩展只认纯数字兼容码，并且固定走 18791：${pairing.legacyCode}`)),
-      h('p', { className: 'dcu-note' }, '按钮不可用时，也可以在对话里让 Harness 调用 chrome_pair，拿到的是同一种临时码。')));
+        h('summary', null, t('legacySummary')),
+        h('p', null, t('legacyNote', { code: pairing.legacyCode }))),
+      h('p', { className: 'dcu-note' }, t('pairHelpNote'))));
 
-  const updateBlock = h(SettingsGroup, { key: 'update', section: 'update', title: '版本更新' },
+  const updateBlock = h(SettingsGroup, { key: 'update', section: 'update', title: t('sectionUpdate') },
     h('div', { className: 'dcu-card' },
       h('div', { className: 'dcu-update-row' },
         h('div', { className: 'dcu-update-text' },
-          h('p', { className: 'dcu-body' }, '当前 Harness 插件版本 ', h('span', { className: 'dcu-mono' }, packageVersion)),
-          h('p', { className: 'dcu-note', role: 'status' }, update.message || '检查时向 GitHub 查询最新正式 Release，只发送一次版本查询。')),
+          h('p', { className: 'dcu-body' }, t('pluginVersionLabel'), ' ', h('span', { className: 'dcu-mono' }, packageVersion)),
+          h('p', { className: 'dcu-note', role: 'status' }, update.message || t('updateHint'))),
         h('button', { className: 'dcu-btn dcu-btn-sm dcu-btn-outline', onClick: checkUpdates, disabled: update.loading },
-          update.loading ? '正在检查…' : '检查更新')),
+          update.loading ? t('checkingUpdates') : t('checkUpdates'))),
       h('p', { className: 'dcu-footnote' },
-        'Chrome 扩展跟商店自动更新，也可以在 chrome://extensions 手动检查；Harness 插件从插件管理入口更新。',
+        t('updateFootnote'),
         ' ',
-        link(releasesUrl, '发布记录'))));
+        link(releasesUrl, t('releaseNotes')))));
 
   const blocks = { status: statusBlock, pair: pairBlock, install: installBlock, update: updateBlock };
   return h('section', { className: 'dcu-root', 'aria-label': 'dsh-chrome-use' },
@@ -876,9 +1069,9 @@ function StatusPage({ read, pair }) {
       h('div', { className: 'dcu-titles' },
         h('div', { className: 'dcu-title-row' },
           h('h2', { className: 'dcu-title' }, 'dsh-chrome-use'),
-          h('span', { className: 'dcu-version', title: '当前 Harness 插件版本' }, `v${packageVersion}`)),
-        h('p', { className: 'dcu-lede' }, '让 Harness 直接读写你正在浏览的 Chrome 标签页')),
-      h('a', { className: 'dcu-star', href: repositoryUrl, target: '_blank', rel: 'noopener noreferrer' }, 'Star 项目 ⭐')),
+          h('span', { className: 'dcu-version', title: t('pluginVersionLabel') }, `v${packageVersion}`)),
+        h('p', { className: 'dcu-lede' }, t('lede'))),
+      h('a', { className: 'dcu-star', href: repositoryUrl, target: '_blank', rel: 'noopener noreferrer' }, t('starProject'))),
     settingsSectionOrder(connected).map(key => blocks[key]));
 }
 // The @ source remembers what the menu showed so serialize() still has the
@@ -887,24 +1080,24 @@ const knownTabs = new Map();
 let mentionCache = { at: 0, value: undefined };
 let mentionInflight;
 
-function withTimeout(promise, ms) {
+function withTimeout(promise, ms, t = zhText) {
   let timer;
   return Promise.race([
     promise,
-    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('查询超时，请确认 Harness 服务正常后重试。')), ms); }),
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(t('queryTimeout'))), ms); }),
   ]).finally(() => clearTimeout(timer));
 }
 
-async function listTabs(scope) {
+async function listTabs(scope, t = zhText) {
   if (mentionCache.value && Date.now() - mentionCache.at < MENTION_TTL_MS) return mentionCache.value;
   if (mentionInflight) return mentionInflight;
   mentionInflight = (async () => {
     try {
       const result = await scope.remote.chromeUseStatus.list();
-      if (!result) throw new Error('Harness 没有返回标签页列表');
+      if (!result) throw new Error(t('tabsNoResult'));
       if (!result.ok) {
         const failure = result.error ?? {};
-        throw new Error(`[${failure.code ?? 'unknown'}] ${failure.message ?? 'Harness 拒绝了标签页查询'}`);
+        throw new Error(t('errorWithCode', { code: failure.code ?? 'unknown', message: failure.message ?? t('harnessRejectedTabs') }));
       }
       const value = parseTabs(result.value);
       mentionCache = { at: Date.now(), value };
@@ -915,17 +1108,17 @@ async function listTabs(scope) {
   return mentionInflight;
 }
 
-function createMentionSource(scope) {
+function createMentionSource(scope, t = zhText) {
   return {
     trigger: '@',
     name: MENTION_SOURCE,
     order: 50,
     async candidates(_session, req) {
       try {
-        return mentionCandidates(await withTimeout(listTabs(scope), 6000), req?.query ?? '');
+        return mentionCandidates(await withTimeout(listTabs(scope, t), 6000, t), req?.query ?? '', t);
       } catch (error) {
         // The menu is not the place for a thrown error: one readable row instead.
-        return [{ name: '无法读取 Chrome 标签页', description: String(error?.message ?? error), icon: 'session', value: JSON.stringify({ hint: 'disconnected' }) }];
+        return [{ name: t('mentionReadFailed'), description: String(error?.message ?? error), icon: 'session', section: t('mentionSection'), value: JSON.stringify({ hint: 'disconnected' }) }];
       }
     },
     onPick(pick) {
@@ -933,13 +1126,13 @@ function createMentionSource(scope) {
       try { payload = JSON.parse(String(pick?.candidate?.value ?? '{}')) ?? {}; } catch {}
       if (payload && typeof payload.hint === 'string') {
         if (payload.hint === 'more') return 'handled';
-        return { text: typeof payload.text === 'string' && payload.text ? payload.text : mentionHintText(payload.hint) };
+        return { text: typeof payload.text === 'string' && payload.text ? payload.text : mentionHintText(payload.hint, t) };
       }
       const tabId = Number(payload?.tabId);
       if (!Number.isSafeInteger(tabId) || tabId < 1) return undefined;
       const tab = { tabId, title: String(payload.title ?? ''), url: String(payload.url ?? '') };
       knownTabs.set(tabId, tab);
-      return { insert: { source: MENTION_SOURCE, ref: mentionRef(tabId), label: mentionLabel(tab), appearance: 'session', clipboardText: tab.url || mentionRef(tabId) } };
+      return { insert: { source: MENTION_SOURCE, ref: mentionRef(tabId), label: mentionLabel(tab, t), appearance: 'session', clipboardText: tab.url || mentionRef(tabId) } };
     },
     codec: {
       clipboardText(ref) {
@@ -953,7 +1146,7 @@ function createMentionSource(scope) {
         try {
           let tab = knownTabs.get(tabId);
           if (!tab) {
-            const value = await withTimeout(listTabs(scope), 4000);
+            const value = await withTimeout(listTabs(scope, t), 4000, t);
             const found = value.tabs.find(candidate => candidate.tabId === tabId);
             if (found) {
               tab = { tabId: found.tabId, title: found.title, url: found.url };
@@ -969,13 +1162,15 @@ function createMentionSource(scope) {
   };
 }
 
-module.exports.inject = ['slots', 'remote'];
+module.exports.inject = ['slots', 'remote', 'locale'];
 module.exports.apply = function(ctx) {
+  ctx.effect(() => ctx.locale.register(SETTINGS_LOCALE_NS, { zh: TEXTS_ZH, en: TEXTS_EN }), 'dsh-chrome-use: dictionaries');
+  const t = ctx.locale.bind(SETTINGS_LOCALE_NS);
   ctx.effect(async () => await ctx.remote.$mount(remote));
   ctx.inject(['remote.chromeUseStatus'], (scope) => {
     const read = () => scope.remote.chromeUseStatus.read();
     const pair = () => scope.remote.chromeUseStatus.pair();
-    scope.slots.inject('settings.section', () => scope.slots.register({ name: 'settings.section', id: 'dsh-chrome-use', order: 30, label: () => 'dsh-chrome-use', inject: () => ({ read, pair }) }, StatusPage));
+    scope.slots.inject('settings.section', () => scope.slots.register({ name: 'settings.section', id: 'dsh-chrome-use', order: 30, locale: SETTINGS_LOCALE_NS, label: () => 'dsh-chrome-use', inject: () => ({ read, pair }) }, StatusPage));
   });
   // The @ source is optional on purpose: a Harness without the input-trigger
   // service must still get the settings page, so this is a dynamic inject
@@ -987,7 +1182,7 @@ module.exports.apply = function(ctx) {
     if (!triggers || typeof triggers.registerSource !== 'function') return;
     ctx.effect(() => {
       try {
-        return triggers.registerSource(createMentionSource(scope));
+        return triggers.registerSource(createMentionSource(scope, t));
       } catch (error) {
         // A duplicate group name (another plugin already claims it) must not
         // take the settings page down with it.

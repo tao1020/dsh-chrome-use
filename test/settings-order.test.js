@@ -5,7 +5,12 @@ import vm from 'node:vm';
 
 // Render the real settings bundle with a tiny React-shaped stub so section
 // order is checked without a browser.
-function headingsFor(status) {
+function translateFrom(dict, key, params = {}) {
+  const template = dict?.[key] ?? key;
+  return template.replace(/\{(\w+)\}/g, (match, name) => name in params ? String(params[name]) : match);
+}
+
+function headingsFor(status, locale = 'zh') {
   let hook = 0;
   const React = {
     createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
@@ -23,8 +28,15 @@ function headingsFor(status) {
   });
   const plugin = entry.factory(() => React);
   let Component;
+  let registration;
+  let dictionaries;
+  const t = (key, params) => translateFrom(dictionaries?.[locale], key, params);
   const ctx = {
     effect(fn) { fn(); },
+    locale: {
+      register(_ns, dicts) { dictionaries = dicts; return () => {}; },
+      bind() { return t; },
+    },
     remote: {
       $mount: () => Promise.resolve(() => {}),
       chromeUseStatus: {
@@ -33,10 +45,13 @@ function headingsFor(status) {
       },
     },
     inject: (deps, fn) => fn(ctx),
-    slots: { inject: (name, fn) => fn(), register: (spec, component) => { Component = component; } },
+    slots: {
+      inject: (name, fn) => fn(),
+      register: (spec, component) => { registration = spec; Component = component; },
+    },
   };
   plugin.apply(ctx);
-  const tree = Component({ read: () => Promise.resolve(), pair: () => Promise.resolve() });
+  const tree = Component({ read: () => Promise.resolve(), pair: () => Promise.resolve(), t });
   const headings = [];
   const sections = [];
   const steps = [];
@@ -54,7 +69,7 @@ function headingsFor(status) {
     if (node.type === 'h3') headings.push(node.children.join(''));
     node.children.forEach(visit);
   })(tree);
-  return { headings, sections, steps };
+  return { headings, sections, steps, locale: registration?.locale };
 }
 
 test('settings lead with install and pairing until Chrome is connected', () => {
@@ -62,6 +77,7 @@ test('settings lead with install and pairing until Chrome is connected', () => {
   assert.deepEqual(page.headings, ['安装 Chrome 扩展', '配对 Chrome 扩展', '连接状态', '版本更新']);
   assert.deepEqual(page.sections, ['install', 'pair', 'status', 'update']);
   assert.deepEqual(page.steps, ['1', '2'], 'the two onboarding steps are numbered');
+  assert.equal(page.locale, 'dsh-chrome-use', 'the settings slot opts into the locale seat');
 });
 
 test('settings put the connection status first after Chrome connects', () => {
@@ -69,4 +85,11 @@ test('settings put the connection status first after Chrome connects', () => {
   assert.deepEqual(page.headings, ['连接状态', '安装 Chrome 扩展', '版本更新']);
   assert.deepEqual(page.sections, ['status', 'install', 'update']);
   assert.deepEqual(page.steps, [], 'a connected page is not a walkthrough');
+});
+
+test('settings headings follow the active English locale', () => {
+  const page = headingsFor({ connected: false, extensionVersion: null, tabCount: 0 }, 'en');
+  assert.deepEqual(page.headings, ['Install the Chrome extension', 'Pair the Chrome extension', 'Connection status', 'Updates']);
+  const connected = headingsFor({ connected: true, extensionVersion: '0.1.7', tabCount: 2 }, 'en');
+  assert.deepEqual(connected.headings, ['Connection status', 'Install the Chrome extension', 'Updates']);
 });
