@@ -6,7 +6,7 @@ import { bridgeOptions } from '../src/index.js';
 
 const origin = `chrome-extension://${'a'.repeat(32)}`;
 
-function openRaw(port, hostHeader, address = '127.0.0.1') {
+function openRaw(port, hostHeader, address = '127.0.0.1', requestOrigin = origin) {
   // A raw upgrade request, so the Host header can differ from the socket address
   // without a WebSocket client rewriting it.
   return new Promise((resolve, reject) => {
@@ -16,7 +16,7 @@ function openRaw(port, hostHeader, address = '127.0.0.1') {
       path: '/bridge',
       headers: {
         host: hostHeader,
-        origin,
+        origin: requestOrigin,
         connection: 'Upgrade',
         upgrade: 'websocket',
         'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
@@ -50,6 +50,35 @@ test('a foreign Host header is refused', async t => {
   await bridge.start();
   t.after(() => bridge.stop());
   assert.notEqual(await openRaw(bridge.port, `evil.example:${bridge.port}`), 'open');
+  assert.equal(await openRaw(bridge.port, `192.168.1.101:${bridge.port}`), 403);
+});
+
+test('Docker published hosts allow only the listed addresses, bridge port and extension origin', async t => {
+  const options = bridgeOptions({
+    DSH_CHROME_USE_PORT: '18791',
+    DSH_CHROME_USE_BIND_HOST: '172.16.22.2',
+    DSH_CHROME_USE_PUBLIC_HOST: '192.168.1.101, [FD00:0::1]:18791',
+  });
+  assert.equal(options.bindHost, '172.16.22.2');
+  // Simulate port forwarding on loopback without needing a Docker interface.
+  const bridge = new Bridge({ ...options, bindHost: '127.0.0.1', port: 0 });
+  await bridge.start();
+  t.after(() => bridge.stop());
+  const { port } = bridge;
+  const published = `192.168.1.101:${port}`;
+  assert.equal(await openRaw(port, published), 'open');
+  assert.equal(await openRaw(port, `[fd00::1]:${port}`), 'open');
+  assert.equal(await openRaw(port, `localhost:${port}`), 'open');
+  assert.equal(await openRaw(port, `192.168.1.102:${port}`), 403);
+  assert.equal(await openRaw(port, '192.168.1.101:80'), 403);
+  assert.equal(await openRaw(port, published, '127.0.0.1', 'https://example.com'), 403);
+});
+
+test('invalid published hosts fail at configuration time', () => {
+  assert.throws(() => bridgeOptions({ DSH_CHROME_USE_PUBLIC_HOST: '10.0.0.1' }), /needs DSH_CHROME_USE_PORT/);
+  for (const value of ['*', 'example.com', '8.8.8.8', '0.0.0.0', '10.0.0.1:18793', '10.0.0.1:abc', '10.0.0.1, *']) {
+    assert.throws(() => bridgeOptions({ DSH_CHROME_USE_PORT: '18791', DSH_CHROME_USE_PUBLIC_HOST: value }), /DSH_CHROME_USE_PUBLIC_HOST/);
+  }
 });
 
 test('the bridge listens on the configured address, not on loopback', async t => {

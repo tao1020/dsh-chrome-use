@@ -619,6 +619,31 @@ test('wait deep-scans shadow roots on a bounded rhythm while it keeps polling', 
   assert.ok(deep.length <= 5, `deep scans stay bounded per wait (deep=${deep.length})`);
 });
 
+for (const action of ['wait', 'assert']) {
+  test(`${action} checks shadow roots before timing out on a shallow miss`, async t => {
+    const { controller, api } = fixture();
+    await controller.execute('claim', { tabId: 7 });
+    let elapsed = 0;
+    const start = Date.now();
+    t.mock.method(Date, 'now', () => start + elapsed);
+    controller.observeDom = async () => undefined;
+    controller.pauseCondition = async () => {
+      elapsed = Math.min(elapsed + 250, action === 'wait' ? 1100 : 1099);
+    };
+    const scans = [];
+    api.debugger.sendCommand = async (_, method, params) => {
+      if (method !== 'Runtime.evaluate') return {};
+      const deep = params.expression.includes('queryDeep(document, "#late", true)');
+      if (elapsed === 1099) elapsed++; // The shallow CDP call crosses the deadline.
+      if (deep) scans.push(elapsed);
+      return { result: { value: deep && elapsed >= 1050 } };
+    };
+    const result = await controller.execute(action, { tabId: 7, selector: '#late', timeoutMs: 1100 });
+    assert.equal(result.waitedMs, 1100);
+    assert.deepEqual(scans, [0, 250, 500, 750, 1000, 1100]);
+  });
+}
+
 test('a wait shorter than the poll gap still deep-scans after the first round', async () => {
   const { controller, api, listeners } = fixture();
   await controller.execute('claim', { tabId: 7 });

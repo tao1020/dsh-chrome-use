@@ -104,6 +104,18 @@ DSH_CHROME_USE_PORT=18791 DSH_CHROME_USE_BIND_HOST=192.168.1.20 dsh web
 
 扩展侧：打开扩展弹窗 → 「进阶：服务器地址」→ 填同一个内网 IP → 重新粘贴配对码连接。地址留空就是默认的 `127.0.0.1`。
 
+**Harness 在 Docker 里时**，扩展连接的是宿主机，容器收到的 WebSocket 请求也带着宿主机地址。假设容器 IP 是 `172.16.22.2`，宿主机的内网 IP 是 `192.168.1.101`。把端口映射设为 `192.168.1.101:18791:18791`，并在容器里设置：
+
+```env
+DSH_CHROME_USE_PORT=18791
+DSH_CHROME_USE_BIND_HOST=172.16.22.2
+DSH_CHROME_USE_PUBLIC_HOST=192.168.1.101
+```
+
+重启 Harness，在扩展的“服务器地址”里只填 `192.168.1.101`，再粘贴配对码。配对码包含端口，所以宿主机和容器的端口必须相同。
+
+`DSH_CHROME_USE_PUBLIC_HOST` 只给握手的 `Host` 白名单增加地址，不改变监听地址。多个地址用逗号分隔，可省略端口，例如 `192.168.1.101,[fd00::1]:18791`。不设置时仍按原规则检查。普通 HTTP 请求返回 404 只能说明端口可达；如果握手返回 403，先核对扩展填写的 IP 是否在白名单里。
+
 限制：
 
 - 只接受环回和内网地址：`127.0.0.0/8`、`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`169.254.0.0/16`、`::1`、`fc00::/7`、`fe80::/10`。域名和公网 IP 会被拒绝，因为域名可以解析到任何地方，而这个设置决定页面内容发往哪里。
@@ -250,6 +262,18 @@ DSH_CHROME_USE_PORT=18791 DSH_CHROME_USE_BIND_HOST=192.168.1.20 dsh web
 ```
 
 In the extension: open the popup, expand "进阶：服务器地址" (advanced: server address), fill in the same private IP, paste the pairing code again and connect. Leave it empty for the `127.0.0.1` default.
+
+**Harness in Docker:** Docker forwards the connection but preserves the host address in the WebSocket `Host` header. For a container at `172.16.22.2` on a LAN host at `192.168.1.101`, publish `192.168.1.101:18791:18791` and set these variables in the container:
+
+```env
+DSH_CHROME_USE_PORT=18791
+DSH_CHROME_USE_BIND_HOST=172.16.22.2
+DSH_CHROME_USE_PUBLIC_HOST=192.168.1.101
+```
+
+Restart the Harness, enter just `192.168.1.101` in the extension and paste the pairing code. The host and container ports must match because the code carries the port.
+
+`DSH_CHROME_USE_PUBLIC_HOST` adds exact addresses to the handshake allowlist without changing the listener. Separate addresses with commas; the port is optional, e.g. `192.168.1.101,[fd00::1]:18791`. Leave it unset for the original checks. An HTTP 404 only confirms reachability. If the upgrade returns 403, check that the extension's IP is on the list.
 
 Limits:
 
