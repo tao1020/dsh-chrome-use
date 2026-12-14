@@ -1,0 +1,218 @@
+{
+  "extDescription": {
+    "message": "让 DeepSeek Harness 控制 Chrome 标签页，多个智能体会话可并行工作。"
+  },
+  "tagline": {
+    "message": "连接你的所有 Harness 与浏览器"
+  },
+  "starSr": {
+    "message": "喜欢这个插件？点个 Star，让更多人发现它 ⭐"
+  },
+  "sectionConnectionStatus": {
+    "message": "连接状态"
+  },
+  "statusChecking": {
+    "message": "正在检查连接…"
+  },
+  "connectionsAria": {
+    "message": "已配对的 Harness"
+  },
+  "sectionPair": {
+    "message": "配对"
+  },
+  "permissionHelp": {
+    "message": "连接后，Harness 可以读取和操作此 Chrome 中的所有普通网页，包括已经登录的网站。网页内容、截图和调试信息可能发送给你配置的模型服务。"
+  },
+  "pairCodeAria": {
+    "message": "配对码"
+  },
+  "pairCodePlaceholder": {
+    "message": "粘贴 8 位配对码"
+  },
+  "connect": {
+    "message": "连接"
+  },
+  "advancedServer": {
+    "message": "进阶：服务器地址"
+  },
+  "serverMachine": {
+    "message": "Harness 所在机器"
+  },
+  "serverAddressAria": {
+    "message": "服务器地址"
+  },
+  "serverHintDefault": {
+    "message": "默认 127.0.0.1。只接受环回或内网 IP（10/8、172.16/12、192.168/16、169.254/16、::1、fc00::/7、fe80::/10），不接受域名。改完请重新连接。"
+  },
+  "serverHintPlaintext": {
+    "message": "页面正文、截图和调试信息会以明文发到这台机器，所以这里只允许内网和环回地址。公网服务器请用 SSH 隧道映射到本机。"
+  },
+  "pairHelp": {
+    "message": "使用帮助（Help: install and pair）"
+  },
+  "sectionTabs": {
+    "message": "正在调试的标签页"
+  },
+  "tabsTitle": {
+    "message": "正在调试的标签页"
+  },
+  "tabsHelpAria": {
+    "message": "正在调试的标签页的说明"
+  },
+  "tabsTip": {
+    "message": "连接后，AI 自动选择网页，无需逐页授权。点击“断开全部连接”可以停止全部操作。"
+  },
+  "tabsEmpty": {
+    "message": "当前没有调试中的标签页"
+  },
+  "sectionSettings": {
+    "message": "行为设置"
+  },
+  "runMode": {
+    "message": "运行模式"
+  },
+  "runModeAria": {
+    "message": "运行模式的说明"
+  },
+  "runModeTipP1": {
+    "message": "前台模式：需要真实输入时直接前置 Chrome。默认保持前台，行为与 0.24.0 相同。关掉这个开关后，普通单击、原生下拉和按元素滚动直接在页面内执行，不抢窗口焦点。"
+  },
+  "runModeTipP2": {
+    "message": "后台模式下真实输入仍会在 Chrome 窗口内切换标签；窗口被最小化或完全遮挡时返回 PAGE_HIDDEN，由你恢复窗口。"
+  },
+  "forceClose": {
+    "message": "关闭时不再确认"
+  },
+  "defaultOn": {
+    "message": "默认开"
+  },
+  "forceCloseAria": {
+    "message": "关闭时不再确认的说明"
+  },
+  "forceCloseTipP1": {
+    "message": "开：Agent 关闭标签页时直接关掉，不再弹出网页的“离开此网站？”提示，页面未保存的修改会丢弃。"
+  },
+  "forceCloseTipP2": {
+    "message": "关：保留这个提示，由你选择离开或取消。改完立即生效。空闲标签页的自动关闭不受这里影响：它始终直接关闭，避免清扫卡在弹窗上。"
+  },
+  "idleClose": {
+    "message": "关闭空闲标签页（默认开启）"
+  },
+  "idleCloseAria": {
+    "message": "关闭空闲标签页的说明"
+  },
+  "idlePrefix": {
+    "message": "空闲超过"
+  },
+  "idleMinutesAria": {
+    "message": "空闲分钟"
+  },
+  "idleMinutesUnit": {
+    "message": "分"
+  },
+  "idleSecondsAria": {
+    "message": "空闲秒"
+  },
+  "idleSecondsUnit": {
+    "message": "秒后自动关闭"
+  },
+  "idleTipP1": {
+    "message": "默认 30 分 0 秒，可设置 1 秒到 600 分钟。开启时：Agent 打开、已经不在调试，并且超过这个时间没有操作的标签页会自动关闭。只处理 Agent 打开的页面；你自己开的、正在调试的、被占用的、固定（pinned）的标签页都不会被关。"
+  },
+  "idleTipP2": {
+    "message": "关掉这个开关：保留这些标签页，需要时手动用 chrome_cleanup 清理。改完立即生效。"
+  },
+  "disconnectAll": {
+    "message": "断开全部连接"
+  },
+  "footerNote": {
+    "message": "本机连接 · 不上传到插件作者的服务器"
+  },
+  "idleDisabled": {
+    "message": "自动关闭已关闭，Agent 打开的标签页会一直保留。"
+  },
+  "idleNoTabs": {
+    "message": "当前没有跟踪中的标签页。"
+  },
+  "idleTracking": {
+    "message": "正在跟踪 $1 个标签页。"
+  },
+  "idleTrackingDue": {
+    "message": "正在跟踪 $1 个标签页，最早 $2 到期。"
+  },
+  "connectionIssue": {
+    "message": "连接问题：$1"
+  },
+  "forget": {
+    "message": "忘记"
+  },
+  "workerDown": {
+    "message": "扩展后台脚本没有启动（v$1）。请打开 chrome://extensions，看这张卡片有没有红色「错误」按钮；有就先禁用再启用扩展，仍不行请到 https://github.com/tao1020/dsh-chrome-use/issues 报告版本号。"
+  },
+  "noResponse": {
+    "message": "扩展没有响应，请重新打开。"
+  },
+  "debuggingPrefix": {
+    "message": "正在调试 · "
+  },
+  "tabLabel": {
+    "message": "标签页 $1"
+  },
+  "idleError": {
+    "message": "请输入 1 秒到 600 分钟之间的时间。"
+  },
+  "statusConnected": {
+    "message": "已连接 $1 个 Harness"
+  },
+  "statusWaiting": {
+    "message": "已配对，正在等待本机 Harness"
+  },
+  "statusPaired": {
+    "message": "已配对，点击连接即可"
+  },
+  "statusUnpaired": {
+    "message": "尚未配对"
+  },
+  "portTitle": {
+    "message": "端口 $1"
+  },
+  "metaConnected": {
+    "message": "已连接"
+  },
+  "metaConnectedVersion": {
+    "message": "已连接 · $1"
+  },
+  "metaDisconnected": {
+    "message": "未连接"
+  },
+  "metaSaved": {
+    "message": "已保存，未连接"
+  },
+  "harnessHint": {
+    "message": "Harness 可能已离线或还没启动。"
+  },
+  "tabReferenceMenuTitle": {
+    "message": "复制 DSH Chrome Use 引用"
+  },
+  "confirmTitle": {
+    "message": "允许一次受保护网站操作？"
+  },
+  "confirmAllowPrefix": {
+    "message": "允许"
+  },
+  "confirmAllowSuffix": {
+    "message": "在接下来 15 分钟内接收会修改页面的操作？"
+  },
+  "confirmThisSite": {
+    "message": "此网站"
+  },
+  "confirmAllow15": {
+    "message": "允许 15 分钟"
+  },
+  "confirmDeny": {
+    "message": "不允许"
+  },
+  "handoffDone": {
+    "message": "我做完了"
+  }
+}

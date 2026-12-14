@@ -5,6 +5,7 @@ import { CHALLENGE_FN, DEEP_SELECTOR_HELPER, MARKDOWN_FN, TEXT_EXPRESSION } from
 import { CDP_INPUT_METHOD, failureFromError, failureSummary } from './failures.js';
 import { fillIndependentFields } from './form-batch.js';
 import { readClipboardText } from './tab-reference.js';
+import { t } from './i18n.js';
 
 export function pageUrl(value) {
   const url = new URL(value);
@@ -2114,6 +2115,7 @@ export class BrowserController {
     const timeout = Math.min(Math.max(args.timeoutSec ?? 300, 10), 600) * 1000;
     const started = Date.now();
     if (args.focus !== false) await this.reveal(tabId, signal).catch(() => {});
+    const doneLabel = t('handoffDone', undefined, 'Done');
     const banner = `(() => {
       document.getElementById('__dsh_handoff__')?.remove();
       const box = document.createElement('div');
@@ -2125,7 +2127,7 @@ export class BrowserController {
         zIndex: '2147483647', maxWidth: '70vw', padding: '12px 16px', borderRadius: '10px', color: '#fff',
         background: '#111827', font: '14px/1.4 system-ui, sans-serif', boxShadow: '0 8px 24px rgba(0,0,0,.35)' });
       const done = document.createElement('button');
-      done.textContent = '我做完了';
+      done.textContent = ${JSON.stringify(doneLabel)};
       Object.assign(done.style, { marginLeft: '12px', padding: '4px 10px', borderRadius: '6px', border: '0',
         background: '#22c55e', color: '#fff', font: '13px system-ui, sans-serif', cursor: 'pointer' });
       done.addEventListener('click', () => { window.__dshHandoffDone = true; box.remove(); });

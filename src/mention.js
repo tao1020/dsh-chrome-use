@@ -27,47 +27,49 @@ export function parseMentionRef(ref) {
   return match ? Number(match[1]) : undefined;
 }
 
-export function mentionLabel(tab) {
-  return shorten(tab.title || tab.url || `标签页 #${tab.tabId}`, 80);
+export function mentionLabel(tab, t = key => key) {
+  return shorten(tab.title || tab.url || t('mentionTabLabel', { id: tab.tabId }), 80);
 }
 
 // One row per tab, plus a single explanatory row when there is nothing to pick.
 // `value` is opaque to the menu; onPick parses it back. A hint row carries the
 // text to insert, because picking it must not leave a dangling @ token.
-function hintRow(name, description, hint, text) {
-  return { name: shorten(name, 80), description, icon: 'session', value: JSON.stringify({ hint, text }) };
+function hintRow(name, description, hint, text, section) {
+  return { name: shorten(name, 80), description, icon: 'session', section, value: JSON.stringify({ hint, text }) };
 }
 
-export function mentionCandidates(value, query) {
+export function mentionCandidates(value, query, t = key => key) {
   if (!value) return [];
+  const section = t('mentionSection');
   if (!value.connected) {
-    return [hintRow('Chrome 扩展没有连接', '在 dsh-chrome-use 设置页生成配对码，再在扩展弹窗里连接', 'disconnected', mentionHintText('disconnected'))];
+    return [hintRow(t('mentionDisconnectedTitle'), t('mentionDisconnectedDesc'), 'disconnected', mentionHintText('disconnected', t), section)];
   }
   const needle = String(query ?? '').trim().toLowerCase();
   const matched = value.tabs.filter(tab => !needle || tab.title.toLowerCase().includes(needle) || tab.url.toLowerCase().includes(needle));
   if (!matched.length) {
     if (!value.tabs.length) {
-      if (value.reason) return [hintRow(value.reason, '稍等一下再打开 @ 菜单', 'busy', `${value.reason}。稍等一下再试。`)];
-      return [hintRow('Chrome 里没有可操作的标签页', '先在 Chrome 里打开要操作的网页', 'empty', mentionHintText('empty'))];
+      if (value.reason) return [hintRow(value.reason, t('mentionBusyDesc'), 'busy', t('mentionBusyText', { reason: value.reason }), section)];
+      return [hintRow(t('mentionEmptyTitle'), t('mentionEmptyDesc'), 'empty', mentionHintText('empty', t), section)];
     }
-    return [hintRow('没有匹配的标签页', '换个关键词再试', 'nomatch', mentionHintText('nomatch'))];
+    return [hintRow(t('mentionNoMatchTitle'), t('mentionNoMatchDesc'), 'nomatch', mentionHintText('nomatch', t), section)];
   }
   const rows = matched.slice(0, MENTION_LIMIT).map(tab => ({
-    name: mentionLabel(tab),
-    description: tab.attached ? `${tab.url} · 正在调试` : tab.url,
+    name: mentionLabel(tab, t),
+    description: tab.attached ? t('mentionDebugging', { url: tab.url }) : tab.url,
     icon: 'session',
+    section,
     value: JSON.stringify({ tabId: tab.tabId, title: tab.title, url: tab.url }),
   }));
-  if (matched.length > MENTION_LIMIT) rows.push(hintRow(`还有 ${matched.length - MENTION_LIMIT} 个标签页没显示`, '继续输入可以缩小范围', 'more'));
+  if (matched.length > MENTION_LIMIT) rows.push(hintRow(t('mentionMoreTitle', { count: matched.length - MENTION_LIMIT }), t('mentionMoreDesc'), 'more', undefined, section));
   return rows;
 }
 
 // Fallback text for a hint row that carries none.
-export function mentionHintText(hint) {
-  if (hint === 'disconnected') return 'Chrome 扩展没有连接：请先在 dsh-chrome-use 设置页生成配对码，再在 Chrome 工具栏打开扩展粘贴并连接。';
-  if (hint === 'nomatch') return '没有匹配这个关键词的 Chrome 标签页：换个关键词再试，或者先在 Chrome 里切到要操作的页面。';
-  if (hint === 'busy') return '浏览器正忙，稍等一下再打开 @ 菜单。';
-  return '没有可以 @ 的 Chrome 标签页：先在 Chrome 里打开要操作的网页，或换个关键词再试。';
+export function mentionHintText(hint, t = key => key) {
+  if (hint === 'disconnected') return t('mentionDisconnectedHint');
+  if (hint === 'nomatch') return t('mentionNoMatchHint');
+  if (hint === 'busy') return t('mentionBusyHint');
+  return t('mentionEmptyHint');
 }
 
 // This text replaces the chip in the sent message. It stays terse — the tab id

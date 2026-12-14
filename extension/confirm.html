@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>Allow one protected-site action?</title>
+  <title data-i18n="confirmTitle">Allow one protected-site action?</title>
   <style>
     body { margin: 0; padding: 18px; font: 13px/1.5 -apple-system, system-ui, sans-serif; color: #1d1d1f; }
     p { margin: 0 0 12px; }
@@ -12,8 +12,8 @@
   </style>
 </head>
 <body>
-  <p>Allow <strong id="origin">this site</strong> to receive page-changing actions for the next 15 minutes?</p>
-  <button id="allow">Allow 15 minutes</button><button id="deny">Don't allow</button>
-  <script src="confirm.js"></script>
+  <p><span data-i18n="confirmAllowPrefix">Allow</span> <strong id="origin">this site</strong> <span data-i18n="confirmAllowSuffix">to receive page-changing actions for the next 15 minutes?</span></p>
+  <button id="allow" data-i18n="confirmAllow15">Allow 15 minutes</button><button id="deny" data-i18n="confirmDeny">Don't allow</button>
+  <script type="module" src="confirm.js"></script>
 </body>
 </html>

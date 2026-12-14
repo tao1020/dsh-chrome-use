@@ -55,7 +55,7 @@ test('browser entry mounts the native settings slot and remote contract', async 
   let entry, registered, mounted;
   vm.runInNewContext(await readFile(new URL('../src/client.js',import.meta.url),'utf8'),{window:{__ModuleLoader__:{load(value){entry=value;}}}});
   const plugin=entry.factory(()=>({}));
-  const ctx={effect(fn){fn();},remote:{$mount(contract){mounted=contract;return Promise.resolve(()=>{});},chromeUseStatus:{read:async()=>({ok:true,value:{connected:true,tabCount:1,extensionVersion:'0.1.1'}}),pair:async()=>({ok:true,value:{code:'12345678',port:18791,expiresInSeconds:120,instructions:''}})}},inject(deps,fn){fn(ctx);},slots:{inject(name,fn){fn();},register(spec){registered=spec;}}};
+  const ctx={effect(fn){fn();},locale:{register(){return()=>{};},bind(){return key=>key;}},remote:{$mount(contract){mounted=contract;return Promise.resolve(()=>{});},chromeUseStatus:{read:async()=>({ok:true,value:{connected:true,tabCount:1,extensionVersion:'0.1.1'}}),pair:async()=>({ok:true,value:{code:'12345678',port:18791,expiresInSeconds:120,instructions:''}})}},inject(deps,fn){fn(ctx);},slots:{inject(name,fn){fn();},register(spec){registered=spec;}}};
   plugin.apply(ctx);
   assert.equal(registered.id,'dsh-chrome-use');
   assert.equal(mounted.descriptors[0].method,'read');

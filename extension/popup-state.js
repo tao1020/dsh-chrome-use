@@ -1,8 +1,8 @@
 // The popup can hold several harness connections, so the pairing form is never
 // hidden: a user with one connection may want to add a second. Keep the view
 // model pure so the states are testable without a DOM.
-export function popupState({ connections = [], reconnecting = false } = {}) {
-  const rows = connections.map(connectionRow);
+export function popupState({ connections = [], reconnecting = false } = {}, t = key => key) {
+  const rows = connections.map(connection => connectionRow(connection, t));
   const connectedCount = rows.filter(row => row.connected).length;
   const connected = connectedCount > 0;
   const paired = rows.length > 0;
@@ -12,17 +12,17 @@ export function popupState({ connections = [], reconnecting = false } = {}) {
     connectedCount,
     reconnecting: Boolean(reconnecting) && !connected,
     statusText: connected
-      ? `已连接 ${connectedCount} 个 Harness`
+      ? t('statusConnected', [String(connectedCount)])
       : reconnecting
-        ? '已配对，正在等待本机 Harness'
+        ? t('statusWaiting')
         : paired
-          ? '已配对，点击连接即可'
-          : '尚未配对',
+          ? t('statusPaired')
+          : t('statusUnpaired'),
     connections: rows,
   };
 }
 
-export function connectionRow({ port, host = null, connected = false, version = null, name = null, error = '' } = {}) {
+export function connectionRow({ port, host = null, connected = false, version = null, name = null, error = '' } = {}, t = key => key) {
   const state = connected ? 'connected' : error ? 'error' : 'saved';
   // A non-default host is the interesting part of the row: without it two
   // connections on the same port look identical.
@@ -37,14 +37,14 @@ export function connectionRow({ port, host = null, connected = false, version = 
     connected: Boolean(connected),
     // A harness may name itself when it connects; the port stays visible so the
     // popup still tells the user exactly which bridge the row refers to.
-    title: name ? `${name} · ${endpoint}` : address ? endpoint : `端口 ${port}`,
+    title: name ? `${name} · ${endpoint}` : address ? endpoint : t('portTitle', [String(port)]),
     meta: connected
-      ? `已连接${version ? ` · ${version}` : ''}`
+      ? version ? t('metaConnectedVersion', [version]) : t('metaConnected')
       : error
-        ? '未连接'
-        : '已保存，未连接',
+        ? t('metaDisconnected')
+        : t('metaSaved'),
     error: error || '',
-    hint: error ? 'Harness 可能已离线或还没启动。' : '',
+    hint: error ? t('harnessHint') : '',
     canConnect: !connected,
     canForget: true,
   };

@@ -2,9 +2,12 @@
 // src/mention.js serializes the same line, so a pasted reference and a picked
 // chip reach the model in the same shape; test/tab-reference.test.js keeps the
 // two formatters in sync.
+import { t } from './i18n.js';
 
 export const TAB_REFERENCE_MENU_ID = 'dsh-chrome-use-copy-reference';
-export const TAB_REFERENCE_MENU_TITLE = '复制 DSH Chrome Use 引用';
+export function tabReferenceMenuTitle() {
+  return t('tabReferenceMenuTitle', undefined, 'Copy DSH Chrome Use reference');
+}
 
 // The offscreen document is the only MV3 context that can write to the system
 // clipboard without a page or a user gesture of its own.
@@ -113,7 +116,7 @@ export async function copyTabReference(tab) {
 export function createTabReferenceMenu() {
   const create = (contexts) => chrome.contextMenus.create({
     id: TAB_REFERENCE_MENU_ID,
-    title: TAB_REFERENCE_MENU_TITLE,
+    title: tabReferenceMenuTitle(),
     contexts,
   }, () => {
     // The item survives service-worker restarts, so creating it again is

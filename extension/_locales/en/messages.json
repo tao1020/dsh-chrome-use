@@ -1,0 +1,218 @@
+{
+  "extDescription": {
+    "message": "Let DeepSeek Harness control Chrome tabs, with several agent sessions working in parallel."
+  },
+  "tagline": {
+    "message": "Connect all your Harness instances with your browser"
+  },
+  "starSr": {
+    "message": "Like this extension? Star it on GitHub so more people can find it ⭐"
+  },
+  "sectionConnectionStatus": {
+    "message": "Connection status"
+  },
+  "statusChecking": {
+    "message": "Checking connections…"
+  },
+  "connectionsAria": {
+    "message": "Paired Harness connections"
+  },
+  "sectionPair": {
+    "message": "Pairing"
+  },
+  "permissionHelp": {
+    "message": "Once connected, Harness can read and operate every normal web page in this Chrome, including sites you're already signed in to. Page content, screenshots, and debugging data may be sent to the model service you configured."
+  },
+  "pairCodeAria": {
+    "message": "Pairing code"
+  },
+  "pairCodePlaceholder": {
+    "message": "Paste the 8-character pairing code"
+  },
+  "connect": {
+    "message": "Connect"
+  },
+  "advancedServer": {
+    "message": "Advanced: server address"
+  },
+  "serverMachine": {
+    "message": "Machine running Harness"
+  },
+  "serverAddressAria": {
+    "message": "Server address"
+  },
+  "serverHintDefault": {
+    "message": "Defaults to 127.0.0.1. Only loopback or private IP addresses are accepted (10/8, 172.16/12, 192.168/16, 169.254/16, ::1, fc00::/7, fe80::/10); hostnames are not allowed. Reconnect after changing it."
+  },
+  "serverHintPlaintext": {
+    "message": "Page content, screenshots, and debugging data are sent to this machine in plain text, so only private and loopback addresses are allowed here. For a public server, use an SSH tunnel to this machine."
+  },
+  "pairHelp": {
+    "message": "Help: install and pair"
+  },
+  "sectionTabs": {
+    "message": "Tabs being debugged"
+  },
+  "tabsTitle": {
+    "message": "Tabs being debugged"
+  },
+  "tabsHelpAria": {
+    "message": "About tabs being debugged"
+  },
+  "tabsTip": {
+    "message": "After connecting, the AI picks pages automatically with no per-page approval. Click “Disconnect all” to stop everything."
+  },
+  "tabsEmpty": {
+    "message": "No tabs are being debugged right now"
+  },
+  "sectionSettings": {
+    "message": "Behavior settings"
+  },
+  "runMode": {
+    "message": "Run mode"
+  },
+  "runModeAria": {
+    "message": "About run mode"
+  },
+  "runModeTipP1": {
+    "message": "Foreground mode: brings Chrome to the front whenever real input is needed. This is the default and behaves like 0.24.0. Turn this switch off to run ordinary clicks, native selects, and element-based scrolling inside the page without stealing window focus."
+  },
+  "runModeTipP2": {
+    "message": "In background mode, real input still switches tabs within the Chrome window; if the window is minimized or fully covered, the action returns PAGE_HIDDEN and you restore the window."
+  },
+  "forceClose": {
+    "message": "Close without asking"
+  },
+  "defaultOn": {
+    "message": "On by default"
+  },
+  "forceCloseAria": {
+    "message": "About closing without asking"
+  },
+  "forceCloseTipP1": {
+    "message": "On: when the agent closes a tab, close it directly without the page's “Leave site?” prompt; unsaved page changes are discarded."
+  },
+  "forceCloseTipP2": {
+    "message": "Off: keep the prompt so you can choose to leave or cancel. Changes take effect immediately. Automatic cleanup of idle tabs isn't affected: it always closes directly so cleanup can't get stuck on a dialog."
+  },
+  "idleClose": {
+    "message": "Close idle tabs (on by default)"
+  },
+  "idleCloseAria": {
+    "message": "About closing idle tabs"
+  },
+  "idlePrefix": {
+    "message": "Close tabs idle for"
+  },
+  "idleMinutesAria": {
+    "message": "Idle minutes"
+  },
+  "idleMinutesUnit": {
+    "message": "min"
+  },
+  "idleSecondsAria": {
+    "message": "Idle seconds"
+  },
+  "idleSecondsUnit": {
+    "message": "sec"
+  },
+  "idleTipP1": {
+    "message": "Defaults to 30 min 0 sec; set anything from 1 second to 600 minutes. When on, tabs opened by the agent that are no longer being debugged and have had no activity for that long are closed automatically. Only pages opened by the agent are handled; your own tabs, tabs being debugged, leased tabs, and pinned tabs are never closed."
+  },
+  "idleTipP2": {
+    "message": "Turn this switch off to keep those tabs and clean them up manually with chrome_cleanup when needed. Changes take effect immediately."
+  },
+  "disconnectAll": {
+    "message": "Disconnect all"
+  },
+  "footerNote": {
+    "message": "Local connection · Not sent to the extension author's servers"
+  },
+  "idleDisabled": {
+    "message": "Auto-close is off; tabs opened by the agent will be kept."
+  },
+  "idleNoTabs": {
+    "message": "No tabs are being tracked right now."
+  },
+  "idleTracking": {
+    "message": "Tabs being tracked: $1."
+  },
+  "idleTrackingDue": {
+    "message": "Tabs being tracked: $1; the oldest is due at $2."
+  },
+  "connectionIssue": {
+    "message": "Connection issue: $1"
+  },
+  "forget": {
+    "message": "Forget"
+  },
+  "workerDown": {
+    "message": "The extension service worker did not start (v$1). Open chrome://extensions and check whether the card shows a red “Errors” button; if so, disable and re-enable the extension. If it still fails, report the version at https://github.com/tao1020/dsh-chrome-use/issues."
+  },
+  "noResponse": {
+    "message": "The extension did not respond. Reopen the popup."
+  },
+  "debuggingPrefix": {
+    "message": "Debugging · "
+  },
+  "tabLabel": {
+    "message": "Tab $1"
+  },
+  "idleError": {
+    "message": "Enter a time between 1 second and 600 minutes."
+  },
+  "statusConnected": {
+    "message": "Connected to $1 Harness"
+  },
+  "statusWaiting": {
+    "message": "Paired, waiting for the local Harness"
+  },
+  "statusPaired": {
+    "message": "Paired — click Connect"
+  },
+  "statusUnpaired": {
+    "message": "Not paired yet"
+  },
+  "portTitle": {
+    "message": "Port $1"
+  },
+  "metaConnected": {
+    "message": "Connected"
+  },
+  "metaConnectedVersion": {
+    "message": "Connected · $1"
+  },
+  "metaDisconnected": {
+    "message": "Disconnected"
+  },
+  "metaSaved": {
+    "message": "Saved, not connected"
+  },
+  "harnessHint": {
+    "message": "Harness may be offline or not running yet."
+  },
+  "tabReferenceMenuTitle": {
+    "message": "Copy DSH Chrome Use reference"
+  },
+  "confirmTitle": {
+    "message": "Allow one protected-site action?"
+  },
+  "confirmAllowPrefix": {
+    "message": "Allow"
+  },
+  "confirmAllowSuffix": {
+    "message": "to receive page-changing actions for the next 15 minutes?"
+  },
+  "confirmThisSite": {
+    "message": "this site"
+  },
+  "confirmAllow15": {
+    "message": "Allow 15 minutes"
+  },
+  "confirmDeny": {
+    "message": "Don't allow"
+  },
+  "handoffDone": {
+    "message": "Done"
+  }
+}
