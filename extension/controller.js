@@ -140,7 +140,7 @@ const DEEP_POLL_MIN_GAP_MS = 250;
 
 // A deep pass walks every element to reach open shadow roots, so a selector poll
 // only pays for it on the first round, every fourth round, and inside the last
-// second before the deadline. Two passes never run closer than the nominal 250ms
+// second before the deadline. Regular passes are separated by the nominal 250ms
 // pause: otherwise a 32ms MutationObserver would turn that last second into
 // about 31 full-tree walks instead of at most five.
 //
@@ -149,12 +149,15 @@ const DEEP_POLL_MIN_GAP_MS = 250;
 // after the first: a shadow-root element that appeared at 100ms would never be
 // seen, which is a regression against the unthrottled behaviour.
 function deepScanDue(poll, deadline) {
-  const due = poll.round === 0 || poll.round % 4 === 0 || deadline - Date.now() <= DEEP_POLL_TAIL_MS;
+  const now = Date.now();
+  // A final miss must include shadow roots, even inside the throttle gap.
+  if (now >= deadline) return true;
+  const due = poll.round % 4 === 0 || deadline - now <= DEEP_POLL_TAIL_MS;
   poll.round += 1;
   if (!due) return false;
   const throttled = deadline - poll.startedAt >= DEEP_POLL_TAIL_MS;
-  if (throttled && Date.now() - poll.lastDeepAt < DEEP_POLL_MIN_GAP_MS) return false;
-  poll.lastDeepAt = Date.now();
+  if (throttled && now - poll.lastDeepAt < DEEP_POLL_MIN_GAP_MS) return false;
+  poll.lastDeepAt = now;
   return true;
 }
 
@@ -2768,7 +2771,10 @@ export class BrowserController {
           const deep = gone || deepScanDue(poll, deadline);
           const matched = await this.condition(tabId, args, signal, cdp, objectId, deep);
           if (matched !== gone) return { tabId, waitedMs: Date.now() - started, gone };
-          if (Date.now() >= deadline) throw timeoutError();
+          if (Date.now() >= deadline) {
+            if (args.selector && !deep) continue; // The shallow call crossed the deadline.
+            throw timeoutError();
+          }
           if (!observed && (args.selector || args.ref || args.text)) {
             observed = true;
             observer = await this.observeDom(tabId, state, signal);
@@ -2815,7 +2821,10 @@ export class BrowserController {
             const tab = await bounded(this.api.tabs.get(tabId), signal, 'tabs.get');
             return { tabId, passed: true, gone, waitedMs: Date.now() - started, url: clip(tab.url, 4096), title: clip(tab.title, 300) };
           }
-          if (Date.now() >= deadline) throw new Error(`ASSERT_FAILED: the condition was ${gone ? 'true' : 'false'} after ${Date.now() - started}ms; snapshot the page before acting`);
+          if (Date.now() >= deadline) {
+            if (args.selector && !deep) continue; // The shallow call crossed the deadline.
+            throw new Error(`ASSERT_FAILED: the condition was ${gone ? 'true' : 'false'} after ${Date.now() - started}ms; snapshot the page before acting`);
+          }
           if (!observed && (args.selector || args.ref || args.text)) {
             observed = true;
             observer = await this.observeDom(tabId, state, signal);

@@ -42,7 +42,7 @@ function describeDetach({ reason, tabExists, closeSource }) {
 }
 
 export class Bridge {
-  constructor({ port = PORT, auto = false, baseStateDir, stateDir, name, bindHost = DEFAULT_HOST, deadlineMs = DEADLINE_MS, claimWaitMs = CLAIM_WAIT_MS, bindAttempts = BIND_ATTEMPTS, bindRetryDelayMs = BIND_RETRY_DELAY_MS } = {}) {
+  constructor({ port = PORT, auto = false, baseStateDir, stateDir, name, bindHost = DEFAULT_HOST, publicHosts = [], deadlineMs = DEADLINE_MS, claimWaitMs = CLAIM_WAIT_MS, bindAttempts = BIND_ATTEMPTS, bindRetryDelayMs = BIND_RETRY_DELAY_MS } = {}) {
     // Optional label the agent side shows in the popup so the user can tell
     // Harnesses apart; it is display-only and never used for routing.
     this.name = normalizeName(name);
@@ -50,6 +50,7 @@ export class Bridge {
     // Loopback by default. A private address is opt-in through
     // DSH_CHROME_USE_BIND_HOST so a plain install never listens on the network.
     this.bindHost = normalizeServerHost(bindHost);
+    this.publicHosts = publicHosts.map(normalizeServerHost);
     this.auto = auto;
     this.baseStateDir = baseStateDir;
     this.stateDir = stateDir;
@@ -125,18 +126,12 @@ export class Bridge {
     http.headersTimeout = 5000;
     const ws = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE, perMessageDeflate: false });
     const boundPort = () => http.address()?.port ?? port;
-    // The extension dials bindHost, so its Host header carries that name. When
-    // listening on loopback also accept the other loopback spellings.
-    const hostsFor = () => {
-      const current = boundPort();
-      if (['127.0.0.1', 'localhost', '::1'].includes(this.bindHost)) {
-        return new Set([`127.0.0.1:${current}`, `localhost:${current}`, `[::1]:${current}`]);
-      }
-      const address = this.bindHost.includes(':') ? `[${this.bindHost}]` : this.bindHost;
-      return new Set([`${address}:${current}`]);
-    };
+    // Docker forwards the socket but preserves the published address in Host.
+    const loopback = ['127.0.0.1', 'localhost', '::1'];
+    const localHosts = loopback.includes(this.bindHost) ? loopback : [this.bindHost];
+    const allowedHosts = new Set();
     http.on('upgrade', (req, socket, head) => {
-      if (this.closed || req.url !== '/bridge' || !hostsFor().has(req.headers.host) || !extensionOrigin.test(req.headers.origin ?? '') || ws.clients.size >= 4) {
+      if (this.closed || req.url !== '/bridge' || !allowedHosts.has(req.headers.host) || !extensionOrigin.test(req.headers.origin ?? '') || ws.clients.size >= 4) {
         socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
         return;
       }
@@ -145,6 +140,10 @@ export class Bridge {
     await new Promise((resolve, reject) => {
       http.once('error', reject);
       http.listen(port, this.bindHost, () => {
+        const current = boundPort();
+        for (const host of [...localHosts, ...this.publicHosts]) {
+          allowedHosts.add(`${host.includes(':') ? `[${host}]` : host}:${current}`);
+        }
         http.off('error', reject);
         resolve();
       });

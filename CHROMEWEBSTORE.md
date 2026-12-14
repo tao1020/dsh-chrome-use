@@ -1,6 +1,6 @@
 # Chrome Web Store 条目 — dsh-chrome-use
 
-> Last Updated: 2026-12-05
+> Last Updated: 2026-12-14
 >
 > 本文件是 Chrome 应用商店（CWS）条目的唯一事实源：简介、详细描述、权限说明、数据披露、版本历史都以这里为准。更新商店条目前先改这里，再复制到开发者后台。
 
@@ -67,6 +67,8 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 | Marquee Promo Tile | 1400×560 | ⬜ Not created | — |
 
 ### Screenshot Notes
+
+0.29.1 的弹窗布局已更新，下次更新商店截图时请重拍第 1 张，展示设置项旁的帮助按钮。
 
 商店已有截图但没入库；下次更新条目时建议重拍，并保持三张：1）弹出窗里的连接状态和配对码输入框；2）一个真实页面上的元素高亮/点击结果；3）多个 Harness 各占一个标签页的标签组。截图不要包含真实业务数据、配对码或个人信息。
 
@@ -140,6 +142,7 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
+| 0.29.1 | 2026-12-14 | 弹窗支持深色模式和按需展开的帮助说明。等待元素时减少整页扫描。Harness 插件支持通过 Docker 宿主机的内网地址配对。无新增权限。 | 待发布 |
 | 0.26.0 | 2026-12-09 | 新增 `chrome_paste`：从系统剪贴板读取文本、先全选再粘贴进目标字段，只回报字符数和输入方式，不回传内容；页面忽略粘贴时退回浏览器直接插入同一段文本；剪贴板为空或窗口隐藏时明确报错。新增 `clipboardRead` 权限（仅此动作使用）。 | 待发布 |
 | 0.25.0 | 2026-12-07 | 关闭「前台模式」后，普通单击、原生下拉、滚动到元素直接在页面内执行，需要真实输入时才在该窗口内切换标签页；新增 `chrome_fill_many` 批量填写（按字段报告结果）、`chrome_click` 的 `expect` 等待与快照翻页；`wait_response` 只匹配本次等待开始后发出的请求。`chrome_performance` 只是排障用的耗时报告，不是面向用户的功能。默认仍是前台模式，权限清单不变。 | 待发布 |
 | 0.24.1 | 2026-12-07 | 扩展代码无变化，升版只为重新提交商店：0.24.0 的发布停在 tag 守卫（`release-v0.24.0` 落后 main 的文档提交），没有走到上传。权限清单不变。 | 已提交审核（2026-12-07） |
