@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { WebSocket } from 'ws';
 import { Bridge } from '../src/bridge.js';
 import { decodePairingCode, encodePairingCode } from '../extension/pairing-code.js';
-import { PARALLEL_TABS } from '../extension/protocol.js';
+import { PARALLEL_TABS, HANDOFF_WAIT } from '../extension/protocol.js';
 
 const origin = `chrome-extension://${'a'.repeat(32)}`;
 async function fixture(t, options = {}) {
@@ -573,4 +573,29 @@ test('malformed inbox pushes are ignored and the hint clears when the extension 
   await closed;
   await until(() => bridge.status().messages === undefined);
   assert.equal(bridge.status().connected, false);
+});
+
+test('only an extension advertising handoff-wait gets a handoff deadline from timeoutSec', async t => {
+  const bridge = await fixture(t, { deadlineMs: 120 });
+  const { ws } = await socket(bridge, { type: 'pair', code: bridge.pair().code, features: [PARALLEL_TABS, HANDOFF_WAIT] });
+  const { held, sent } = hold(ws, command => command.action === 'handoff');
+  await bridge.call('claim', { tabId: 7 }, 'a');
+  const waiting = bridge.call('handoff', { tabId: 7, reason: 'scan the QR code', timeoutSec: 10 }, 'a');
+  await until(() => held.length === 1);
+  assert.ok(held[0].deadline - Date.now() > 9000, 'handoff deadline follows timeoutSec, not the generic bound');
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal(sent.filter(message => message.type === 'cancel').length, 0, 'the handoff is not cut off at the generic deadline');
+  ws.send(JSON.stringify({ type: 'result', id: held[0].id, result: { tabId: 7, done: true } }));
+  assert.deepEqual(await waiting, { tabId: 7, done: true });
+});
+
+test('an old extension that cannot honour a handoff deadline keeps the generic timeout', async t => {
+  const bridge = await fixture(t, { deadlineMs: 100 });
+  const { ws } = await pair(bridge);
+  const { held } = hold(ws, command => command.action === 'handoff');
+  await bridge.call('claim', { tabId: 7 }, 'a');
+  const waiting = bridge.call('handoff', { tabId: 7, reason: 'scan the QR code', timeoutSec: 10 }, 'a');
+  await until(() => held.length === 1);
+  assert.ok(held[0].deadline - Date.now() <= 200);
+  await assert.rejects(waiting, /BROWSER_TIMEOUT/);
 });

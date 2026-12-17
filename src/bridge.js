@@ -3,7 +3,7 @@ import { randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto
 import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
-import { PORT, MAX_MESSAGE, DEADLINE_MS, PARALLEL_TABS, MESSAGE_UNREAD_MAX, CAPABILITIES } from '../extension/protocol.js';
+import { PORT, MAX_MESSAGE, DEADLINE_MS, PARALLEL_TABS, HANDOFF_WAIT, MESSAGE_UNREAD_MAX, CAPABILITIES } from '../extension/protocol.js';
 import { classifyPairingCode, generatePairingCode, normalizePairingCode } from '../extension/pairing-code.js';
 import { portStateDir, preferencePath, readPreferredPort, writePreferredPort } from './port-selector.js';
 import { DEFAULT_HOST, normalizeServerHost } from '../extension/host.js';
@@ -479,6 +479,13 @@ export class Bridge {
         this.closingTabs.add(tabId);
         closing = true;
       }
+      // A handoff waits for the user, not for Chrome: extensions that advertise
+      // HANDOFF_WAIT accept that command's own deadline, so honor timeoutSec up
+      // to the validated maximum instead of cutting the banner off at DEADLINE_MS.
+      const handoffTimeoutSec = Number.isFinite(args.timeoutSec) ? args.timeoutSec : 300;
+      const deadlineMs = action === 'handoff' && peer.features?.includes(HANDOFF_WAIT)
+        ? Math.max(this.deadlineMs, Math.min(Math.max(handoffTimeoutSec, 10), 600) * 1000 + 5000)
+        : this.deadlineMs;
       const result = await new Promise((resolve, reject) => {
         const task = { resolve, reject, tabId, action, observeMetrics, interrupted: false, cleanupTimer: undefined };
         this.pending.set(id, task);
@@ -506,10 +513,10 @@ export class Bridge {
           }
           reject(new Error(`${code}: cancellation requested for this command; its tab stays locked until cleanup finishes. The operation may already have happened; inspect before retrying.`));
         };
-        timer = setTimeout(() => uncertain('BROWSER_TIMEOUT'), this.deadlineMs);
+        timer = setTimeout(() => uncertain('BROWSER_TIMEOUT'), deadlineMs);
         abort = () => uncertain('CANCELED');
         signal.addEventListener('abort', abort, { once: true });
-        peer.send(JSON.stringify({ type: 'command', id, action, args, deadline: Date.now() + this.deadlineMs }));
+        peer.send(JSON.stringify({ type: 'command', id, action, args, deadline: Date.now() + deadlineMs }));
       });
       // A received result wins a simultaneous cancellation; preserve ownership
       // of successful opens instead of losing their newly attached tab.

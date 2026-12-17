@@ -1619,3 +1619,19 @@ test('re-creating the menu and firing install keeps exactly one item', async t =
   assert.equal(contextMenus.size, 1);
   assert.equal(contextMenus.get('dsh-chrome-use-copy-reference').title, '复制 DSH Chrome Use 引用');
 });
+
+test('the extension accepts a handoff deadline matching its timeoutSec but rejects over-long ones', async t => {
+  const { socketFor } = await fixture(t, {
+    connections: [{ port: 18791, token: 'a'.repeat(64) }], enabled: true, foregroundMode: false,
+  });
+  const socket = socketFor(18791);
+  await socket.onmessage({ data: JSON.stringify({ type: 'command', id: 'long-handoff', action: 'handoff', args: { tabId: 7, reason: 'scan', timeoutSec: 600 }, deadline: Date.now() + 600_000 }) });
+  await until(() => socket.sent.some(message => message.type === 'result' && message.id === 'long-handoff'));
+  const accepted = socket.sent.find(message => message.type === 'result' && message.id === 'long-handoff');
+  assert.doesNotMatch(accepted.error, /Invalid command deadline/, 'a valid long handoff deadline is accepted');
+  // Over the 600s handoff bound the command is rejected before it runs; the
+  // worker closes the misbehaving connection instead of acknowledging it.
+  await socket.onmessage({ data: JSON.stringify({ type: 'command', id: 'long-handoff-2', action: 'handoff', args: { tabId: 7, reason: 'scan', timeoutSec: 600 }, deadline: Date.now() + 700_000 }) });
+  assert.equal(socket.readyState, 3);
+  assert.equal(socket.sent.some(message => message.type === 'result' && message.id === 'long-handoff-2'), false);
+});
