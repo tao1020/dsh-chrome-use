@@ -855,9 +855,20 @@ async function cleanupOpenedTabs(client, args, signal) {
   };
 }
 
+// A handoff waits for the user for up to 600 seconds; its command deadline
+// follows timeoutSec (plus a small grace) and must be accepted here. Every other
+// command keeps the tight generic bound.
+function commandDeadlineMs(message) {
+  if (message.action === 'handoff') {
+    const timeoutSec = Number.isFinite(message.args?.timeoutSec) ? message.args.timeoutSec : 300;
+    return Math.min(Math.max(timeoutSec, 10), 600) * 1000 + 7000;
+  }
+  return 20000;
+}
+
 async function handleCommand(client, message) {
   const id = message.id;
-  if (typeof id !== 'string' || id.length > 200 || !Number.isFinite(message.deadline) || message.deadline <= Date.now() || message.deadline > Date.now() + 20000) {
+  if (typeof id !== 'string' || id.length > 200 || !Number.isFinite(message.deadline) || message.deadline <= Date.now() || message.deadline > Date.now() + commandDeadlineMs(message)) {
     throw new Error('Invalid command deadline');
   }
   if (client.tasks.has(id)) {

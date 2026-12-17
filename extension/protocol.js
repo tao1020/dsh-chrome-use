@@ -6,6 +6,9 @@ export const MAX_MESSAGE = 8 * 1024 * 1024;
 export const DEADLINE_MS = 15000;
 // Advertised by the extension handshake. Older extensions cannot cancel one command, so the bridge serializes for them.
 export const PARALLEL_TABS = 'parallel-tabs';
+// The extension honours a handoff command's own deadline <PRIVYX_PERSON_533EC90E570AC78E> its timeoutSec
+// instead of the generic command deadline; older extensions cut handoff off at DEADLINE_MS.
+export const HANDOFF_WAIT = 'handoff-wait';
 // Advertised in the handshake alongside the version. A harness lists the
 // capabilities it knows about and names the ones this extension does not offer,
 // so an older build explains itself instead of failing mysteriously.
@@ -13,7 +16,7 @@ export const CAPABILITIES = [
   PARALLEL_TABS, 'snapshot-region', 'ref-healing', 'network-filters', 'network-mock', 'storage-inspection',
   'subframe-access', 'capability-report', 'background-click', 'fill-many', 'click-expectation',
   'snapshot-cursor', 'command-timings', 'clipboard-paste', 'observe-diff', 'action-batch',
-  'handoff', 'protected-sites', 'emergency-pause',
+  'handoff', 'protected-sites', 'emergency-pause', HANDOFF_WAIT,
 ];
 // The extension caps how many unread cross-Harness messages one Harness may
 // hold and report. The bridge validates inbox pushes against the same bound.
