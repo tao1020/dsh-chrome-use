@@ -144,6 +144,7 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
+| 0.29.5 | 2026-12-18 | `chrome_key` 的 meta/ctrl + v/c/x 自动附带粘贴/复制/剪切编辑命令，新增 `command` 参数显式指定；修复 canvas 编辑器里粘贴静默失败；无新增权限。 | 待发布 |
 | 0.29.4 | 2026-12-18 | `chrome_hover`、`chrome_scroll_to`、`chrome_screenshot` 的 `selector` 可穿透开放 Shadow DOM，与 wait/content/scrape 一致；无新增权限。 | 待发布 |
 | 0.29.3 | 2026-12-17 | `chrome_handoff` 按 `timeoutSec` 等待用户（最长 600 秒），修复超过 15 秒被 `BROWSER_TIMEOUT` 打断；新旧扩展能力协商兼容。无新增权限。 | 待发布 |
 | 0.29.2 | 2026-12-14 | 扩展弹窗、确认框、右键菜单、交接横幅按浏览器语言显示中英文；Harness 插件设置页与 `@` 标签页菜单跟随 Harness 界面语言实时切换中英文。无新增权限。 | 待发布 |

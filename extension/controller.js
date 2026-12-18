@@ -2570,10 +2570,19 @@ export class BrowserController {
     if (action === 'key') {
       await this.reveal(tabId, signal);
       const { key, code, keyCode, text, modifiers } = keyDescriptor(args.key);
+      // A synthesized shortcut does not carry the editing command the browser
+      // would attach on a real keypress, so paste/copy/cut must be named
+      // explicitly; map the standard meta/ctrl combinations instead of making
+      // canvas editors fail silently. An explicit command always wins.
+      const editCommand = args.command ?? (
+        (modifiers === 2 || modifiers === 4)
+          ? { c: 'copy', v: 'paste', x: 'cut' }[String(key).toLowerCase()]
+          : undefined
+      );
       const base = { key, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode, modifiers };
-      await cdp('Input.dispatchKeyEvent', { ...base, type: text === undefined ? 'rawKeyDown' : 'keyDown', ...(text === undefined ? {} : { text, unmodifiedText: text }) });
+      await cdp('Input.dispatchKeyEvent', { ...base, type: text === undefined ? 'rawKeyDown' : 'keyDown', ...(text === undefined ? {} : { text, unmodifiedText: text }), ...(editCommand ? { commands: [editCommand] } : {}) });
       await cdp('Input.dispatchKeyEvent', { ...base, type: 'keyUp' });
-      return { pressed: args.key, modifiers };
+      return { pressed: args.key, modifiers, ...(editCommand ? { command: editCommand } : {}) };
     }
     if (action === 'hover') {
       await this.reveal(tabId, signal);
