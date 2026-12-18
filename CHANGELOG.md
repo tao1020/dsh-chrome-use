@@ -1,5 +1,11 @@
 # 更新日志
 
+## [0.29.4] - 2026-12-18
+
+### 修复
+
+- `chrome_hover`、`chrome_scroll_to`、`chrome_screenshot` 的 `selector` 现在也会穿透开放的 Shadow DOM 查找元素，和 `chrome_wait`、`chrome_content`、`chrome_scrape` 保持一致。此前 Web Components 页面里藏在 shadow root 的元素会报 `SELECTOR_NOT_FOUND`。无新增权限，原有普通 DOM 选择器行为不变。
+
 ## [0.29.3] - 2026-12-17
 
 ### 修复
