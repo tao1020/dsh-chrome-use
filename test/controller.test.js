@@ -418,7 +418,7 @@ test('hover moves the pointer without pressing a button', async () => {
 test('hover accepts a selector, matching the schema', async () => {
   const { controller, calls } = fixture({
     'Runtime.evaluate': params => {
-      assert.match(params.expression, /querySelector\("#hover"\)/);
+      assert.match(params.expression, /queryDeep\(document, "#hover"\)/);
       return { result: { value: { x: 100, y: 200 } } };
     },
   });
@@ -1146,6 +1146,7 @@ test('scroll_to accepts a selector without needing a snapshot ref', async () => 
   const expression = calls.find(([method, params]) => method === 'Runtime.evaluate' && params.expression.includes('scrollIntoView'))[1].expression;
   assert.match(expression, /"start"|'start'/);
   assert.match(expression, /#target/);
+  assert.match(expression, /queryDeep\(document, "#target"\)/);
 });
 
 test('history goes back and forward by entry id and waits for the load event', async () => {
@@ -1178,6 +1179,10 @@ test('reload waits for load and reports the refreshed tab', async () => {
 
 test('screenshot captures the full page or one element with a page clip', async () => {
   const { controller, calls } = fixture({
+    'Runtime.evaluate': params => {
+      if (params.expression.includes('#shot')) return { result: { value: { x: 5, y: 6, width: 50, height: 60 } } };
+      return { result: { value: true } };
+    },
     'Page.getLayoutMetrics': () => ({ cssContentSize: { width: 1200, height: 3000 }, cssLayoutViewport: { clientWidth: 1200, clientHeight: 800 } }),
     'Page.captureScreenshot': () => ({ data: 'png' }),
   });
@@ -1193,6 +1198,10 @@ test('screenshot captures the full page or one element with a page clip', async 
   assert.deepEqual(shot.clip, { x: 10, y: 20, width: 100, height: 50, scale: 1 });
 
   await assert.rejects(controller.execute('screenshot', { tabId: 7, fullPage: true, ref: 'r' }), /SCREENSHOT_TARGET/);
+
+  await controller.execute('screenshot', { tabId: 7, selector: '#shot' });
+  const selectorCall = calls.find(([method, params]) => method === 'Runtime.evaluate' && params.expression.includes('"#shot"'));
+  assert.match(selectorCall[1].expression, /queryDeep\(document, "#shot"\)/);
 });
 
 test('screenshot downscales with maxWidth and passes jpeg options through', async () => {

@@ -2593,7 +2593,8 @@ export class BrowserController {
         const located = await cdp('Runtime.evaluate', {
           returnByValue: true,
           expression: `(() => {
-            const el = document.querySelector(${JSON.stringify(args.selector)});
+            ${DEEP_SELECTOR_HELPER}
+            const el = queryDeep(document, ${JSON.stringify(args.selector)});
             if (!el) return { error: 'SELECTOR_NOT_FOUND' };
             if (!el.isConnected) return { error: 'STALE_ELEMENT' };
             el.scrollIntoView({block:'center', inline:'center', behavior:'instant'});
@@ -2955,7 +2956,7 @@ export class BrowserController {
       }
       const result = await cdp('Runtime.evaluate', {
         returnByValue: true,
-        expression: `(() => { const el = document.querySelector(${JSON.stringify(args.selector)}); if (!el) return { error: 'SELECTOR_NOT_FOUND' }; el.scrollIntoView({block: ${JSON.stringify(block)}, inline: 'nearest', behavior: 'instant'}); const r = el.getBoundingClientRect(); return {x: window.scrollX, y: window.scrollY, top: r.top + window.scrollY, left: r.left + window.scrollX, width: r.width, height: r.height, pageHeight: Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0)}; })()`,
+        expression: `(() => { ${DEEP_SELECTOR_HELPER} const el = queryDeep(document, ${JSON.stringify(args.selector)}); if (!el) return { error: 'SELECTOR_NOT_FOUND' }; el.scrollIntoView({block: ${JSON.stringify(block)}, inline: 'nearest', behavior: 'instant'}); const r = el.getBoundingClientRect(); return {x: window.scrollX, y: window.scrollY, top: r.top + window.scrollY, left: r.left + window.scrollX, width: r.width, height: r.height, pageHeight: Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0)}; })()`,
       });
       if (result.exceptionDetails) throw new Error(clip(result.exceptionDetails.exception?.description ?? 'SCROLL_FAILED'));
       if (result.result?.value?.error) throw new Error(`${result.result.value.error}: ${args.selector}`);
@@ -3009,7 +3010,7 @@ export class BrowserController {
         } else {
           const result = await cdp('Runtime.evaluate', {
             returnByValue: true,
-            expression: `(() => { const el = document.querySelector(${JSON.stringify(args.selector)}); if (!el) return { error: 'SELECTOR_NOT_FOUND' }; el.scrollIntoView({block:'center', inline:'center', behavior:'instant'}); const r = el.getBoundingClientRect(); return {x: r.left + window.scrollX, y: r.top + window.scrollY, width: r.width, height: r.height}; })()`,
+            expression: `(() => { ${DEEP_SELECTOR_HELPER} const el = queryDeep(document, ${JSON.stringify(args.selector)}); if (!el) return { error: 'SELECTOR_NOT_FOUND' }; el.scrollIntoView({block:'center', inline:'center', behavior:'instant'}); const r = el.getBoundingClientRect(); return {x: r.left + window.scrollX, y: r.top + window.scrollY, width: r.width, height: r.height}; })()`,
           });
           if (result.exceptionDetails) throw new Error(clip(result.exceptionDetails.exception?.description ?? 'SCREENSHOT_FAILED'));
           if (result.result?.value?.error) throw new Error(`${result.result.value.error}: ${args.selector}`);
