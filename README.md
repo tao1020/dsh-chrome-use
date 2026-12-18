@@ -159,6 +159,7 @@ Agent 用 `chrome_open` 打开的标签页，在任务结束、连接断开后�
 
 - 相互独立的普通文本框，用 `chrome_fill_many` 的 `mode="independent"` 一次填写，最多 20 个。字段依赖前一个字段或需要富文本编辑时，用 `mode="ordered"`。返回按字段给出 `filled` / `unverified` / `unavailable`：只读或禁用的字段单独标记，其余字段照常写入。
 - 密码、API 令牌、会话密钥这类不能写进对话记录的值，先用系统剪贴板复制好，再用 `chrome_paste` 填：扩展先全选目标字段再粘贴（失败时退回浏览器直接插入同一段文本），只回报字符数、输入方式和是否完成，绝不返回内容。剪贴板为空返回 `CLIPBOARD_EMPTY`，窗口被最小化或遮挡返回 `PAGE_HIDDEN`。
+- `chrome_key` 的 `meta+v` / `ctrl+v`（以及 `c` 复制、`x` 剪切）会自动附带浏览器编辑命令，`chrome_paste` 需要元素 ref 时，canvas 等没有可定位元素的编辑器可以直接用 `chrome_key` 粘贴；也可以用 `command="paste"` 显式指定。
 - `chrome_handoff` 把标签页交还给你操作（扫码、短信验证码、登录确认），默认等 300 秒、可设 10–600 秒，用户点页面上的「我做完了」后返回；需要新版扩展才支持完整长等待，旧扩展仍按原超时。
 - 用 `chrome_click` 的 `expect.response` 或 `expect.change` 点一次并验证结果；等待只接受点击之后发出的请求，页面自己的轮询不会误命中。验证超时后先检查页面状态，以免重复提交。
 - 对大页面使用 `region` 或 `includeFrames=false` 缩小快照范围。翻页时一并传入返回的 `snapshotId` 和 `nextOffset` 对应的 `offset`。

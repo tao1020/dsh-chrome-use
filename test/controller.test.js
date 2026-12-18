@@ -119,6 +119,8 @@ test('schemas reject unknown fields, invalid URL schemes and boundaries', () => 
   assert.throws(() => validateArgs('chrome_click', { tabId: -1, ref: 'r' }));
   assert.throws(() => validateArgs('chrome_scroll', { tabId: 1, deltaY: 3001 }));
   assert.doesNotThrow(() => validateArgs('chrome_key', { tabId: 1, key: 'meta+a' }));
+  assert.doesNotThrow(() => validateArgs('chrome_key', { tabId: 1, key: 'meta+v', command: 'paste' }));
+  assert.throws(() => validateArgs('chrome_key', { tabId: 1, key: 'meta+v', command: 'selectAll' }), /INVALID_ARGUMENT: command/);
   assert.throws(() => keyDescriptor('F12'), /INVALID_KEY/);
   assert.throws(() => validateArgs('chrome_tabs', { unexpected: 1 }));
   assert.doesNotThrow(() => validateArgs('chrome_fill', { tabId: 1, ref: 'r', text: '' }));
@@ -553,10 +555,34 @@ test('key combinations use modifiers and named keys keep their text', async () =
   assert.equal(down.key, 'a');
   assert.equal(down.modifiers, 4);
   assert.equal(down.windowsVirtualKeyCode, 65);
+  assert.equal(down.commands, undefined);
   calls.length = 0;
   await controller.execute('key', { tabId: 7, key: 'Enter' });
   down = calls.find(([method, params]) => method === 'Input.dispatchKeyEvent' && params.type === 'keyDown')[1];
   assert.equal(down.text, '\r');
+});
+
+test('edit shortcuts carry their browser editing command', async () => {
+  const { controller, calls } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  for (const [key, command] of [['meta+v', 'paste'], ['ctrl+v', 'paste'], ['meta+c', 'copy'], ['ctrl+c', 'copy'], ['meta+x', 'cut'], ['ctrl+x', 'cut']]) {
+    calls.length = 0;
+    const result = await controller.execute('key', { tabId: 7, key });
+    const downs = calls.filter(([method, params]) => method === 'Input.dispatchKeyEvent' && params.type === 'rawKeyDown');
+    const ups = calls.filter(([method, params]) => method === 'Input.dispatchKeyEvent' && params.type === 'keyUp');
+    assert.deepEqual(downs[0][1].commands, [command], `${key} sends ${command}`);
+    assert.equal(ups[0][1].commands, undefined, 'the keyUp does not repeat the command');
+    assert.equal(result.command, command);
+  }
+  calls.length = 0;
+  const explicit = await controller.execute('key', { tabId: 7, key: 'ctrl+shift+v', command: 'paste' });
+  let down = calls.find(([method, params]) => method === 'Input.dispatchKeyEvent' && params.type === 'rawKeyDown')[1];
+  assert.deepEqual(down.commands, ['paste']);
+  assert.equal(explicit.command, 'paste');
+  calls.length = 0;
+  await controller.execute('key', { tabId: 7, key: 'ctrl+shift+v' });
+  down = calls.find(([method, params]) => method === 'Input.dispatchKeyEvent' && params.type === 'rawKeyDown')[1];
+  assert.equal(down.commands, undefined, 'shift variants stay plain keys unless command is given');
 });
 
 test('a pending dialog is reported in the snapshot and can be accepted', async () => {
