@@ -1,5 +1,11 @@
 # 更新日志
 
+## [0.29.6] - 2026-12-19
+
+### 修复
+
+- `chrome_drag` 现在也能操作开放 Shadow DOM 里的元素：拖拽源和目标标记的查找、HTML5 拖放的元素定位与拖后清理都改用能穿透 shadow root 的查询，`toText` 也会在开放的 shadow root 里按文字找放置区。此前 Web Components 页面里的拖拽会报 `DRAG_SOURCE_GONE` 或 `DRAG_TARGET_NOT_FOUND`。无新增权限，普通 DOM 的拖拽行为不变。
+
 ## [0.29.5] - 2026-12-18
 
 ### 修复
