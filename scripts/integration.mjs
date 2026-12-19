@@ -526,17 +526,18 @@ try {
   const target = { role: 'button', name: 'Plan counter' };
   const when = { selector: '#delta-fixture' };
   const checks = [{ text: 'Batch clicks: 1' }, when];
+  const samePage = process.env.DSH_TASK_SAME_PAGE === '1' ? { waitForNewTab: false } : undefined;
   const tasks = {
     async individual(run) {
       await run('assert', { tabId, ...when });
       const counter = await run('find', { tabId, ...target });
       check(counter.matched === 1, 'ambiguous fixture counter');
-      await run('click', { tabId, ref: counter.elements[0].ref });
+      await run('click', { tabId, ref: counter.elements[0].ref, ...samePage });
       for (const condition of checks) await run('assert', { tabId, ...condition });
     },
     async plan(run) {
       const planned = await run('batch', { tabId, plan: true, steps: [
-        { action: 'click', target, when }, { action: 'assert', checks },
+        { action: 'click', target, when, ...(samePage && { args: samePage }) }, { action: 'assert', checks },
       ] });
       check(planned.completed && planned.results[1].checks === 2, 'plan did not verify both conditions');
     },

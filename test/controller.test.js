@@ -1552,6 +1552,52 @@ test('preview budgets physical pixels, validates target modes and discards navig
   assert.equal(calls.filter(([method]) => method === 'Page.captureScreenshot').length, 2);
 });
 
+test('explicit same-page click skips tab observation; unsafe batches fail before input', async () => {
+  const { controller, api, calls } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const { elements } = await controller.execute('snapshot', { tabId: 7 });
+  const args = { ref: elements[0].ref, waitForNewTab: false };
+  const click = { action: 'click', args };
+  const before = calls.length;
+  for (const plan of [true, false]) {
+    await assert.rejects(controller.execute('batch', { tabId: 7, plan, steps: [click, click] }), /only plan assertions/);
+  }
+  assert.equal(calls.length, before);
+  api.tabs.onCreated = { addListener() { assert.fail('unexpected listener'); } };
+  for (const mode of ['auto', 'trusted']) {
+    const result = await controller.execute('click', { tabId: 7, ...args, mode });
+    assert.equal(result.completed, true);
+    assert.equal(result.openedTabId, undefined);
+  }
+});
+
+test('only a matching new tab ends the observation window early', async t => {
+  const { controller, api } = fixture();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let listener;
+  api.tabs.onCreated = {
+    addListener(fn) { listener = fn; },
+    removeListener(fn) { assert.equal(fn, listener); listener = undefined; },
+  };
+  const pending = controller.watchOpenedTab(7, async () => 'sent');
+  await Promise.resolve();
+  listener({ openerTabId: 8, id: 50 });
+  await Promise.resolve();
+  assert.ok(listener);
+  listener({ openerTabId: 7, id: 51 });
+  await Promise.resolve();
+  assert.equal(listener, undefined);
+  assert.deepEqual(await pending, { result: 'sent', openedTabId: 51 });
+  const quiet = controller.watchOpenedTab(7, async () => 'sent');
+  await Promise.resolve();
+  t.mock.timers.tick(199);
+  await Promise.resolve();
+  assert.ok(listener);
+  t.mock.timers.tick(1);
+  assert.deepEqual(await quiet, { result: 'sent', openedTabId: undefined });
+  assert.equal(listener, undefined);
+});
+
 test('a click reports the tab it opened and stops listening afterwards', async () => {
   const { controller, api } = fixture();
   let created;

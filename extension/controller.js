@@ -1049,24 +1049,31 @@ export class BrowserController {
   // A click can legitimately open a new tab (target=_blank, window.open). Chrome
   // reports it through onCreated with openerTabId, but only after the click has
   // returned, so the click waits a short beat before answering.
-  async watchOpenedTab(tabId, run) {
+  async watchOpenedTab(tabId, run, waitForNewTab = true) {
     const onCreated = this.api.tabs?.onCreated;
-    if (!onCreated?.addListener) return { result: await run(), openedTabId: undefined };
+    if (!waitForNewTab || !onCreated?.addListener) return { result: await run(), openedTabId: undefined };
     let openedTabId;
+    let wake, timer;
     const listener = tab => {
-      if (openedTabId === undefined && tab?.openerTabId === tabId) openedTabId = tab.id;
+      if (openedTabId !== undefined || tab?.openerTabId !== tabId || tab.id === undefined) return;
+      openedTabId = tab.id;
+      wake?.();
     };
     onCreated.addListener(listener);
     try {
       const result = await run();
-      if (openedTabId === undefined) await new Promise(resolve => setTimeout(resolve, 200));
+      if (openedTabId === undefined) await new Promise(resolve => {
+        wake = resolve;
+        timer = setTimeout(resolve, 200);
+      });
       return { result, openedTabId };
     } finally {
+      clearTimeout(timer);
       onCreated.removeListener?.(listener);
     }
   }
 
-  async tryDomClick(tabId, ref, signal, beforeClick) {
+  async tryDomClick(tabId, ref, signal, beforeClick, waitForNewTab) {
     const state = this.attached.get(tabId);
     const objectId = await this.element(tabId, ref, signal);
     let dialog;
@@ -1100,7 +1107,7 @@ export class BrowserController {
       const watched = await this.watchOpenedTab(tabId, () => this.dispatchWithDialog(state, () => {
         started = true;
         return dispatch(false);
-      }, signal));
+      }, signal), waitForNewTab);
       const dispatched = watched.result;
       const opened = watched.openedTabId === undefined ? {} : { openedTabId: watched.openedTabId };
       dialog = dispatched.dialog;
@@ -2341,7 +2348,7 @@ export class BrowserController {
       // second, invisible click. In background mode it is the whole point.
       if (action === 'click' && !options.inputLocked) {
         if (!this.foregroundMode && args.mode !== 'trusted' && !args.chooser && (args.button ?? 'left') === 'left' && (args.count ?? 1) === 1) {
-          const result = await this.tryDomClick(tabId, args.ref, signal, options.beforeClick);
+          const result = await this.tryDomClick(tabId, args.ref, signal, options.beforeClick, args.waitForNewTab);
           if (result) return result;
         }
         // The input lock still serialises real mouse input in both modes.
@@ -2381,7 +2388,7 @@ export class BrowserController {
           cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: position.x, y: position.y, buttons: 0 }),
           cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: position.x, y: position.y, button, buttons, clickCount: count }),
           cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: position.x, y: position.y, button, buttons: 0, clickCount: count }),
-        ]), signal));
+        ]), signal), args.waitForNewTab);
         const { dialog } = watched.result;
         const opened = watched.openedTabId === undefined ? {} : { openedTabId: watched.openedTabId };
         if (dialog) return { tabId, action, button, count, completed: true, dialog, ...opened };
