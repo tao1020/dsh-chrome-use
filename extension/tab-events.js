@@ -1,4 +1,5 @@
 import { clearSnapshot } from './snapshot-cache.js';
+import { clearContent } from './content-pages.js';
 import { clearBaseline } from './ax-delta.js';
 
 // Waiters belong to one debugger attachment, not a reusable numeric tab ID.
@@ -35,6 +36,7 @@ export function discardAttachment(attached, tabId) {
   const state = attached.get(tabId);
   if (!state) return false;
   state.detached = true;
+  clearContent(state);
   clearBaseline(state);
   clearSnapshot(state);
   clearTimeout(state.chooserTimer);

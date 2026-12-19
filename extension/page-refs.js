@@ -1,4 +1,5 @@
 import { clearSnapshot } from './snapshot-cache.js';
+import { clearContent } from './content-pages.js';
 import { clearBaseline } from './ax-delta.js';
 
 // A worker-wide sequence never wraps or restarts on navigation, eviction,
@@ -100,6 +101,7 @@ export class PageRefs {
 }
 
 export function resetReferences(state) {
+  clearContent(state);
   clearBaseline(state);
   state.refs = new PageRefs();
   clearSnapshot(state);

@@ -2162,6 +2162,56 @@ test('content reads one region, the body or a JSON outline', async () => {
   await assert.rejects(controller.execute('content', { tabId: 7, selector: '#missing' }), /SELECTOR_NOT_FOUND/);
 });
 
+test('paged content masks before splitting, keeps a stable document and rejects a different tab or navigation', async () => {
+  let text = 'a'.repeat(99) + '😀' + 'b'.repeat(97) + 'secret-value' + '尾'.repeat(120);
+  let reads = 0;
+  const { controller, listeners } = fixture({ 'Runtime.evaluate': ({ expression }) => {
+    reads++;
+    return { result: { value: new Function('document', `return ${expression}`)({ body: { innerText: text } }) } };
+  } });
+  await controller.execute('claim', { tabId: 7 });
+  await controller.execute('claim', { tabId: 8 });
+  controller.rememberSecret(7, 'secret-value');
+  const expected = text.replace('secret-value', '••••');
+  const read = (args = {}) => controller.execute('content', { tabId: 7, maxChars: 100, ...args });
+  const first = await read({ format: 'text', contentId: 'new' });
+  assert.equal(first.nextOffset, 99);
+  assert.equal(first.chars, expected.length);
+  const next = { contentId: first.contentId, offset: first.nextOffset };
+  await assert.rejects(read({ ...next, tabId: 8 }), /CONTENT_EXPIRED/);
+  await assert.rejects(read({ ...next, selector: 'other' }), /INVALID_ARGUMENT/);
+  await assert.rejects(read({ ...next, offset: 100 }), /INVALID_ARGUMENT/);
+  const count = reads;
+  text = 'changed';
+  let row = first;
+  let combined = row.content;
+  while (row.truncated) {
+    row = await read({ contentId: row.contentId, offset: row.nextOffset });
+    combined += row.content;
+  }
+  assert.equal(combined, expected);
+  assert.equal(reads, count);
+  listeners.event({ tabId: 7 }, 'Page.navigatedWithinDocument', { frameId: 'main', url: 'https://example.com/new' });
+  await assert.rejects(read(next), /CONTENT_EXPIRED/);
+});
+
+test('paged JSON preserves long labels and all blocks; ordinary caps are explicit', async () => {
+  const items = Array.from({ length: 510 }, (_, i) => ({ tagName: 'P', innerText: i ? `row ${i}` : '界'.repeat(2100) }));
+  const { controller } = fixture({ 'Runtime.evaluate': ({ expression }) => {
+    const body = { querySelectorAll: selector => selector.startsWith('p,') ? items : [] };
+    return { result: { value: new Function('document', `return ${expression}`)({ body }) } };
+  } });
+  await controller.execute('claim', { tabId: 7 });
+  const read = contentId => controller.execute('content', { tabId: 7, format: 'json', ...(contentId ? { contentId } : {}) });
+  const limited = await read();
+  assert.equal(limited.truncated, true);
+  assert.equal(limited.charsExact, false);
+  const all = await read('new');
+  const blocks = JSON.parse(all.content);
+  assert.equal(blocks.length, 510);
+  assert.equal(blocks[0].text.length, 2100);
+});
+
 test('long HTML is limited before it is returned by the page evaluation', async () => {
   const markup = '<article>' + 'body'.repeat(50000) + '</article>';
   const { controller } = fixture({

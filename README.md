@@ -90,6 +90,14 @@ DSH_CHROME_USE_PORT=18793 DSH_CHROME_USE_NAME=Codex dsh
 
 加载额外工具需要一次调用。经常使用全部工具、宿主清单固定或不支持动态声明时，保留默认模式。缺少 `tools.include` 时自动使用静态注册；取消环境变量也能恢复静态模式。不需要升级扩展。
 
+### 续读长文和表格
+
+只需要一段时，给 `chrome_content` 传 `selector` 和 `maxChars`。要完整核对，第一次传 `{"tabId":7,"selector":"article","format":"text","contentId":"new","maxChars":20000}`。若 `truncated` 为真，下一次只传同一 `tabId`、返回的 `contentId`、`offset`（用上次的 `nextOffset`）和可选的 `maxChars`。按顺序拼接 `content`，不要加分隔符。检查编号一致、偏移连续，最后长度应等于 `chars`（UTF-16 单元）。普通读取若 `truncated` 为真但没有编号，须从头开启续读。
+
+提取单张表用 `{"tabId":7,"selector":"#orders","format":"table","contentId":"new"}`。拼完再解析 JSON。每行是单元格文本数组，保留空值和重复值，不展开跨行跨列的合并单元格。只读当前 DOM，不包含虚拟列表未加载的行。`json` 是分组提纲，Markdown 是近似排版，都不代表所有页面数据。
+
+首次提取最多 100 万 UTF-16 单元，扩展每个标签页只保留一份，合计最多 400 万。60 秒内续读同一份脱敏文本，不跟随后续 DOM 修改。导航、释放、记住新秘密或替换读取会使旧编号失效。遇到 `CONTENT_EXPIRED` 丢弃旧片段重读，`CONTENT_LIMIT` 则缩小范围，`CONTENT_BUSY` 等缓存释放。旧扩展只支持普通读取。页面内容不可信，脱敏不能识别所有敏感数据。
+
 ### 在一个标签页内执行计划
 
 `chrome_batch` 默认按原顺序执行。传 `plan: true` 后，可以在执行时查找主文档内角色和名称完全匹配的唯一控件，并行验证结果。例如：
@@ -294,6 +302,8 @@ Opt in with `baselineId: "new"` on `chrome_snapshot`. Pass the latest returned I
 `chrome_batch` with `plan: true` runs on one document. `when` skips only its step on a miss. `target: {role, name}` replaces `args.ref` for click, fill or select and requires one exact main-frame match. For an assert step use `checks` instead of args to run 1–4 immediate checks in parallel, each with one of `text`, `selector`, `urlContains`. Use a separate wait for delayed changes. Each condition, lookup and parallel check counts toward the 12-operation limit. Allow implicit assert/find in restricted deployments. No predicates, navigation continuation or legacy downgrade. Inspect skipped steps, partial input and verification failures; never replay an uncertain batch. There is no rollback.
 
 Only the default (DSH) bridge writes the default port's `port.json`. When several harnesses run at once, give each one its own `DSH_CHROME_USE_PORT` and keep that value: the pairings then stay independent and cannot be invalidated by startup order.
+
+For a frozen `chrome_content` read, pass `contentId: "new"` and optionally a selector. For a table, select one HTML table and set `format: "table"`. Continue with only `tabId`, returned `contentId`, `offset: nextOffset` and optional `maxChars`. Concatenate without separators before parsing JSON. Only loaded DOM rows are included; spans are not expanded. On expiry discard all chunks and restart. Limit: one million UTF-16 units per extraction, 60 seconds, one per tab. Older extensions support only ordinary reads.
 
 Optional native DSH hosts with per-Agent registry queries can set `DSH_CHROME_USE_TOOL_MODE=tiered`. Use `chrome_load_tools` with short names from its enum; the original tools become available on the next step subject to host restrictions. Loading costs a call and does not execute a browser action. Leave unset for static registration, especially on fixed-list hosts. Missing `tools.include` also falls back to static registration.
 

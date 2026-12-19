@@ -24,7 +24,7 @@ export const TEXT_EXPRESSION = `(() => {
   return text;
 })()`;
 
-export const MARKDOWN_FN = String.raw`function(root, maxChars = 100001, metadata = false) {
+export const MARKDOWN_FN = String.raw`function(root, maxChars = 100001, metadata = false, complete = false) {
   const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'CANVAS', 'IFRAME', 'HEAD', 'META', 'LINK']);
   const blocks = new Set(['DIV', 'SECTION', 'ARTICLE', 'MAIN', 'HEADER', 'FOOTER', 'ASIDE', 'FORM', 'FIELDSET', 'FIGURE', 'DETAILS', 'SUMMARY']);
   const clean = value => String(value ?? '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
@@ -69,7 +69,7 @@ export const MARKDOWN_FN = String.raw`function(root, maxChars = 100001, metadata
       return output;
     };
     if (/^H[1-6]$/.test(tag)) return '\n\n' + '#'.repeat(Number(tag[1])) + ' ' + clean(inner()) + '\n\n';
-    if (tag === 'PRE') return '\n\n~~~\n' + String(node.innerText ?? '').slice(0, 5000) + '\n~~~\n\n';
+    if (tag === 'PRE') return '\n\n~~~\n' + bound(String(node.innerText ?? ''), complete ? available : 5000) + '\n~~~\n\n';
     if (blocks.has(tag) || tag === 'P' || tag === 'BLOCKQUOTE' || tag === 'TABLE' || tag === 'UL' || tag === 'OL' || tag === 'DL') return '\n\n' + inner() + '\n\n';
     if (tag === 'BR') return '\n';
     if (tag === 'HR') return '\n\n---\n\n';

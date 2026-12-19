@@ -71,6 +71,16 @@ for (const supported of [false, true]) {
   });
 }
 
+test('content continuations never silently restart on a legacy peer', async t => {
+  const bridge = await fixture(t);
+  const { ws } = await pair(bridge);
+  const { sent } = hold(ws, () => false);
+  await bridge.call('claim', { tabId: 7 }, 'a');
+  await bridge.call('content', { tabId: 7 }, 'a');
+  await assert.rejects(bridge.call('content', { tabId: 7, contentId: 'new' }, 'a'), /ACTION_NOT_ALLOWED/);
+  assert.deepEqual(sent.map(item => item.action), ['claim', 'content']);
+});
+
 test('a plan-only worker cannot silently ignore a budget', async t => {
   const bridge = await fixture(t);
   const { ws } = await socket(bridge, { type: 'pair', code: bridge.pair().code, features: [PARALLEL_TABS, 'local-plan-v1'] });

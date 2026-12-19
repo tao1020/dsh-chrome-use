@@ -354,6 +354,26 @@ try {
     return Boolean(ids[0] && ids[0] === ids[1] && !state.domObserver);
   })()`);
   check(agentProbe && await pageEval(`typeof globalThis.__dshChromeDomChanged === 'undefined'`), 'DOM agent was not isolated or reusable');
+  await pageEval(`(() => {
+    const table = document.createElement('table');
+    table.id = 'content-probe';
+    for (let i = 0; i < 601; i++) {
+      const row = table.insertRow();
+      for (const value of [String(i), '', '合计😀', '合计😀']) row.insertCell().textContent = value;
+    }
+    document.body.append(table);
+    return true;
+  })()`);
+  let chunk = await action('content', { tabId, contentId: 'new', selector: '#content-probe', format: 'table', maxChars: 100 });
+  check(chunk.truncated && chunk.contentId, 'missing table cursor');
+  await pageEval(`document.querySelector('#content-probe').remove()`);
+  let tableJson = chunk.content;
+  while (chunk.truncated) {
+    check(chunk.nextOffset === tableJson.length && chunk.nextOffset > chunk.offset, 'invalid table offset');
+    chunk = await action('content', { tabId, contentId: chunk.contentId, offset: chunk.nextOffset, maxChars: 4096 });
+    tableJson += chunk.content;
+  }
+  check(tableJson === JSON.stringify(Array.from({ length: 601 }, (_, i) => [String(i), '', '合计😀', '合计😀'])), 'incomplete table continuation');
   const region = await action('snapshot', { tabId, region: 'section', maxElements: 2 });
   check(region.elements.length === 2 && region.snapshotId, 'the scoped accessibility tree did not return a reusable first page');
   const regionTail = await action('snapshot', { tabId, snapshotId: region.snapshotId, offset: region.nextOffset });
