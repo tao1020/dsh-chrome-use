@@ -608,6 +608,21 @@ try {
     `filling a field that cancels typing reported ${JSON.stringify(refused ?? 'success')} instead of INPUT_SYNTHETIC_REJECTED`);
   const lockedValue = await pageEval(`document.querySelector('#locked').value`);
   check(lockedValue === 'fixed', `the locked input changed to ${JSON.stringify(lockedValue)} even though it cancels typing`);
+  await pageEval(`(() => {
+    const n = document.querySelector('#plain'); n.maxLength = 3;
+    n.dataset.inputs = '0'; n.dataset.enters = '0';
+    n.addEventListener('input', () => n.dataset.inputs++);
+    n.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); n.dataset.enters++; } });
+    return true;
+  })()`);
+  const truncated = await action('batch', { tabId, steps: [
+    { action: 'fill', args: { ref: refFor('普通输入框'), text: 'abcdef' } }, { action: 'key', args: { key: 'Enter' } },
+  ] }).then(() => false, e => e.message.includes('INPUT_SYNTHETIC_REJECTED'));
+  check(truncated && await pageEval(`(() => {
+    const n = document.querySelector('#plain'); n.removeAttribute('maxlength');
+    return n.value === 'abc' && n.dataset.inputs === '1' && n.dataset.enters === '0';
+  })()`), 'truncated input replayed or allowed submission');
+  await fill('普通输入框', TEXT.plain);
 
   const rejectedBatch = await action('fill_many', { tabId, mode: 'independent', fields: [
     { ref: refFor('受控输入框'), text: '页面应该拒绝这次写入' },
@@ -652,7 +667,18 @@ try {
   check(twins.length === 2, 'missing duplicate-label controls in subframe');
   const framed = (framedSnapshot.elements ?? []).find(item => item.name === '普通输入框' && item.frame && item.ref);
   check(framed, 'the snapshot did not list the same-site subframe input');
+  await pageEval(`(() => {
+    const n = document.querySelector('#inner').contentDocument.querySelector('#plain');
+    n.dataset.inputs = '0';
+    n.addEventListener('input', () => {
+      n.dataset.inputs++;
+      const text = n.value; n.value = '';
+      setTimeout(() => { n.value = text; }, 45);
+    });
+    return true;
+  })()`);
   await action('fill', { tabId, ref: framed.ref, text: TEXT.frame });
+  check(await pageEval(`document.querySelector('#inner').contentDocument.querySelector('#plain').dataset.inputs`) === '1', 'delayed frame input was replayed');
   const frameValue = await pageEval(`document.querySelector('#inner').contentDocument.querySelector('#plain').value`);
   check(frameValue === TEXT.frame, `the subframe input holds ${JSON.stringify(frameValue)} instead of ${JSON.stringify(TEXT.frame)}`);
 

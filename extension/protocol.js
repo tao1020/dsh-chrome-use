@@ -17,6 +17,7 @@ export const VERIFIED_RESUME = 'verified-resume-v1';
 export const CONTENT_PAGES = 'content-pages-v1';
 export const VISUAL_PREVIEW = 'visual-preview-v1';
 export const PASTE_ONCE = 'paste-once-v1';
+export const VERIFIED_FILL = 'verified-fill-v1';
 // The extension honours a handoff command's own deadline <PRIVYX_PERSON_533EC90E570AC78E> its timeoutSec
 // instead of the generic command deadline; older extensions cut handoff off at DEADLINE_MS.
 export const HANDOFF_WAIT = 'handoff-wait';
@@ -24,7 +25,7 @@ export const HANDOFF_WAIT = 'handoff-wait';
 // capabilities it knows about and names the ones this extension does not offer,
 // so an older build explains itself instead of failing mysteriously.
 export const CAPABILITIES = [
-  CONTENT_PAGES, VISUAL_PREVIEW, PASTE_ONCE,
+  CONTENT_PAGES, VISUAL_PREVIEW, PASTE_ONCE, VERIFIED_FILL,
   PARALLEL_TABS, 'snapshot-region', 'ref-healing', 'network-filters', 'network-mock', 'storage-inspection',
   'subframe-access', 'capability-report', 'background-click', 'fill-many', 'click-expectation',
   'snapshot-cursor', 'command-timings', 'clipboard-paste', 'observe-diff', 'action-batch',

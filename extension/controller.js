@@ -6,6 +6,7 @@ import { clearSnapshot, pagination } from './snapshot-cache.js';
 import { clearBaseline, projectSnapshot } from './ax-delta.js';
 import { clearContent, readContent } from './content-pages.js';
 import { pasteOnce } from './paste-once.js';
+import { fillMain, writeOnce } from './verified-fill.js';
 import { capturePreview } from './visual-preview.js';
 import { FRAME_COUNT, frameCollect, frameLookup } from './frame-targets.js';
 export { frameCollect };
@@ -794,12 +795,16 @@ export class BrowserController {
     if (action === 'click') {
       expression = `(() => { const node = ${lookup}; if (!node) return 'MISSING'; node.click(); return 'OK'; })()`;
     } else if (action === 'fill') {
+      await this.reveal(tabId, signal);
+      await this.guard(tabId, 'fill', signal);
       // Select the contents and let the browser type into them below: editors
       // that re-render from their own model drop a direct .value assignment.
       expression = `(() => {
         const node = ${lookup};
         if (!node) return 'MISSING';
+        if (node.disabled || node.readOnly) return 'NOT_EDITABLE';
         node.focus();
+        if (document.activeElement !== node) return 'MISSING';
         if (node.isContentEditable) {
           const range = document.createRange();
           range.selectNodeContents(node);
@@ -890,127 +895,33 @@ export class BrowserController {
           descriptor.set.call(node, ${JSON.stringify(text)});
           node.dispatchEvent(new Event('input', { bubbles: true }));
           node.dispatchEvent(new Event('change', { bubbles: true }));
-          return String(node.value ?? '');
+          return node.isConnected ? node.value : null;
         })()`);
         if (after === null || after === undefined) throw new Error('STALE_ELEMENT: the frame element is gone; take a fresh snapshot');
-        if (String(after) !== text) throw new Error(`INPUT_VALUE_REJECTED: the input kept "${clip(String(after), 120)}" instead of "${clip(text, 120)}"; a ${before.type} input only takes the format it declares (a date is YYYY-MM-DD)`);
+        attempt.sent = true;
+        assertCurrentRef(this.attached, tabId, state, args.ref, saved);
+        if (after !== text) throw new Error('INPUT_VALUE_REJECTED: frame field did not retain the requested value');
         return { tabId, action, frame: true, completed: true, note: 'A date, time, range or color input cannot take typing, so its value was set directly and its input/change events were dispatched; confirm the result before the next step.' };
       }
       // Typing only reaches a frame while the tab is really visible.
-      await this.reveal(tabId, signal);
-      const focused = await frameEval(`(() => { const node = ${lookup}; return !!node && document.hasFocus() && document.activeElement === node; })()`);
+      const focused = await frameEval(`(() => { const node = ${lookup}; return !!node && document.hasFocus() && document.activeElement === node &&
+        (node.selectionStart == null || (node.selectionStart === 0 && node.selectionEnd === node.value.length)); })()`);
       assertCurrentRef(this.attached, tabId, state, args.ref, saved);
       if (focused !== true) throw new Error('STALE_ELEMENT: the frame lost focus before typing');
       const readBack = `(() => {
         const node = ${lookup};
         if (!node || String(window.__dshFillToken) !== ${JSON.stringify(before.token)}) return null;
-        try { return String(node.isContentEditable ? node.innerText : node.value ?? ''); } catch { return ''; }
+        try { return node.isContentEditable ? node.innerText : node.value; } catch { return null; }
       })()`;
-      // The field counts as filled when its text moved away from what it held
-      // before the keystroke. A field that already held exactly this text is
-      // also fine: the end state is what the caller asked for, even if the
-      // editor dropped the duplicate keystroke.
-      const changed = value => value !== null && value !== undefined && (String(value) !== before.before || (text !== '' && String(value) === text));
-      const readKept = async () => {
+      await writeOnce((method, params) => this.command(tabId, method, params, signal), text, async () => {
         const value = await frameEval(readBack);
-        // Null means the frame navigated or the element left the document, which
-        // is a stale ref, not an editor that refused the text.
-        if (value === null || value === undefined) throw new Error('STALE_ELEMENT: the frame navigated or lost the element while filling; take a fresh snapshot');
+        assertCurrentRef(this.attached, tabId, state, args.ref, saved);
+        if (typeof value !== 'string') throw new Error('STALE_ELEMENT: the frame lost the fill target');
         return value;
-      };
-      if (!text) {
-        const key = { key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 };
-        attempt.sent = null;
-        await this.command(tabId, 'Input.dispatchKeyEvent', { ...key, type: 'keyDown' }, signal);
-        attempt.sent = true;
-        await this.command(tabId, 'Input.dispatchKeyEvent', { ...key, type: 'keyUp' }, signal);
-        if (await readKept() !== '') throw new Error('INPUT_SYNTHETIC_REJECTED: the frame field did not clear');
-        return { tabId, action, frame: true, completed: true, note: 'Cleared the same-site subframe element with a real Backspace; confirm the result before the next step.' };
-      }
-      attempt.sent = null;
-      await this.command(tabId, 'Input.insertText', { text }, signal);
-      attempt.sent = true;
-      let kept;
-      for (let attempt = 0; attempt < 12 && kept === undefined; attempt++) {
-        if (changed(await readKept())) kept = 'typed';
-        else await sleep(25);
-      }
-      if (kept === undefined) {
-        // Some editors only accept the paste path, which execCommand still takes.
-        const pasted = await frameEval(`(() => { const node = ${lookup}; if (!node || !document.hasFocus() || document.activeElement !== node) return 'MISSING'; document.execCommand('insertText', false, ${JSON.stringify(text)}); return 'OK'; })()`);
-        if (pasted !== 'OK') throw new Error('STALE_ELEMENT: the frame lost focus before paste');
-        for (let attempt = 0; attempt < 4 && kept === undefined; attempt++) {
-          if (changed(await readKept())) kept = 'pasted';
-          else await sleep(25);
-        }
-      }
-      if (kept === undefined) throw new Error('INPUT_SYNTHETIC_REJECTED: the editor kept neither the typed text nor the paste, so it is ignoring browser input for this element; click into it first, or use chrome_cdp with Input.*');
-      return { tabId, action, frame: true, completed: true, note: kept === 'pasted' ? 'The editor ignored the raw keystroke; the same-site subframe text went in through execCommand instead; confirm the result before the next step.' : 'Typed into a same-site subframe through the browser and read the result back; editors that reject synthetic events still receive the text.' };
+      }, attempt, signal, sleep);
+      return { tabId, action, frame: true, completed: true, note: 'The frame field matched the requested value.' };
     }
     return { tabId, action, frame: true, note: 'Done inside a same-site subframe through page JavaScript at the element current position; the frame cannot receive synthetic mouse or keyboard input, so confirm the result before the next step.' };
-  }
-
-  // A real keystroke is what modern editors listen for, but a page can still
-  // drop it: an editor that re-renders from its own model may only accept text
-  // that came through its own paste path, and a few sites clear unexpected
-  // input on the next tick. Reading the result back is the only way to tell
-  // "typed" from "looked like it typed".
-  async typeText(tabId, objectId, text, signal) {
-    const read = async () => {
-      const result = await this.command(tabId, 'Runtime.callFunctionOn', {
-        objectId, returnByValue: true,
-        functionDeclaration: 'function() { try { return JSON.stringify({ value: String(this.isContentEditable ? this.innerText : this.value ?? ""), type: String(this.type ?? "").toLowerCase() }); } catch { return JSON.stringify({ value: "", type: "" }); } }',
-      }, signal);
-      try { return JSON.parse(String(result?.result?.value ?? '{}')); } catch { return { value: '', type: '' }; }
-    };
-    // Date, time, range and color inputs ignore typing entirely and only take
-    // the value setter, so they keep that path instead of failing the read-back.
-    const before = await read();
-    if (NATIVE_VALUE_INPUT.has(before.type)) {
-      const set = await this.command(tabId, 'Runtime.callFunctionOn', {
-        objectId, returnByValue: true,
-        functionDeclaration: `function() {
-          const descriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(this), 'value');
-          if (!descriptor || typeof descriptor.set !== 'function') return null;
-          descriptor.set.call(this, ${JSON.stringify(text)});
-          this.dispatchEvent(new Event('input', { bubbles: true }));
-          this.dispatchEvent(new Event('change', { bubbles: true }));
-          return String(this.value ?? '');
-        }`,
-      }, signal);
-      if (set?.exceptionDetails) throw new Error(`INPUT_VALUE_REJECTED: the ${before.type} input did not accept "${clip(text, 120)}"; it only takes the format it declares (a date is YYYY-MM-DD)`);
-      const after = String(set?.result?.value ?? '');
-      if (after !== text) throw new Error(`INPUT_VALUE_REJECTED: the ${before.type} input kept "${clip(after, 120)}" instead of "${clip(text, 120)}"`);
-      return { typed: true, nativeValue: true };
-    }
-    if (!text) {
-      const key = { key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 };
-      await this.command(tabId, 'Input.dispatchKeyEvent', { ...key, type: 'keyDown' }, signal);
-      await this.command(tabId, 'Input.dispatchKeyEvent', { ...key, type: 'keyUp' }, signal);
-      return { typed: true };
-    }
-    // Compare against the value from before typing: a field that already held
-    // text would otherwise look filled after a keystroke it never received, and
-    // whitespace-only text is legitimate.
-    const kept = value => value !== before.value || value === text;
-    await this.command(tabId, 'Input.insertText', { text }, signal);
-    // A controlled field may re-render a tick later, so give it a moment before
-    // deciding the text was dropped.
-    for (let attempt = 0; attempt < 12; attempt++) {
-      if (kept((await read()).value)) return { typed: true };
-      await sleep(25);
-    }
-    // The deprecated command still goes through the beforeinput path a paste
-    // uses, which some editors accept when they ignore the raw key event.
-    await this.command(tabId, 'Runtime.callFunctionOn', {
-      objectId, returnByValue: true,
-      functionDeclaration: `function() { document.execCommand('insertText', false, ${JSON.stringify(text)}); }`,
-    }, signal).catch(() => {});
-    for (let attempt = 0; attempt < 4; attempt++) {
-      if (kept((await read()).value)) return { typed: true, fallback: true };
-      await sleep(25);
-    }
-    throw new Error('INPUT_SYNTHETIC_REJECTED: the editor kept neither the typed text nor the paste, so it is ignoring browser input for this element; click into it first, or use chrome_cdp with Input.*');
   }
 
   async element(tabId, ref, signal) {
@@ -2464,14 +2375,24 @@ export class BrowserController {
         if (action === 'fill') {
           const textField = ['INPUT', 'TEXTAREA'].includes(position.tag) && !position.readOnly && !['file', 'checkbox', 'radio', 'submit', 'button', 'hidden'].includes(position.type);
           if (!textField && !position.editable) throw new Error('NOT_TEXT_INPUT');
+          const state = this.attached.get(tabId);
+          const saved = state?.refs.get(args.ref);
+          const { revision, urlRevision } = state;
+          const check = () => {
+            signal.throwIfAborted();
+            assertCurrentRef(this.attached, tabId, state, args.ref, saved);
+            if (state.dialog || state.handoff || this.paused || state.revision !== revision || state.urlRevision !== urlRevision) throw new Error('PAGE_CHANGED: fill context unavailable');
+          };
+          await this.guard(tabId, 'fill', signal);
+          check();
+          if (position.type === 'password') this.rememberSecret(tabId, args.text);
+          await fillMain(cdp, objectId, args.text, NATIVE_VALUE_INPUT.has(position.type), check, signal, sleep);
+          return { tabId, action, button: 'left', count: 1, completed: true };
         }
-        const button = action === 'fill' ? 'left' : (args.button ?? 'left');
-        const count = action === 'fill' ? 1 : (args.count ?? 1);
+        const button = args.button ?? 'left';
+        const count = args.count ?? 1;
         const buttons = button === 'left' ? 1 : button === 'right' ? 2 : 4;
         const state = this.attached.get(tabId);
-        // A password field's value must never come back through a later read;
-        // remember it briefly so snapshots and page text can mask it.
-        if (action === 'fill' && position.type === 'password') this.rememberSecret(tabId, args.text);
         if (args.chooser) await this.armChooser(tabId, signal);
         if (action === 'click') await options.beforeClick?.();
         const watched = await this.watchOpenedTab(tabId, () => this.dispatchWithDialog(state, () => Promise.all([
@@ -2482,27 +2403,6 @@ export class BrowserController {
         const { dialog } = watched.result;
         const opened = watched.openedTabId === undefined ? {} : { openedTabId: watched.openedTabId };
         if (dialog) return { tabId, action, button, count, completed: true, dialog, ...opened };
-        if (action === 'fill') {
-          const selected = await cdp('Runtime.callFunctionOn', {
-            objectId, returnByValue: true,
-            functionDeclaration: `function() {
-              if (!this.isConnected) throw new Error('STALE_ELEMENT');
-              this.focus();
-              if (this.isContentEditable) {
-                const range = document.createRange();
-                range.selectNodeContents(this);
-                const selection = window.getSelection();
-                selection.removeAllRanges();
-                selection.addRange(range);
-              } else if (typeof this.select === 'function') this.select();
-              else throw new Error('NOT_TEXT_INPUT');
-              return true;
-            }`,
-          });
-          if (selected.exceptionDetails) throw new Error(`INPUT_SELECTION_FAILED: ${clip(selected.exceptionDetails.exception?.description ?? 'page error', 1000)}`);
-          const typed = await this.typeText(tabId, objectId, String(args.text ?? ''), signal);
-          if (typed.fallback) return { tabId, action, button, count, completed: true, ...opened, note: 'The editor ignored the raw keystroke; the text went in through execCommand instead.' };
-        }
         if (args.chooser) {
           const caught = await this.waitChooser(tabId, this.chooserWaitMs, signal);
           return { tabId, action, button, count, completed: true, chooserArmed: true, chooserMode: caught?.mode ?? null, chooserFrameId: caught?.frameId ?? null };

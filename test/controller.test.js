@@ -47,8 +47,8 @@ function fixture(overrides = {}) {
           if (params.functionDeclaration.includes('window.scrollX')) return { result: { value: { x: 10, y: 20, top: 120, left: 30, width: 100, height: 50, pageHeight: 3000 } } };
           // fill reads the value back; report that a typed text stuck.
           if (params.functionDeclaration.includes('JSON.stringify({ value:')) {
-            const typed = calls.some(([name]) => name === 'Input.insertText');
-            return { result: { value: JSON.stringify({ value: typed ? 'typed' : '', type: 'text' }) } };
+            const last = calls.findLast(([name, p]) => name === 'Input.insertText' || (name === 'Input.dispatchKeyEvent' && p.key === 'Backspace'));
+            return { result: { value: JSON.stringify({ value: last?.[1].text ?? '', type: 'text' }) } };
           }
           return { result: { value: params.functionDeclaration.includes('getBoundingClientRect') ? { x: 20, y: 30, tag: 'INPUT', type: 'text' } : true } };
         }
@@ -1720,7 +1720,7 @@ test('fill types into contenteditable elements', async () => {
   assert.ok(select, 'contenteditable selection uses a Range');
 });
 
-test('fill reports INPUT_SYNTHETIC_REJECTED when the editor drops both the keystroke and the paste', async () => {
+test('fill reports INPUT_SYNTHETIC_REJECTED without replaying a dropped keystroke', async () => {
   const { controller, calls } = fixture({ 'Runtime.callFunctionOn': params => {
     if (params.functionDeclaration.includes('getBoundingClientRect')) return { result: { value: { x: 5, y: 6, tag: 'DIV', readOnly: false, editable: true } } };
     // The editor re-renders from its own model, so the text never sticks.
@@ -1730,7 +1730,32 @@ test('fill reports INPUT_SYNTHETIC_REJECTED when the editor drops both the keyst
   await controller.execute('claim', { tabId: 7 });
   const snapshot = await controller.execute('snapshot', { tabId: 7 });
   await assert.rejects(controller.execute('fill', { tabId: 7, ref: snapshot.elements[0].ref, text: 'hello' }), /INPUT_SYNTHETIC_REJECTED/);
-  assert.ok(calls.some(([method, params]) => method === 'Runtime.callFunctionOn' && params.functionDeclaration.includes('execCommand')), 'the paste fallback is attempted before giving up');
+  assert.equal(calls.filter(([method]) => method === 'Input.insertText').length, 1);
+  assert.ok(!calls.some(([method, params]) => method === 'Runtime.callFunctionOn' && params.functionDeclaration.includes('execCommand')));
+});
+
+test('truncation stops a batch before Enter, and an ignored Backspace is not a successful clear', async () => {
+  const { controller, calls } = fixture({ 'Runtime.callFunctionOn': ({ functionDeclaration: fn }) => {
+    if (fn.includes('getBoundingClientRect')) return { result: { value: { tag: 'INPUT', type: 'text' } } };
+    if (fn.includes('JSON.stringify({ value:')) return { result: { value: JSON.stringify({ value: calls.some(([m]) => m === 'Input.insertText') ? 'abc' : 'old', type: 'text' }) } };
+    return { result: { value: true } };
+  } });
+  await controller.execute('claim', { tabId: 7 });
+  const ref = (await controller.execute('snapshot', { tabId: 7 })).elements[1].ref;
+  const steps = [{ action: 'fill', args: { ref, text: 'abcdef' } }, { action: 'key', args: { key: 'Enter' } }];
+  const verify = e => e.failure.code === 'INPUT_SYNTHETIC_REJECTED' && e.failure.actionSent === true && e.failure.retry === 'inspect';
+  await assert.rejects(controller.execute('batch', { tabId: 7, steps }), verify);
+  await assert.rejects(controller.execute('fill', { tabId: 7, ref, text: '' }), verify);
+  assert.deepEqual(calls.filter(([m]) => m === 'Input.dispatchKeyEvent').map(([, p]) => p.key), ['Backspace', 'Backspace']);
+  assert.equal(calls.filter(([m]) => m === 'Input.insertText').length, 1);
+});
+
+test('fill transport loss is unknown and never retried', async () => {
+  const { controller, calls } = fixture({ 'Input.insertText': () => { throw new Error('lost input reply'); } });
+  await controller.execute('claim', { tabId: 7 });
+  const ref = (await controller.execute('snapshot', { tabId: 7 })).elements[1].ref;
+  await assert.rejects(controller.execute('fill', { tabId: 7, ref, text: 'sample' }), e => e.failure.actionSent === null && e.failure.retry === 'inspect');
+  assert.equal(calls.filter(([m]) => m === 'Input.insertText').length, 1);
 });
 
 test('fill fails when a field that already held text drops the keystroke', async () => {
@@ -3019,6 +3044,10 @@ test('a subframe fill types through the browser instead of assigning the value',
   assert.ok(activation >= 0 && activation < calls.findIndex(([method]) => method === 'Input.insertText'), 'the frame is revealed before typing');
   assert.ok(!sent.some(params => /\.textContent\s*=|node\.value\s*=/.test(String(params.expression))), 'the frame fill never assigns textContent or value');
   assert.ok(!calls.some(([method, params]) => method === 'Runtime.evaluate' && params.expression.includes('execCommand')), 'no paste fallback when the text stuck');
+  await assert.rejects(controller.execute('fill', { tabId: 7, ref: framed.ref, text: 'typed but truncated' }),
+    e => e.failure.code === 'INPUT_SYNTHETIC_REJECTED' && e.failure.actionSent === true && e.failure.retry === 'inspect');
+  assert.equal(calls.filter(([method]) => method === 'Input.insertText').length, 2);
+  assert.ok(!sent.some(params => params.expression.includes('execCommand')));
 });
 
 test('a subframe fill of a date input uses the native setter', async () => {

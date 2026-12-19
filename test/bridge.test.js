@@ -121,6 +121,20 @@ test('a plan-only worker cannot silently ignore a budget', async t => {
   assert.deepEqual(sent.map(item => item.action), ['claim', 'batch']);
 });
 
+test('legacy workers receive no fill or prefix of a batch containing fill', async t => {
+  const bridge = await fixture(t);
+  const { ws } = await pair(bridge);
+  const { sent } = hold(ws, () => false);
+  await bridge.call('claim', { tabId: 7 }, 'a');
+  const field = { ref: 'a', text: 'sample' };
+  for (const [action, args] of [['fill', field], ['fill_many', { mode: 'independent', fields: [field] }]]) {
+    await assert.rejects(bridge.call(action, { tabId: 7, ...args }, 'a'), /verified fill; no steps sent/);
+    const steps = [{ action: 'key', args: { key: 'Tab' } }, { action, args }];
+    await assert.rejects(bridge.call('batch', { tabId: 7, steps }, 'a'), /verified fill; no steps sent/);
+  }
+  assert.deepEqual(sent.map(item => item.action), ['claim']);
+});
+
 test('legacy workers never receive a batch that depends on nested verification', async t => {
   const bridge = await fixture(t);
   const { ws } = await pair(bridge);
