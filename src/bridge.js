@@ -8,10 +8,13 @@ import { classifyPairingCode, generatePairingCode, normalizePairingCode } from '
 import { portStateDir, preferencePath, readPreferredPort, writePreferredPort } from './port-selector.js';
 import { DEFAULT_HOST, normalizeServerHost } from '../extension/host.js';
 import { BrowserPerformance } from './performance.js';
+import { TabReads } from './tab-reads.js';
 
 const equal = (a, b) => typeof a === 'string' && typeof b === 'string' && a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 const extensionOrigin = /^chrome-extension:\/\/[a-p]{32}$/;
 const CLAIM_WAIT_MS = 10000;
+const MAX_PENDING = 64;
+const MAX_WAITERS_PER_TAB = 16;
 // How long to wait for a previous incumbent of the same port to let go. The
 // port itself never changes; only the wait does.
 const BIND_ATTEMPTS = 20;
@@ -62,6 +65,7 @@ export class Bridge {
     // One in-flight command per tab. Commands without a tabId may run together.
     this.pending = new Map();
     this.performance = new BrowserPerformance();
+    this.tabReads = new TabReads();
     this.busyTabs = new Map();
     // Chats queue here when they want a tab another chat already claimed.
     this.claimWaiters = new Map();
@@ -386,6 +390,10 @@ export class Bridge {
         reject(new Error('TAB_CLAIM_PENDING: this chat is already waiting for the tab; await its first claim'));
         return;
       }
+      if (queue.length >= MAX_WAITERS_PER_TAB || (!queue.length && this.claimWaiters.size >= MAX_PENDING)) {
+        reject(new Error('BROWSER_BUSY: tab claim queue is full; nothing was sent'));
+        return;
+      }
       let timer;
       let abort;
       const waiter = { owner, done: false, finish: error => {
@@ -433,6 +441,10 @@ export class Bridge {
   }
 
   async call(action, args, owner, signal = new AbortController().signal) {
+    const peer = this.peer;
+    const share = action === 'tabs' && owner && peer?.authenticated && peer.parallel === true &&
+      peer.readyState === WebSocket.OPEN && args && Object.getPrototypeOf(args) === Object.prototype && !Object.keys(args).length;
+    if (!share) this.tabReads.flush();
     if (action === 'performance') {
       signal.throwIfAborted();
       if (!owner) throw new Error('MISSING_CHAT_ID');
@@ -442,9 +454,16 @@ export class Bridge {
     let metrics;
     let ok = false;
     try {
-      const result = await this.dispatch(action, args, owner, signal, value => {
+      const observe = value => {
         if (value && typeof value === 'object' && Number.isFinite(value.browserMs)) metrics = value;
-      });
+      };
+      const result = share
+        ? await this.tabReads.schedule(peer, owner, signal, observe, async (cancel, received) => {
+          if (this.closed) throw new Error('BRIDGE_STOPPED');
+          if (this.peer !== peer) throw new Error('BROWSER_DISCONNECTED: connection changed before tab read');
+          return this.dispatch('tabs', {}, owner, cancel, received);
+        })
+        : await this.dispatch(action, args, owner, signal, observe);
       ok = result.completed !== false && result.expectation?.matched !== false;
       return result;
     } finally {
@@ -485,6 +504,7 @@ export class Bridge {
       if (this.peer !== peer || !peer.authenticated || peer.readyState !== WebSocket.OPEN) throw new Error('BROWSER_NOT_CONNECTED: the extension disconnected; nothing was changed');
       // A queued claim may resume after another legacy command started.
       if (!parallel && this.pending.size) throw new Error('BROWSER_BUSY: another command is running; wait for its result');
+      if (this.pending.size >= MAX_PENDING) throw new Error('BROWSER_BUSY: connection command limit reached; nothing was sent');
       id = randomUUID();
       if (action === 'close' && tabId !== undefined) {
         this.closingTabs.add(tabId);

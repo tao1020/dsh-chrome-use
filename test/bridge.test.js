@@ -419,6 +419,162 @@ test('closing a tab drops its claim', async t => {
   await bridge.call('close', { tabId: 7 }, 'a');
   assert.equal(bridge.claims.has(7), false);
 });
+test('tabs coalesces two synchronous reads from one chat only within that batch', async t => {
+  const bridge = await fixture(t);
+  const { ws } = await pair(bridge);
+  let reads = 0;
+  respond(ws, () => ({ tabs: [{ id: ++reads }] }));
+  const results = await Promise.all([bridge.call('tabs', {}, 'a'), bridge.call('tabs', {}, 'a')]);
+  assert.equal(reads, 1);
+  assert.deepEqual(results, [{ tabs: [{ id: 1 }] }, { tabs: [{ id: 1 }] }]);
+  results[0].tabs[0].id = 8;
+  assert.equal(results[1].tabs[0].id, 1);
+  assert.deepEqual(await bridge.call('tabs', {}, 'a'), { tabs: [{ id: 2 }] });
+});
+
+test('tabs lets one chat cancel its first read without canceling the shared command', async t => {
+  const bridge = await fixture(t);
+  const { ws } = await pair(bridge);
+  const { held, sent } = hold(ws);
+  const controller = new AbortController();
+  const first = bridge.call('tabs', {}, 'a', controller.signal);
+  const second = bridge.call('tabs', {}, 'a');
+  await until(() => held.length > 0);
+  controller.abort();
+  for (const { id } of held) ws.send(JSON.stringify({ type: 'result', id, result: { tabs: [] } }));
+  await assert.rejects(first, /CANCELED|AbortError/);
+  assert.deepEqual(await second, { tabs: [] });
+  assert.deepEqual(sent.map(message => message.type), ['command']);
+});
+
+test('tabs cancels the wire command only when its last reader leaves', async t => {
+  const bridge = await fixture(t);
+  const { ws } = await pair(bridge);
+  const { held, sent } = hold(ws);
+  const readers = [new AbortController(), new AbortController()];
+  const canceled = readers.map(reader => assert.rejects(bridge.call('tabs', {}, 'a', reader.signal), /CANCELED/));
+  await until(() => held.length === 1);
+  for (const reader of readers) reader.abort();
+  await Promise.all(canceled);
+  await until(() => sent.length === 2);
+  assert.deepEqual(sent[1], { type: 'cancel', id: held[0].id });
+  assert.equal(bridge.pending.size, 1);
+  ws.send(JSON.stringify({ type: 'result', id: held[0].id, error: 'COMMAND_CANCELED' }));
+  await until(() => !bridge.pending.size);
+});
+
+test('tabs canceled before flush sends nothing and refuses to migrate to another peer', async t => {
+  const bridge = await fixture(t);
+  const { ws } = await pair(bridge);
+  const { sent } = hold(ws, () => false);
+  const cancel = new AbortController();
+  const canceled = bridge.call('tabs', {}, 'a', cancel.signal);
+  cancel.abort();
+  await assert.rejects(canceled, /CANCELED/);
+  const peer = bridge.peer;
+  const stale = bridge.call('tabs', {}, 'a');
+  bridge.peer = undefined;
+  try { await assert.rejects(stale, /BROWSER_DISCONNECTED/); }
+  finally { bridge.peer = peer; }
+  await bridge.call('tabs', {}, 'a');
+  assert.equal(sent.length, 1);
+});
+
+test('tabs rejects every reader on a copy failure without wedging the next batch', async t => {
+  const bridge = await fixture(t);
+  const { ws } = await pair(bridge);
+  respond(ws, () => ({ tabs: [] }));
+  const clone = t.mock.method(globalThis, 'structuredClone', () => { throw new RangeError('too deep'); });
+  const results = await Promise.allSettled([bridge.call('tabs', {}, 'a'), bridge.call('tabs', {}, 'a')]);
+  clone.mock.restore();
+  for (const result of results) assert.match(result.reason.message, /INVALID_BROWSER_RESPONSE/);
+  assert.equal(bridge.pending.size, 0);
+  assert.deepEqual(await bridge.call('tabs', {}, 'a'), { tabs: [] });
+});
+
+test('tabs caps shared readers and accounts for one physical measurement', async t => {
+  const bridge = await fixture(t);
+  const { ws } = await pair(bridge);
+  let sends = 0;
+  ws.on('message', bytes => {
+    const request = JSON.parse(bytes);
+    sends++;
+    ws.send(JSON.stringify({ type: 'result', id: request.id, result: { tabs: [] }, metrics: { browserMs: 7 } }));
+  });
+  const batch = Array.from({ length: 16 }, () => bridge.call('tabs', {}, 'a'));
+  await assert.rejects(bridge.call('tabs', {}, 'a'), /BROWSER_BUSY/);
+  await Promise.all(batch);
+  const report = await bridge.call('performance', {}, 'a');
+  assert.equal(sends, 1);
+  assert.equal(report.calls, 17);
+  assert.equal(report.failures, 1);
+  assert.equal(report.browserMs, 7);
+  assert.equal(report.measuredCalls, 1);
+});
+
+test('saturated transport refuses a write before sending and resumes after drain', async t => {
+  const bridge = await fixture(t);
+  const { ws } = await pair(bridge);
+  const { held, sent } = hold(ws, request => request.action === 'tabs');
+  const reads = Array.from({ length: 64 }, (_, i) => bridge.call('tabs', {}, `chat-${i}`));
+  await assert.rejects(bridge.call('open', { url: 'https://example.com/', group: 'test' }, 'a'), /BROWSER_BUSY/);
+  await until(() => held.length === 64);
+  for (const { id } of held) ws.send(JSON.stringify({ type: 'result', id, result: { tabs: [] } }));
+  await Promise.all(reads);
+  assert.equal(sent.length, 64);
+  await bridge.call('claim', { tabId: 7 }, 'a');
+  assert.equal(bridge.claims.get(7), 'a');
+});
+
+test('claim queue is bounded and cancellation frees capacity', async t => {
+  const bridge = await fixture(t);
+  const { ws } = await pair(bridge);
+  respond(ws);
+  await bridge.call('claim', { tabId: 7 }, 'owner');
+  const queue = i => {
+    const cancel = new AbortController();
+    const done = assert.rejects(bridge.call('claim', { tabId: 7 }, `wait-${i}`, cancel.signal), /CANCELED/);
+    return { cancel, done };
+  };
+  const waiting = Array.from({ length: 16 }, (_, i) => queue(i));
+  await assert.rejects(bridge.call('claim', { tabId: 7 }, 'extra'), /BROWSER_BUSY/);
+  waiting[0].cancel.abort();
+  waiting.push(queue(16));
+  assert.equal(bridge.claimWaiters.get(7).length, 16);
+  for (const reader of waiting) reader.cancel.abort();
+  await Promise.all(waiting.map(reader => reader.done));
+  assert.equal(bridge.claimWaiters.size, 0);
+});
+
+test('tabs keeps synchronous reads from different chats separate', async t => {
+  const bridge = await fixture(t);
+  const { ws } = await pair(bridge);
+  let reads = 0;
+  respond(ws, () => ({ tabs: [{ id: ++reads }] }));
+  const [a, b] = await Promise.all([bridge.call('tabs', {}, 'a'), bridge.call('tabs', {}, 'b')]);
+  assert.equal(reads, 2);
+  assert.notDeepEqual(a, b);
+});
+
+test('tabs preserves read order across an intervening open', async t => {
+  const bridge = await fixture(t);
+  const { ws } = await pair(bridge);
+  const actions = [];
+  respond(ws, ({ action }) => {
+    actions.push(action);
+    if (action === 'open') return { tabId: 7 };
+    return { tabs: actions.includes('open') ? [{ id: 7 }] : [] };
+  });
+  const [before, , after] = await Promise.all([
+    bridge.call('tabs', {}, 'a'),
+    bridge.call('open', { url: 'http://127.0.0.1/', group: 'test' }, 'a'),
+    bridge.call('tabs', {}, 'a'),
+  ]);
+  assert.deepEqual(actions, ['tabs', 'open', 'tabs']);
+  assert.deepEqual(before, { tabs: [] });
+  assert.deepEqual(after, { tabs: [{ id: 7 }] });
+});
+
 test('runs commands on different tabs together and keeps each tab exclusive', async t => {
   const bridge = await fixture(t);
   const { ws } = await pair(bridge);
