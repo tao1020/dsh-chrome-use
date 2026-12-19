@@ -2229,6 +2229,75 @@ test('the click point is translated from a same-origin frame into top-level coor
   assert.equal(inner.frame, true);
 });
 
+test('stable refs follow unchanged AX nodes, never a label, position or retired id', async () => {
+  const nodes = [1, 2].map(backendDOMNodeId => ({ backendDOMNodeId, role: { value: 'button' }, name: { value: 'Twin' } }));
+  const { controller, listeners } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }) });
+  await controller.execute('claim', { tabId: 7 });
+  const read = async (tabId = 7) => (await controller.execute('snapshot', { tabId })).elements.map(row => row.ref);
+  const [first, second] = await read();
+  assert.notEqual(first, second);
+  nodes.reverse();
+  assert.deepEqual(await read(), [second, first]);
+  const found = await controller.execute('find', { tabId: 7, name: 'Twin' });
+  assert.deepEqual(found.elements.map(row => row.ref), [second, first]);
+  nodes.pop();
+  assert.deepEqual(await read(), [second]);
+  const refs = () => controller.attached.get(7).refs;
+  assert.equal(refs().has(first), false);
+  nodes[0].name.value = 'Different';
+  const [renamed] = await read();
+  assert.notEqual(renamed, second);
+  assert.equal(refs().has(second), false);
+  nodes[0].name.value = 'Twin';
+  const [restored] = await read();
+  assert.notEqual(restored, second);
+  await controller.execute('claim', { tabId: 8 });
+  assert.notEqual((await read(8))[0], restored);
+  listeners.event({ tabId: 7 }, 'DOM.documentUpdated', {});
+  const [newDocument] = await read();
+  assert.notEqual(newDocument, restored);
+  await controller.execute('release', { tabId: 7 });
+  await controller.execute('claim', { tabId: 7 });
+  assert.notEqual((await read())[0], newDocument);
+});
+
+test('find cannot lose an in-batch hit to eviction or evict snapshot refs', async () => {
+  const nodes = [1, 2, 3].map(backendDOMNodeId => ({ backendDOMNodeId, role: { value: 'button' }, name: { value: 'Twin' } }));
+  const { controller } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }) });
+  await controller.execute('claim', { tabId: 7 });
+  const first = await controller.execute('snapshot', { tabId: 7, maxElements: 1 });
+  const refs = controller.attached.get(7).refs;
+  const oldest = (await controller.execute('find', { tabId: 7, name: 'Twin', maxResults: 2 })).elements[1].ref;
+  for (let i = 0; i < 4999; i++) refs.issue({ backendNodeId: 20 + i }, undefined, true);
+  const found = await controller.execute('find', { tabId: 7, name: 'Twin' });
+  assert.equal(found.elements[0].ref, first.elements[0].ref);
+  assert.equal(found.elements[1].ref, oldest);
+  for (const row of found.elements) assert.ok(refs.has(row.ref));
+  assert.equal(refs.size, 5001);
+});
+
+test('old pagination cannot overwrite a renamed target discovered by find', async () => {
+  const nodes = [1, 2].map(backendDOMNodeId => ({ backendDOMNodeId, role: { value: 'button' }, name: { value: 'Before' } }));
+  const { controller } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }) });
+  await controller.execute('claim', { tabId: 7 });
+  const first = await controller.execute('snapshot', { tabId: 7, maxElements: 1 });
+  nodes[0].name.value = 'After';
+  const found = await controller.execute('find', { tabId: 7, name: 'After' });
+  await assert.rejects(controller.execute('snapshot', { tabId: 7, snapshotId: first.snapshotId, offset: 0 }), /STALE_SNAPSHOT/);
+  const refs = controller.attached.get(7).refs;
+  assert.equal(refs.has(first.elements[0].ref), false);
+  assert.equal(refs.get(found.elements[0].ref).name, 'After');
+});
+
+test('navigation retires the pagination cursor before any document event arrives', async () => {
+  const { controller } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const { snapshotId } = await controller.execute('snapshot', { tabId: 7, maxElements: 1 });
+  assert.ok(snapshotId);
+  await controller.execute('navigate', { tabId: 7, url: 'https://example.org/next' });
+  await assert.rejects(controller.execute('snapshot', { tabId: 7, snapshotId, offset: 1 }), /STALE_SNAPSHOT/);
+});
+
 test('snapshot pages through the accessibility tree', async () => {
   const nodes = [
     { role: { value: 'button' }, name: { value: 'One' }, backendDOMNodeId: 1 },
@@ -2242,7 +2311,8 @@ test('snapshot pages through the accessibility tree', async () => {
   assert.equal(first.truncated, true);
   assert.equal(first.nextOffset, 2);
   assert.match(first.snapshotId, /^[A-Za-z0-9_-]{22}$/);
-  assert.equal(first.elements[0].ref, `${first.snapshotId}-0`);
+  assert.match(first.elements[0].ref, /^r[A-Za-z0-9_-]{16}\d+$/);
+  assert.ok(!first.elements[0].ref.includes(first.snapshotId));
   const second = await controller.execute('snapshot', { tabId: 7, maxElements: 2, offset: first.nextOffset, snapshotId: first.snapshotId });
   assert.deepEqual(second.elements.map(entry => entry.name), ['Three']);
   assert.equal(second.truncated, false);
@@ -2886,7 +2956,8 @@ test('observation preserves pagination and find refs but never restores them aft
   const state = controller.attached.get(7);
   const signal = new AbortController().signal;
   assert.equal((await controller.observeDiff(7, signal)).elements, 200);
-  assert.deepEqual(state.findRefs, [found.elements[0].ref]);
+  assert.equal(found.elements[0].ref, first.elements[0].ref);
+  assert.equal(state.refs.size, 1);
   const next = await controller.execute('snapshot', { tabId: 7, snapshotId: first.snapshotId, offset: 1 });
   assert.equal(next.elements[0].name, 'Item 1');
   const revision = state.revision;
@@ -2902,8 +2973,7 @@ test('find counts all matches, evicts only returned refs and masks secrets in fi
   const { controller } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }) });
   await controller.execute('claim', { tabId: 7 });
   const state = controller.attached.get(7);
-  state.findRefs = Array.from({ length: 5000 }, (_, i) => `old-${i}`);
-  for (const ref of state.findRefs) state.refs.set(ref, {});
+  const old = Array.from({ length: 5000 }, (_, i) => state.refs.issue({ backendNodeId: 20000 + i }, undefined, true));
   const signal = new AbortController().signal;
   await controller.observeDiff(7, signal);
   controller.rememberSecret(7, 'hidden-word');
@@ -2913,8 +2983,9 @@ test('find counts all matches, evicts only returned refs and masks secrets in fi
   assert.equal(found.truncated, true);
   assert.deepEqual(found.elements.map(e => e.name), ['••••', 'Item 1']);
   assert.equal(state.refs.size, 5000);
-  assert.equal(state.findRefs[0], 'old-2');
-  assert.equal(state.refs.has('old-1'), false);
+  assert.equal(state.refs.has(old[2]), true);
+  assert.equal(state.refs.has(old[1]), false);
+  assert.notEqual(state.refs.issue({ backendNodeId: 20001 }, undefined, true), old[1]);
   const diff = await controller.observeDiff(7, signal);
   assert.equal(diff.added, 1);
   assert.doesNotMatch(JSON.stringify(diff), /hidden-word/);

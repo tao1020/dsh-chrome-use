@@ -1,6 +1,7 @@
 // Interaction patterns (drag, hover, select, upload, wait, dialogs) are adapted
 // from dsh-chrome-bridge (MIT, Copyright (c) 2026 OrderG-X). See THIRD_PARTY_NOTICES.md.
 import { validateArgs } from './protocol.js';
+import { PageRefs, resetReferences } from './page-refs.js';
 import { FRAME_COUNT, frameCollect, frameLookup } from './frame-targets.js';
 export { frameCollect };
 import { assertCurrentRef, originallyUnique, RebindCandidates } from './reference-safety.js';
@@ -330,8 +331,7 @@ const PROTECTION_MS = 15 * 60 * 1000;
 const SECRET_MS = 15000;
 const OBSERVED_ACTIONS = new Set(['click', 'fill', 'fill_many', 'select', 'key', 'paste', 'upload', 'drag', 'scroll', 'scroll_to', 'evaluate']);
 
-// Opaque 128-bit identifiers repeat on every row. Use unpadded base64url
-// instead of UUID text, without reducing the random space or keeping counters.
+// Pagination cursors are independent of element identities.
 function snapshotKey() {
   return btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))))
     .replaceAll('+', '-').replaceAll('/', '_').slice(0, 22);
@@ -357,16 +357,13 @@ function axRecord(node, scrub) {
   return record;
 }
 
-function axEntry(state, record, ref, candidates, source) {
+function axEntry(state, record, refs, candidates, source, previous, find = false) {
   const { frameId, backendNodeId, role, name, displayName, ...properties } = record;
   const entry = { role: clip(role, 80), name: clip(displayName ?? name, 1000) };
-  if (ref && backendNodeId) {
-    if (!state.refs.has(ref)) {
-      const eligible = Boolean(role && name && displayName === undefined && (!frameId || frameId === state.mainFrameId));
-      state.refs.set(ref, { backendNodeId, role: String(role ?? ''), name: String(name ?? ''),
-        canRebind: eligible && candidates?.unique(record), source: eligible ? source : undefined });
-    }
-    entry.ref = ref;
+  if (refs && backendNodeId) {
+    const eligible = Boolean(role && name && displayName === undefined && (!frameId || frameId === state.mainFrameId));
+    entry.ref = refs.issue({ backendNodeId, axFrame: frameId ?? state.mainFrameId, role: String(role ?? ''), name: String(name ?? ''),
+      canRebind: eligible && candidates?.unique(record), source: eligible ? source : undefined }, previous, find);
   }
   if (frameId && state.mainFrameId && frameId !== state.mainFrameId) entry.frame = true;
   return Object.assign(entry, properties);
@@ -555,10 +552,8 @@ export class BrowserController {
       state.chooserTimer = setTimeout(() => { this.cancelChooser(tabId).catch(() => {}); }, this.chooserPendingMs);
     }
     if (method === 'Page.frameNavigated' && !params.frame.parentId || method === 'DOM.documentUpdated') {
-      state.refs.clear();
+      resetReferences(state);
       state.frames.clear();
-      state.findRefs = [];
-      state.snapshot = null;
       state.revision++;
       // Requests of the previous document may never report loadingFinished, so
       // drop them instead of making networkIdle wait for an event that is gone.
@@ -571,7 +566,7 @@ export class BrowserController {
       state.frameRevision = (state.frameRevision ?? 0) + 1;
       const frameId = params.frame?.id ?? params.frameId;
       state.frames.delete(frameId);
-      for (const [ref, saved] of state.refs) if (saved.frameId === frameId) state.refs.delete(ref);
+      state.refs.removeFrame(frameId);
     }
     let entry;
     if (method === 'Runtime.consoleAPICalled') entry = { kind: 'console', level: params.type, text: params.args.map(arg => clip(arg.value ?? arg.description)).join(' ').slice(0, 4000) };
@@ -609,7 +604,7 @@ export class BrowserController {
       const frames = blocked && !signal?.aborted ? await this.extensionFrames(tabId) : undefined;
       throw attachFailure(error, tabId, currentUrl, 'attach', frames);
     }
-    this.attached.set(tabId, { mocks: [], mockEnabled: false, refs: new Map(), frames: new Map(), revision: 0, logs: [], logSeq: 0, requests: [], requestSeq: 0, dialog: null, chooser: null, chooserTimer: null, urlRevision: 0, lastNetworkActivity: Date.now(), networkInFlight: 0, networkRequests: new Map(), mainFrameId: null, actions: [], actionSeq: 0, challenge: null, emulation: null, acceptBeforeUnload: false, waitEvents: new Set(), domObserver: null, domBindingInstalled: false });
+    this.attached.set(tabId, { mocks: [], mockEnabled: false, refs: new PageRefs(), frames: new Map(), revision: 0, logs: [], logSeq: 0, requests: [], requestSeq: 0, dialog: null, chooser: null, chooserTimer: null, urlRevision: 0, lastNetworkActivity: Date.now(), networkInFlight: 0, networkRequests: new Map(), mainFrameId: null, actions: [], actionSeq: 0, challenge: null, emulation: null, acceptBeforeUnload: false, waitEvents: new Set(), domObserver: null, domBindingInstalled: false });
     this.liveDetached.delete(tabId);
     let stage = 'attach';
     try {
@@ -1053,7 +1048,8 @@ export class BrowserController {
     const object = await this.resolveObject(tabId, match.backendDOMNodeId, signal);
     assertCurrentRef(this.attached, tabId, state, ref, saved);
     if (!object) return null;
-    state.refs.set(ref, { ...saved, backendNodeId: match.backendDOMNodeId });
+    if (!state.refs.rebind(ref, match.backendDOMNodeId)) return null;
+    if (saved.backendNodeId !== match.backendDOMNodeId) state.snapshot = null;
     state.healed = (state.healed ?? 0) + 1;
     return object;
   }
@@ -2349,7 +2345,7 @@ export class BrowserController {
       return { tabId, active: true, windowId: tabInfo.windowId ?? null, windowFocused };
     }
     if (action === 'navigate') {
-      this.attached.get(tabId).refs.clear();
+      resetReferences(this.attached.get(tabId));
       const result = await cdp('Page.navigate', { url: pageUrl(args.url) });
       if (result.errorText) throw new Error(`NAVIGATION_FAILED: ${result.errorText}`);
       return { tabId, navigationStarted: true, note: 'Loading may still be in progress. Take a fresh snapshot to inspect the result.' };
@@ -2365,7 +2361,7 @@ export class BrowserController {
           note: 'Local record of tools run on this tab since it was claimed. Typed text, expressions, predicates and paths are not recorded.',
         };
       }
-      state.refs.clear();
+      resetReferences(state);
       const { currentIndex, entries } = await cdp('Page.getNavigationHistory');
       if (args.action === 'reload') {
         const loaded = await this.navigateAndWait(state, signal, () => cdp('Page.reload', { ignoreCache: false }));
@@ -2404,7 +2400,8 @@ export class BrowserController {
       const frameRevision = state.frameRevision;
       const limit = Math.min(Math.max(args.maxElements ?? 500, 1), 2000);
       const offset = Math.max(args.offset ?? 0, 0);
-      let snapshot = state.snapshot;
+      let snapshot = args.snapshotId ? state.snapshot : null;
+      const previous = state.refs;
       if (args.snapshotId) {
         if (!snapshot || snapshot.id !== args.snapshotId || snapshot.expiresAt <= Date.now()) {
           throw new Error('STALE_SNAPSHOT: take a fresh snapshot without snapshotId');
@@ -2413,11 +2410,8 @@ export class BrowserController {
           throw new Error('SNAPSHOT_SCOPE: set region and includeFrames on the first page only');
         }
       } else {
-        if (!observation) {
-          state.refs.clear();
-          state.findRefs = [];
-          state.snapshot = null;
-        }
+        // Keep only the identity index for reuse, not two full AX pools.
+        if (!observation) state.snapshot = null;
         const includeFrames = !args.region && args.includeFrames !== false;
         let region;
         if (args.region) {
@@ -2467,7 +2461,8 @@ export class BrowserController {
         const items = await this.frameElements(tabId, frame, from - start, to - from, signal);
         return { items, contextId: state.frames.get(frame.id)?.contextId };
       }, signal);
-      if (state.revision !== revision || state.frameRevision !== frameRevision || (args.snapshotId && snapshot !== state.snapshot)) throw new Error('PAGE_CHANGED: take a fresh snapshot');
+      if (this.attached.get(tabId) !== state || state.refs !== previous || state.revision !== revision || state.frameRevision !== frameRevision || (args.snapshotId && snapshot !== state.snapshot)) throw new Error('PAGE_CHANGED: take a fresh snapshot');
+      const refs = observation ? null : args.snapshotId ? previous : new PageRefs();
       const entries = [];
       const mainEnd = Math.min(end, pool.length);
       const fullTree = !observation && snapshot.region === undefined && offset < mainEnd;
@@ -2478,7 +2473,7 @@ export class BrowserController {
         for (const row of pool) if (row.backendNodeId) candidates.count(row.role, row.name);
       }
       for (let index = offset; index < mainEnd; index += 1) {
-        entries.push(axEntry(state, pool[index], observation ? undefined : `${prefix}-${index}`, candidates, source));
+        entries.push(axEntry(state, pool[index], refs, candidates, source, previous));
       }
       for (const [position, row] of frameRows.entries()) {
         if (row.status === 'rejected' || !row.value.contextId) {
@@ -2492,16 +2487,20 @@ export class BrowserController {
             continue;
           }
           const index = start + item.index;
-          const ref = `${prefix}-${index}`;
-          const prior = state.refs.get(ref);
-          if (prior && (prior.id !== item.id || prior.contextId !== row.value.contextId)) throw new Error('PAGE_CHANGED: frame targets changed; take a fresh snapshot');
-          if (!prior) state.refs.set(ref, { frameId: frame.id, contextId: row.value.contextId, index: item.index, role: item.role, name: item.name, id: item.id, type: item.type });
-          entries.push({ ref, role: prior?.role ?? item.role, name: prior?.name ?? item.name, frame: true, frameUrl: clip(frame.url, 300) });
+          snapshot.frameRefs ??= new Map();
+          const prior = refs.get(snapshot.frameRefs.get(index));
+          if (prior && (prior.id !== item.id || prior.contextId !== row.value.contextId || prior.name !== item.name || prior.role !== item.role || prior.type !== item.type)) throw new Error('PAGE_CHANGED: frame targets changed; take a fresh snapshot');
+          const ref = refs.issue({ frameId: frame.id, contextId: row.value.contextId, index: item.index, role: item.role, name: item.name, id: item.id, type: item.type }, previous);
+          snapshot.frameRefs.set(index, ref);
+          entries.push({ ref, role: item.role, name: item.name, frame: true, frameUrl: clip(frame.url, 300) });
         }
       }
       if (observation) return { elements: entries };
       const truncated = total > offset + limit;
-      if (!args.snapshotId && truncated) state.snapshot = snapshot;
+      if (!args.snapshotId) {
+        state.refs = refs;
+        state.snapshot = truncated ? snapshot : null;
+      }
       const healed = state.healed ?? 0;
       state.healed = 0;
       return { ...page, dialog: state.dialog ?? null, challenge, elements: entries, truncated, ...(truncated ? { snapshotId: prefix, nextOffset: offset + limit } : {}), ...(snapshot.region ? { regionNote: `Only elements inside ${snapshot.region} are listed; subframes are skipped.` } : {}), ...(healed ? { healed } : {}), ...(skippedFrames ? { skippedFrames, skippedNote: `${skippedFrames} subframe(s) could not be read and are missing from this list; take another snapshot.` } : {}), ...(entries.some(entry => entry.frame) ? { frameNote: 'Elements marked frame=true come from a same-site subframe. Every frame ref is clicked and selected through page JavaScript inside that frame, and filled through browser input, so the frame must stay on screen; cross-site and sandboxed iframes are not listed at all.' } : {}) };
@@ -2509,7 +2508,7 @@ export class BrowserController {
     if (action === 'find') {
       if (!args.name && !args.role) throw new Error('FIND_QUERY: give name or role');
       const state = this.attached.get(tabId);
-      const revision = state.revision;
+      const { revision, frameRevision, refs } = state;
       const { nodes } = await cdp('Accessibility.getFullAXTree');
       if (state.revision !== revision) throw new Error('PAGE_CHANGED: take a fresh snapshot');
       const name = args.name?.toLowerCase();
@@ -2531,17 +2530,11 @@ export class BrowserController {
         }
         candidates.count(node.role?.value, node.name?.value);
       }
-      // Find adds refs without clearing the map, so a long session must not grow it forever.
-      state.findRefs ??= [];
-      for (const ref of state.findRefs.splice(0, Math.max(0, state.findRefs.length + hits.length - 5000))) state.refs.delete(ref);
-      const prefix = crypto.randomUUID().slice(0, 8);
-      const elements = hits.map((record, index) => {
-        const ref = `${prefix}-${index}`;
-        state.findRefs.push(ref);
-        return axEntry(state, record, ref, candidates);
-      });
       const tab = await bounded(this.api.tabs.get(tabId), signal, 'tabs.get');
-      if (state.revision !== revision) throw new Error('PAGE_CHANGED: take a fresh snapshot');
+      if (this.attached.get(tabId) !== state || state.refs !== refs || state.frameRevision !== frameRevision || state.revision !== revision) throw new Error('PAGE_CHANGED: take a fresh snapshot');
+      const changes = refs.changes;
+      const elements = hits.map(record => axEntry(state, record, refs, candidates, undefined, undefined, true));
+      if (refs.changes !== changes) state.snapshot = null;
       return { tabId, url: clip(tab.url, 4096), title: clip(tab.title, 300), matched, elements, truncated: matched > max };
     }
     if (action === 'batch') return this.batch(tabId, args, signal, options);
