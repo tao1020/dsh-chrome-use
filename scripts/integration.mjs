@@ -450,6 +450,19 @@ try {
     'paste focus/dispatch regression: ' + JSON.stringify(pasteProbe));
   console.log(`integration: synthetic paste, stolen focus sent zero keys; one unconfirmed paste, ${pasteProbe.reads} reads in ${pasteProbe.ms}ms`);
   check(await pageEval(`(() => { const n = document.getElementById('paste-probe'); return n.selectionStart === 0 && n.selectionEnd === n.value.length; })()`), 'paste did not select the field');
+  await pageEval(`(() => {
+    const n = document.getElementById('paste-probe');
+    n.setAttribute('aria-label', 'echo different sample');
+    console.log('echo different sample');
+    return true;
+  })()`);
+  const echoSnapshot = await action('snapshot', { tabId });
+  const echoScrape = await action('scrape', { tabId, fields: ['label: #paste-probe@aria-label'] });
+  const echoLogs = await action('logs', { tabId });
+  for (const output of [echoSnapshot, echoScrape, echoLogs]) {
+    const rendered = JSON.stringify(output);
+    check(rendered.includes('echo ••••') && !rendered.includes('different sample'), 'unconfirmed synthetic input echoed in a page read');
+  }
   await pageEval(`document.getElementById('paste-probe').remove(); document.getElementById('focus-thief').remove()`);
   await pageEval(`(() => {
     const table = document.createElement('table');

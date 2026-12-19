@@ -1,4 +1,5 @@
 import { BrowserController, bounded } from './controller.js';
+import { responsePrefix } from './private-echo.js';
 import { createIdleTabs, IDLE_ALARM, IDLE_CHECK_MINUTES, IDLE_CLOSE_SECONDS, MAX_IDLE_CLOSE_SECONDS, IDLE_SETTING, IDLE_TIMEOUT_SETTING } from './idle-tabs.js';
 import { TabLeases } from './leases.js';
 import { Reconnects } from './reconnect.js';
@@ -868,7 +869,8 @@ async function settleFailedLease(client, tabId, action, canceled = false) {
 async function tabBrief(tabId) {
   try {
     const tab = await chrome.tabs.get(tabId);
-    return { tabId, title: String(tab.title ?? '').slice(0, 300), url: String(tab.url ?? '').slice(0, 2000) };
+    const state = controller.attached.get(tabId);
+    return { tabId, title: responsePrefix(state, String(tab.title ?? ''), 300), url: responsePrefix(state, String(tab.url ?? ''), 2000) };
   } catch {
     return { tabId };
   }
@@ -1298,7 +1300,8 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       version: chrome.runtime.getManifest().version,
       error: lastError,
       idle: await idleSummary(),
-      tabs: (await chrome.tabs.query({})).filter(tab => controller.attached.has(tab.id)).map(tab => ({ id: tab.id, title: tab.title, attached: true })),
+      tabs: (await chrome.tabs.query({})).filter(tab => controller.attached.has(tab.id)).map(tab => ({ id: tab.id,
+        title: responsePrefix(controller.attached.get(tab.id), String(tab.title ?? ''), 300), attached: true })),
     };
   })().then(result => respond({ ok: true, ...result }), error => respond({ ok: false, error: error.message }));
   return true;

@@ -3200,6 +3200,7 @@ test('subframe paste keeps status-like clipboard text private and refuses stolen
   const result = await paste();
   assert.equal(result.length, 7);
   assert.doesNotMatch(JSON.stringify(result), /MISSING/);
+  assert.equal(controller.secretMask(7)?.('MISSING'), '••••');
   stolen = true;
   await assert.rejects(paste(), /STALE_ELEMENT/);
   assert.equal(writes, 1);
@@ -3344,6 +3345,74 @@ test('chrome_paste is a tool with tabId and ref, and rejects the fill-only text 
   assert.deepEqual(Object.keys(tool.parameters.properties), ['tabId', 'ref', 'observe']);
   validateArgs('chrome_paste', { tabId: 7, ref: 't1-e1' });
   assert.throws(() => validateArgs('chrome_paste', { tabId: 7, ref: 't1-e1', text: 'secret' }), /text/);
+});
+
+test('privacy window covers clipboard echoes without changing references or response IDs', async () => {
+  const { controller } = pasteFixture(() => 'private-probe');
+  await controller.execute('claim', { tabId: 7 });
+  const state = controller.attached.get(7);
+  const snap = await controller.execute('snapshot', { tabId: 7, maxElements: 1, baselineId: 'new' });
+  assert.ok(state.snapshot);
+  const ref = snap.elements[0].ref;
+  await withClipboard('private-probe', () => controller.execute('paste', { tabId: 7, ref }));
+  assert.ok(!state.snapshot && !state.axBaseline && state.refs.has(ref));
+  const secret = 'private-probe';
+  const result = controller.redactResult(7, 'batch', { results: [{ action: 'click', ref: secret,
+    expectation: { requestId: secret, url: '/' + secret, body: secret, before: secret, after: secret } }] });
+  assert.equal(result.results[0].ref, secret);
+  const { requestId, ...echo } = result.results[0].expectation;
+  assert.equal(requestId, secret);
+  assert.doesNotMatch(JSON.stringify(echo), /private-probe/);
+  controller.perform = async () => { throw new Error('WAIT_TIMEOUT: ' + secret); };
+  await assert.rejects(controller.execute('wait', { tabId: 7, text: 'x' }), e => !e.message.includes(secret) && e.failure.code === 'WAIT_TIMEOUT');
+});
+
+test('private response, headers, tab titles and dialogs are masked per attachment', async () => {
+  const secret = 'sample-private';
+  const { controller, api, listeners } = fixture({ 'Network.getResponseBody': () => ({ body: 'x'.repeat(19997) + secret }) });
+  await controller.execute('claim', { tabId: 7 });
+  controller.rememberSecret(7, secret);
+  const url = 'https://example.org/' + secret;
+  api.tabs.query = async () => [7, 8].map(id => ({ id, title: secret, url }));
+  const { tabs } = await controller.execute('tabs', {});
+  assert.equal(tabs[0].title, '••••');
+  assert.equal(tabs[1].title, secret);
+  const pending = controller.execute('wait_response', { tabId: 7, status: 200, includeBody: true, timeoutMs: 1000 });
+  await new Promise(resolve => setImmediate(resolve));
+  const emit = (event, params) => listeners.event({ tabId: 7 }, event, { requestId: 'r1', ...params });
+  emit('Network.requestWillBeSent', { request: { url, method: 'GET', headers: { 'x-label': secret } } });
+  emit('Network.responseReceived', { response: { url, status: 200, mimeType: 'text/plain', headers: { 'x-label': secret } } });
+  emit('Network.loadingFinished');
+  const response = await pending;
+  assert.equal(response.text, 'x'.repeat(19997));
+  assert.equal(response.requestId, 'r1');
+  assert.ok(!response.url.includes(secret));
+  emit('Page.javascriptDialogOpening', { type: 'prompt', message: secret, defaultPrompt: secret });
+  const { requests, logs, dialog } = controller.attached.get(7);
+  assert.doesNotMatch(JSON.stringify({ requests, logs, dialog }), /sample-private/);
+  assert.equal(dialog.message, '••••');
+});
+
+test('worker refuses oversized clipboard before input', async () => {
+  const { controller, calls } = pasteFixture(() => '');
+  await controller.execute('claim', { tabId: 7 });
+  const ref = (await controller.execute('snapshot', { tabId: 7 })).elements[1].ref;
+  await assert.rejects(withClipboard('x'.repeat(65537), () => controller.execute('paste', { tabId: 7, ref })), /CLIPBOARD_TOO_LARGE/);
+  assert.ok(!calls.some(([m]) => m.startsWith('Input.')));
+});
+
+test('private values deduplicate, prefer long matches, reject overflow and clear on detach', async () => {
+  const { controller } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const state = controller.attached.get(7);
+  for (const text of ['echo', 'echo', 'echo-long', '42']) controller.rememberSecret(7, text);
+  assert.equal(controller.secretMask(7)('echo-long 42'), '•••• ••');
+  assert.equal(state.secrets.length, 3);
+  for (let i = 0; i < 13; i++) controller.rememberSecret(7, 'sample-' + i);
+  assert.throws(() => controller.rememberSecret(7, 'new-value'), /PRIVATE_INPUT_LIMIT/);
+  assert.equal(controller.secretMask(7)('echo'), '••••');
+  await controller.execute('release', { tabId: 7 });
+  assert.ok(!state.secrets && !state.secretTimer);
 });
 
 test('a cached page stays masked after expiry without changing the re-binding label', async () => {

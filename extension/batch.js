@@ -1,6 +1,7 @@
 import { failureFromError, INPUT_ACTIONS, needsInputLock } from './failures.js';
 import { planBudget } from './plan-budget.js';
 import { resumeClick } from './verified-resume.js';
+import { maskOutput, secretMask } from './private-echo.js';
 
 // Steps arrive prevalidated by the shared wire contract. Never carry a lock
 // across steps: a wait must not block input in other tabs.
@@ -90,7 +91,7 @@ export async function runBatch(driver, { tabId, steps, stopOnNav = true, plan = 
         return action === 'click' && input.expect ? driver.clickWithExpectation(input, signal, nested) : driver.perform(action, input, signal, nested);
       };
       const result = options.withInput && needsInputLock(action, args) ? await options.withInput(run) : await run();
-      const row = { action, ...result };
+      const row = { action, ...maskOutput(result, secretMask(state)) };
       if (limits?.exceeds(row)) {
         return { tabId, completed: false, stopped: 'output-budget', stoppedAt: index, steps: index + 1,
           results: [], omitted: index + 1, retry: 'inspect', hint: 'Results omitted; inspect the page, do not replay.' };

@@ -68,6 +68,8 @@ const HINTS = {
   FRAME_UNSUPPORTED: { retry: 'inspect', hint: 'Cross-origin frames are not supported; ask the user to open that content in its own tab.' },
   PAGE_HIDDEN: { retry: 'user', hint: 'Chrome could not make the target visible for trusted input. Ask the user to restore the Chrome window.' },
   NOT_TEXT_INPUT: { retry: 'fix-page', hint: 'Use chrome_click or chrome_select for this control instead of chrome_fill.' },
+  CLIPBOARD_TOO_LARGE: { retry: 'user', hint: 'Clipboard exceeds the private input limit. No text was sent.' },
+  PRIVATE_INPUT_LIMIT: { retry: 'user', hint: 'Private input storage is full. Inspect prior steps; do not replay a batch.' },
   CLIPBOARD_EMPTY: { retry: 'user', hint: 'The system clipboard has no text. Ask the user to copy the value, or copy it yourself where allowed, then retry.' },
   CLIPBOARD_READ_FAILED: { retry: 'user', hint: 'Chrome refused to read the clipboard. The extension needs the clipboardRead permission and a reachable offscreen document; ask the user to reload the extension.' },
   CLIPBOARD_PASTE_REJECTED: { retry: 'inspect', hint: 'Inspect the page. Do not replay an unconfirmed paste.' },

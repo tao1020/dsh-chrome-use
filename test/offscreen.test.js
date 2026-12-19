@@ -60,6 +60,19 @@ test('text is not copied when the clipboard API is unavailable and the command r
   await assert.rejects(writeClipboard('x', { document }), /CLIPBOARD_WRITE_FAILED/);
 });
 
+test('oversized clipboard reads stop before messaging without retrying the alternate source', async () => {
+  const { document, fields } = fakeDocument();
+  const text = 'x'.repeat(65536);
+  const read = value => readClipboard({ navigator: { clipboard: { readText: async () => value } }, document });
+  assert.equal(await read(text), text);
+  await assert.rejects(read(text + 'a'), /CLIPBOARD_TOO_LARGE/);
+  assert.equal(fields.length, 0);
+  document.execCommand = () => { fields.at(-1).value = text + 'a'; return true; };
+  await assert.rejects(readClipboard({ navigator: {}, document }), /CLIPBOARD_TOO_LARGE/);
+  assert.equal(fields[0].value, '');
+  assert.equal(fields[0].removed, true);
+});
+
 test('readClipboard prefers the async Clipboard API', async () => {
   const { document } = fakeDocument();
   const navigator = { clipboard: { async readText() { return '从剪贴板来的文本'; } } };

@@ -56,6 +56,7 @@ export async function pasteOnce(driver, tabId, ref, signal, readText = readClipb
     check();
     if (selected.result?.value === 'NOT_EDITABLE') throw new Error('NOT_TEXT_INPUT: select an editable text field');
     if (selected.exceptionDetails || selected.result?.value !== true) throw new Error('STALE_ELEMENT: paste target lost focus or selection');
+    driver.rememberSecret(tabId, text);
     const shortcut = { key: 'v', code: 'KeyV', windowsVirtualKeyCode: 86, nativeVirtualKeyCode: 86, modifiers: os === 'mac' ? 4 : 2 };
     sent = null;
     await command('Input.dispatchKeyEvent', { ...shortcut, type: 'keyDown', commands: ['paste'] }, signal);

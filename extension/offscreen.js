@@ -1,4 +1,4 @@
-import { CLIPBOARD_MESSAGE, CLIPBOARD_READ_MESSAGE } from './tab-reference.js';
+import { boundedClipboard, CLIPBOARD_MESSAGE, CLIPBOARD_READ_MESSAGE } from './tab-reference.js';
 
 // Exported with an injectable context so the clipboard fallback can be tested
 // without a real browser. The offscreen page calls it with its own globals.
@@ -39,9 +39,9 @@ export async function readClipboard(context = globalThis) {
   // reject even with clipboardRead granted. The classic paste command is what
   // Chrome allows extension pages to use instead.
   if (navigator?.clipboard?.readText) {
-    try {
-      return String(await navigator.clipboard.readText());
-    } catch {}
+    let value;
+    try { value = await navigator.clipboard.readText(); } catch { /* Unfocused document: use the fallback below. */ }
+    if (value !== undefined) return boundedClipboard(value);
   }
   const field = document.createElement('textarea');
   field.value = '';
@@ -58,10 +58,11 @@ export async function readClipboard(context = globalThis) {
     pasted = document.execCommand('paste');
     text = field.value;
   } finally {
+    field.value = '';
     field.remove();
   }
   if (!pasted) throw new Error('CLIPBOARD_READ_FAILED: Chrome rejected the paste command; the clipboardRead permission is required');
-  return text;
+  return boundedClipboard(text);
 }
 
 // The service worker only runs this module in the offscreen document, but the
@@ -74,7 +75,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
     if (message?.type === CLIPBOARD_READ_MESSAGE) {
       readClipboard().then(
         text => respond({ ok: true, text }),
-        error => respond({ ok: false, error: String(error?.message ?? error) }),
+        error => respond({ ok: false, error: String(error?.message).startsWith('CLIPBOARD_TOO_LARGE:') ? 'CLIPBOARD_TOO_LARGE: rejected' : 'CLIPBOARD_READ_FAILED' }),
       );
       return true;
     }
