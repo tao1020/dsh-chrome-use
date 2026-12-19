@@ -3180,6 +3180,11 @@ const PASTE_VALUE_FN = 'isContentEditable ? this.innerText';
 // The paste shortcut follows the platform: macOS uses meta, the others ctrl.
 const pasteFixture = (readValue, extra = {}, os = 'mac') => {
   const built = fixture({
+    'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main' } } }),
+    'Page.createIsolatedWorld': () => {
+      built.listeners.event({ tabId: 7 }, 'Runtime.executionContextCreated', { context: { id: 42, uniqueId: 'paste-world', name: 'dsh-chrome-use-wait', auxData: { type: 'isolated', frameId: 'main' } } });
+      return { executionContextId: 42 };
+    },
     'Runtime.callFunctionOn': params => {
       if (params.functionDeclaration.includes('getBoundingClientRect')) return { result: { value: { x: 20, y: 30, tag: 'INPUT', type: 'password' } } };
       if (params.functionDeclaration.includes(PASTE_VALUE_FN)) return { result: { value: readValue() } };
@@ -3193,7 +3198,13 @@ const pasteFixture = (readValue, extra = {}, os = 'mac') => {
 };
 
 test('chrome_paste pastes from the clipboard and returns only the length', async () => {
-  const { controller, calls } = pasteFixture(() => 'tok-secret-123');
+  let field = '';
+  const { controller, calls } = pasteFixture(() => field, {
+    'Input.dispatchKeyEvent': params => {
+      if (params.type === 'keyDown' && params.commands?.[0] === 'paste') field = 'tok-secret-123';
+      return {};
+    },
+  });
   await controller.execute('claim', { tabId: 7 });
   const snapshot = await controller.execute('snapshot', { tabId: 7 });
   const result = await withClipboard('tok-secret-123', () => controller.execute('paste', { tabId: 7, ref: snapshot.elements[1].ref }));
@@ -3205,17 +3216,75 @@ test('chrome_paste pastes from the clipboard and returns only the length', async
   const pasteKey = calls.find(([name, params]) => name === 'Input.dispatchKeyEvent' && params.commands?.includes('paste'));
   assert.ok(pasteKey, 'a real paste shortcut is dispatched');
   assert.equal(pasteKey[1].modifiers, 4, 'macOS pastes with meta, everything else with ctrl');
-  assert.ok(!calls.some(([name]) => name === 'Input.insertText'), 'the direct insertion path is the fallback only');
+  assert.deepEqual(calls.filter(([m]) => m === 'Input.dispatchKeyEvent').map(([, p]) => [p.type, p.key, p.commands]),
+    [['keyDown', 'v', ['paste']], ['keyUp', 'v', undefined]]);
+  assert.ok(!calls.some(([name]) => name === 'Input.insertText' || name === 'Input.dispatchMouseEvent'));
 });
 
-test('chrome_paste falls back to browser insertion when the page ignores the paste', async () => {
-  const { controller, calls } = pasteFixture(() => (calls.some(([name]) => name === 'Input.insertText') ? 'tok-secret-123' : ''));
+test('chrome_paste never inserts again after an unconfirmed paste', async () => {
+  const { controller, calls } = pasteFixture(() => '');
   await controller.execute('claim', { tabId: 7 });
   const snapshot = await controller.execute('snapshot', { tabId: 7 });
-  const result = await withClipboard('tok-secret-123', () => controller.execute('paste', { tabId: 7, ref: snapshot.elements[1].ref }));
-  assert.equal(result.inputMode, 'insertText');
-  assert.equal(result.length, 14);
-  assert.ok(!JSON.stringify(result).includes('tok-secret'));
+  await assert.rejects(withClipboard('tok-secret-123', () => controller.execute('paste', { tabId: 7, ref: snapshot.elements[1].ref })), error => {
+    assert.equal(error.failure.actionSent, true);
+    assert.equal(error.failure.retry, 'inspect');
+    assert.doesNotMatch(JSON.stringify(error.failure), /tok-secret/);
+    return true;
+  });
+  assert.equal(calls.filter(([name, p]) => name === 'Input.dispatchKeyEvent' && p.commands).length, 1);
+  assert.ok(!calls.some(([name]) => name === 'Input.insertText'));
+});
+
+test('chrome_paste stops before key dispatch on stolen focus', async () => {
+  const { controller, calls } = pasteFixture(() => '', {
+    'Runtime.callFunctionOn': ({ functionDeclaration }) => ({ result: { value: functionDeclaration.includes('selectNodeContents') ? false : { tag: 'INPUT', type: 'password' } } }),
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const { elements } = await controller.execute('snapshot', { tabId: 7 });
+  await assert.rejects(withClipboard('tok-secret-123', () => controller.execute('paste', { tabId: 7, ref: elements[1].ref })), /STALE_ELEMENT/);
+  assert.ok(!calls.some(([name]) => name.startsWith('Input.')));
+});
+
+test('chrome_paste reports an unknown dispatch without retry or spilling a transport error', async () => {
+  const { controller, calls } = pasteFixture(() => '', {
+    'Input.dispatchKeyEvent': () => { throw new Error('lost reply tok-secret-123'); },
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const { elements } = await controller.execute('snapshot', { tabId: 7 });
+  await assert.rejects(withClipboard('tok-secret-123', () => controller.execute('paste', { tabId: 7, ref: elements[1].ref })), error => {
+    assert.equal(error.failure.actionSent, null);
+    assert.equal(error.failure.retry, 'inspect');
+    assert.doesNotMatch(error.message + JSON.stringify(error.failure), /tok-secret/);
+    return true;
+  });
+  assert.equal(calls.filter(([name, p]) => name === 'Input.dispatchKeyEvent' && p.commands).length, 1);
+  assert.ok(!calls.some(([name]) => name === 'Input.insertText'));
+});
+
+test('paste never attaches a page diff that could echo the clipboard', async () => {
+  const { controller } = pasteFixture(() => 'private-sample');
+  await controller.execute('claim', { tabId: 7 });
+  const { elements } = await controller.execute('snapshot', { tabId: 7 });
+  let reads = 0;
+  controller.observeDiff = async () => { reads++; return { text: 'private-sample' }; };
+  const result = await withClipboard('private-sample', () => controller.execute('paste', { tabId: 7, ref: elements[1].ref, observe: 'diff' }));
+  assert.equal(reads, 0);
+  assert.equal(result.observed.obs, 'unavailable');
+  assert.doesNotMatch(JSON.stringify(result), /private-sample/);
+});
+
+test('unconfirmed batch paste stops before the following Enter key', async () => {
+  const { controller, calls } = pasteFixture(() => 'truncated');
+  await controller.execute('claim', { tabId: 7 });
+  const { elements } = await controller.execute('snapshot', { tabId: 7 });
+  const steps = [{ action: 'paste', args: { ref: elements[1].ref } }, { action: 'key', args: { key: 'Enter' } }];
+  await assert.rejects(withClipboard('truncated-value', () => controller.execute('batch', { tabId: 7, steps })), error => {
+    assert.equal(error.failure.retry, 'inspect');
+    assert.equal(error.failure.actionSent, true);
+    assert.doesNotMatch(error.message, /truncated-value/);
+    return true;
+  });
+  assert.deepEqual(calls.filter(([m]) => m.startsWith('Input.')).map(([, p]) => p.key), ['v', 'v']);
 });
 
 test('chrome_paste refuses an empty clipboard instead of clearing the field', async () => {

@@ -16,6 +16,7 @@ export const PLAN_BUDGET = 'plan-budget-v1';
 export const VERIFIED_RESUME = 'verified-resume-v1';
 export const CONTENT_PAGES = 'content-pages-v1';
 export const VISUAL_PREVIEW = 'visual-preview-v1';
+export const PASTE_ONCE = 'paste-once-v1';
 // The extension honours a handoff command's own deadline <PRIVYX_PERSON_533EC90E570AC78E> its timeoutSec
 // instead of the generic command deadline; older extensions cut handoff off at DEADLINE_MS.
 export const HANDOFF_WAIT = 'handoff-wait';
@@ -23,7 +24,7 @@ export const HANDOFF_WAIT = 'handoff-wait';
 // capabilities it knows about and names the ones this extension does not offer,
 // so an older build explains itself instead of failing mysteriously.
 export const CAPABILITIES = [
-  CONTENT_PAGES, VISUAL_PREVIEW,
+  CONTENT_PAGES, VISUAL_PREVIEW, PASTE_ONCE,
   PARALLEL_TABS, 'snapshot-region', 'ref-healing', 'network-filters', 'network-mock', 'storage-inspection',
   'subframe-access', 'capability-report', 'background-click', 'fill-many', 'click-expectation',
   'snapshot-cursor', 'command-timings', 'clipboard-paste', 'observe-diff', 'action-batch',
@@ -140,7 +141,7 @@ export const TOOLS = [
   tool('select', 'Choose an option in a native <select> element by option value or visible label. For custom dropdowns, use chrome_click instead.', { tabId, ref, value: { type: 'string', maxLength: 1000, description: 'Option value or visible label.' }, observe }, ['tabId', 'ref', 'value']),
   tool('upload', 'Put local files into a file input, either by element ref or by consuming a file chooser intercepted with chrome_click chooser=true. Pass path for one file or paths for several. Use chooser=true when the page creates input[type=file] without attaching it to the DOM: click the upload control with chrome_click chooser=true first, then call this with chooser=true. cancel=true dismisses a pending chooser. Only upload files the user explicitly named; the host checks that every path is an existing regular file under the home or temporary directory and rejects hidden paths.', { tabId, ref, path: { type: 'string', maxLength: 4096, description: 'Absolute path to one existing file under the home directory or temporary directory.' }, paths: { type: 'array', items: { type: 'string', maxLength: 4096 }, minItems: 1, maxItems: 20, description: 'Absolute paths for multiple files.' }, chooser: { type: 'boolean', description: 'Consume the file chooser intercepted by chrome_click chooser=true instead of targeting a ref. Works for inputs that are not in the DOM.' }, cancel: { type: 'boolean', description: 'With chooser=true, dismiss the pending chooser without choosing files.' }, timeoutMs: { type: 'integer', minimum: 100, maximum: 12000, description: 'How long to wait for an intercepted chooser; default 3000 ms.' } }, ['tabId']),
   tool('fill', 'Replace the content of a text input, textarea or contenteditable element using browser input. This may trigger website side effects. Does not submit automatically.', { tabId, ref, text: text(), observe }, ['tabId', 'ref', 'text']),
-  tool('paste', 'Paste the system clipboard into a text input, textarea or contenteditable element and report only how many characters went in. Use it when a value must not appear in this conversation: passwords, API tokens, session keys. Select-all runs before the paste, so it replaces the field\'s content. The clipboard text is read by the extension and never returned; the tool result carries the character count, not the value. Requires the clipboardRead permission, and Chrome must be able to show the tab (PAGE_HIDDEN otherwise). This may trigger website side effects. Does not submit automatically.', { tabId, ref, observe }, ['tabId', 'ref']),
+  tool('paste', 'Replace a focused text field or contenteditable with the system clipboard. Requires clipboardRead and a visible tab. The result reports length, not text. May trigger site effects. Never replay an unconfirmed paste. Avoid follow-up reads that could expose the value.', { tabId, ref, observe: { ...observe, description: 'Legacy option. No page diff is returned after paste for privacy.' } }, ['tabId', 'ref']),
   tool('fill_many', 'Fill up to 20 fields from a snapshot in one call without submitting. Use mode=independent to batch independent main-frame text fields without focusing or typing. The batch uses DOM input events and returns each field’s status without its value. If a field requires typing, the batch switches to ordered browser input before writing anything. Use mode=ordered for linked fields, dynamic forms, or editors that require keyboard events. Inspect partial results before retrying.', {
     tabId, mode: { type: 'string', enum: ['independent', 'ordered'], description: 'Defaults to ordered. Choose independent for unrelated native text fields.' },
     fields: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'object', properties: { ref, text: text() }, required: ['ref', 'text'], additionalProperties: false } },

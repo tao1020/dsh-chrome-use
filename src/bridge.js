@@ -3,7 +3,7 @@ import { randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto
 import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
-import { PORT, MAX_MESSAGE, DEADLINE_MS, PARALLEL_TABS, HANDOFF_WAIT, MESSAGE_UNREAD_MAX, CAPABILITIES, READY_ACK, AX_DELTA, BATCH_PREFLIGHT, LOCAL_PLAN, PLAN_BUDGET, VERIFIED_RESUME, CONTENT_PAGES, VISUAL_PREVIEW } from '../extension/protocol.js';
+import { PORT, MAX_MESSAGE, DEADLINE_MS, PARALLEL_TABS, HANDOFF_WAIT, MESSAGE_UNREAD_MAX, CAPABILITIES, READY_ACK, AX_DELTA, BATCH_PREFLIGHT, LOCAL_PLAN, PLAN_BUDGET, VERIFIED_RESUME, CONTENT_PAGES, VISUAL_PREVIEW, PASTE_ONCE } from '../extension/protocol.js';
 import { classifyPairingCode, generatePairingCode, normalizePairingCode } from '../extension/pairing-code.js';
 import { portStateDir, preferencePath, readPreferredPort, writePreferredPort } from './port-selector.js';
 import { DEFAULT_HOST, normalizeServerHost } from '../extension/host.js';
@@ -506,6 +506,9 @@ export class Bridge {
       // A queued claim may resume after another legacy command started.
       if (!parallel && this.pending.size) throw new Error('BROWSER_BUSY: another command is running; wait for its result');
       if (this.pending.size >= MAX_PENDING) throw new Error('BROWSER_BUSY: connection command limit reached; nothing was sent');
+      if ((action === 'paste' || (action === 'batch' && args.steps.some(step => step.action === 'paste'))) && !peer.features?.includes(PASTE_ONCE)) {
+        throw new Error('ACTION_NOT_ALLOWED: upgrade the extension for single-dispatch paste; no steps sent');
+      }
       if (action === 'screenshot' && args.preview && !peer.features?.includes(VISUAL_PREVIEW)) {
         throw new Error('ACTION_NOT_ALLOWED: extension does not support visual preview; no capture sent');
       }

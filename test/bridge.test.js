@@ -71,6 +71,23 @@ for (const supported of [false, true]) {
   });
 }
 
+test('paste and its entire batch require a single-dispatch worker', async t => {
+  for (const supported of [false, true]) {
+    const bridge = await fixture(t);
+    const features = ['clipboard-paste', ...(supported ? ['paste-once-v1'] : [])];
+    const { ws } = await socket(bridge, { type: 'pair', code: bridge.pair().code, features });
+    const { sent } = hold(ws, () => false);
+    await bridge.call('claim', { tabId: 7 }, 'a');
+    const steps = [{ action: 'key', args: { key: 'Tab' } }, { action: 'paste', args: { ref: 'r' } }];
+    for (const [action, args] of [['paste', { ref: 'r' }], ['batch', { steps }]]) {
+      const call = bridge.call(action, { tabId: 7, ...args }, 'a');
+      if (supported) await call;
+      else await assert.rejects(call, /ACTION_NOT_ALLOWED: upgrade.*no steps sent/);
+    }
+    assert.deepEqual(sent.map(item => item.action), supported ? ['claim', 'paste', 'batch'] : ['claim']);
+  }
+});
+
 test('legacy workers never receive a preview request as a full-resolution capture', async t => {
   const bridge = await fixture(t);
   const { ws } = await pair(bridge);

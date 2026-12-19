@@ -413,6 +413,44 @@ try {
     return Boolean(ids[0] && ids[0] === ids[1] && !state.domObserver);
   })()`);
   check(agentProbe && await pageEval(`typeof globalThis.__dshChromeDomChanged === 'undefined'`), 'DOM agent was not isolated or reusable');
+  // Never touch the OS clipboard. Real AX resolution and isolated focus,
+  // synthetic clipboard source and an input sink that cannot send a key.
+  await pageEval(`(() => {
+    const field = document.createElement('input'), other = document.createElement('input');
+    field.id = 'paste-probe'; other.id = 'focus-thief';
+    field.setAttribute('aria-label', 'Focus probe');
+    field.value = 'selected sample';
+    field.addEventListener('focus', () => other.focus(), { once: true });
+    document.body.prepend(field, other);
+    return true;
+  })()`);
+  const probeRef = (await action('find', { tabId, role: 'textbox', name: 'Focus probe' })).elements[0]?.ref;
+  check(probeRef, 'missing paste focus probe');
+  const pasteProbe = await driverEval(`(async () => {
+    const { pasteOnce } = await import('./paste-once.js');
+    const driver = globalThis.__dshIntegration;
+    const sink = Object.create(driver);
+    const events = [];
+    let reads = 0;
+    sink.command = (id, method, params, signal) => {
+      if (method === 'Runtime.callFunctionOn' && params.objectId) reads++;
+      if (!method.startsWith('Input.')) return driver.command(id, method, params, signal);
+      events.push(params.commands?.[0] ?? params.type ?? method);
+      return Promise.resolve({});
+    };
+    const run = () => pasteOnce(sink, ${tabId}, ${JSON.stringify(probeRef)}, AbortSignal.timeout(5000), async () => 'different sample');
+    const stolen = await run().then(() => false, e => e.message.startsWith('STALE_ELEMENT'));
+    const before = events.length;
+    const start = performance.now();
+    const failure = await run().then(() => null, e => e.failure);
+    const rejected = failure?.code === 'CLIPBOARD_PASTE_REJECTED' && failure.actionSent === true && failure.retry === 'inspect';
+    return { stolen, before, rejected, events, reads, code: failure?.code, ms: Math.round(performance.now() - start) };
+  })()`);
+  check(pasteProbe.stolen && !pasteProbe.before && pasteProbe.rejected && pasteProbe.reads > 0 && pasteProbe.reads <= 12 && pasteProbe.events.join() === 'paste,keyUp',
+    'paste focus/dispatch regression: ' + JSON.stringify(pasteProbe));
+  console.log(`integration: synthetic paste, stolen focus sent zero keys; one unconfirmed paste, ${pasteProbe.reads} reads in ${pasteProbe.ms}ms`);
+  check(await pageEval(`(() => { const n = document.getElementById('paste-probe'); return n.selectionStart === 0 && n.selectionEnd === n.value.length; })()`), 'paste did not select the field');
+  await pageEval(`document.getElementById('paste-probe').remove(); document.getElementById('focus-thief').remove()`);
   await pageEval(`(() => {
     const table = document.createElement('table');
     table.id = 'content-probe';
