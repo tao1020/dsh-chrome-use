@@ -459,7 +459,17 @@ try {
     }
     throw new Error('the inner frame did not load');
   })()`);
+  await pageEval(`(() => {
+    const doc = document.querySelector('#inner').contentDocument;
+    doc.body.insertAdjacentHTML('beforeend', '<button id="one">Twin</button><button id="two">Twin</button><input type="password" aria-label="Fixture password" value="frame-test-sentinel">');
+    doc.body.dataset.clicks = '0';
+    for (const button of doc.querySelectorAll('#one,#two')) button.onclick = () => doc.body.dataset.clicks++;
+    return true;
+  })()`);
   const framedSnapshot = await action('snapshot', { tabId, maxElements: 400 });
+  check(!JSON.stringify(framedSnapshot).includes('frame-test-sentinel'), 'subframe snapshot exposed an input value');
+  const twins = framedSnapshot.elements.filter(item => item.frame && item.name === 'Twin' && item.ref);
+  check(twins.length === 2, 'missing duplicate-label controls in subframe');
   const framed = (framedSnapshot.elements ?? []).find(item => item.name === '普通输入框' && item.frame && item.ref);
   check(framed, 'the snapshot did not list the same-site subframe input');
   await action('fill', { tabId, ref: framed.ref, text: TEXT.frame });
@@ -481,6 +491,13 @@ try {
   check(frameControlled.rejected === '0',
     `the subframe controlled input reverted ${JSON.stringify(frameControlled.rejected)} non-browser input event(s)`);
 
+  await pageEval(`(() => {
+    const doc = document.querySelector('#inner').contentDocument;
+    doc.querySelector('#one').before(doc.querySelector('#two'));
+    return true;
+  })()`);
+  const stale = await action('click', { tabId, ref: twins[0].ref }).then(() => false, error => /STALE_ELEMENT/.test(error.message));
+  check(stale && await pageEval(`document.querySelector('#inner').contentDocument.body.dataset.clicks`) === '0', 'a reordered subframe button was not safely rejected');
   const before = await pageEval(`document.querySelector('#editors-result').textContent`);
   check(before === '结果：尚未提交', `the result element already changed before the click (${JSON.stringify(before)}), so the wait below would not prove anything`);
 

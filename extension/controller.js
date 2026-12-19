@@ -1,6 +1,8 @@
 // Interaction patterns (drag, hover, select, upload, wait, dialogs) are adapted
 // from dsh-chrome-bridge (MIT, Copyright (c) 2026 OrderG-X). See THIRD_PARTY_NOTICES.md.
 import { validateArgs } from './protocol.js';
+import { FRAME_COUNT, frameCollect, frameLookup } from './frame-targets.js';
+export { frameCollect };
 import { assertCurrentRef, originallyUnique, RebindCandidates } from './reference-safety.js';
 import { discardAttachment, navigationEvent, networkIdle, pauseNetwork, waitForTabEvent } from './tab-events.js';
 import { CHALLENGE_FN, DEEP_SELECTOR_HELPER, MARKDOWN_FN, TEXT_EXPRESSION } from './page-content.js';
@@ -320,21 +322,6 @@ export async function bounded(promise, signal, label, milliseconds = 7000) {
   }
 }
 
-// Cross-origin frames are driven through JavaScript inside their own world, so
-// elements are addressed by position in this exact list. Snapshot and the action
-// helpers must keep the list identical.
-const FRAME_SELECTOR = 'a[href],button,input,select,textarea,[role="button"],[role="link"],[role="checkbox"],[role="tab"],[contenteditable="true"]';
-export const frameCollect = (offset, limit) => `(() => {
-  const nodes = Array.from(document.querySelectorAll(${JSON.stringify(FRAME_SELECTOR)}));
-  return JSON.stringify(nodes.slice(${offset}, ${offset + limit}).map((node, position) => {
-    const index = ${offset} + position;
-    const tag = node.tagName.toLowerCase();
-    const text = (node.innerText || node.value || node.getAttribute('aria-label') || node.getAttribute('placeholder') || node.getAttribute('name') || '').trim().replace(/\\s+/g, ' ');
-    return { index, role: node.getAttribute('role') || ({ a: 'link', button: 'button', input: 'textbox', select: 'combobox', textarea: 'textbox' }[tag] || ''), name: text.slice(0, 120) };
-  }));
-})()`;
-const FRAME_COUNT = `document.querySelectorAll(${JSON.stringify(FRAME_SELECTOR)}).length`;
-
 // Actions that change the page, so the pause switch and the protected-site
 // confirmation must gate them. Read-only tools stay available while paused so
 // the model can still inspect what happened.
@@ -569,6 +556,7 @@ export class BrowserController {
     }
     if (method === 'Page.frameNavigated' && !params.frame.parentId || method === 'DOM.documentUpdated') {
       state.refs.clear();
+      state.frames.clear();
       state.findRefs = [];
       state.snapshot = null;
       state.revision++;
@@ -581,7 +569,9 @@ export class BrowserController {
     if (method === 'Page.frameNavigated' && params.frame.parentId || method === 'Page.frameDetached') {
       state.snapshot = null;
       state.frameRevision = (state.frameRevision ?? 0) + 1;
-      state.frames.delete(params.frame?.id ?? params.frameId);
+      const frameId = params.frame?.id ?? params.frameId;
+      state.frames.delete(frameId);
+      for (const [ref, saved] of state.refs) if (saved.frameId === frameId) state.refs.delete(ref);
     }
     let entry;
     if (method === 'Runtime.consoleAPICalled') entry = { kind: 'console', level: params.type, text: params.args.map(arg => clip(arg.value ?? arg.description)).join(' ').slice(0, 4000) };
@@ -715,7 +705,9 @@ export class BrowserController {
     if (!state) throw new Error('STALE_ELEMENT: the tab is no longer claimed');
     const cached = state.frames.get(frame.id);
     if (cached && cached.url === frame.url) return cached.contextId;
+    const { revision, frameRevision } = state;
     const { executionContextId } = await this.command(tabId, 'Page.createIsolatedWorld', { frameId: frame.id, worldName: 'dsh-chrome-use' }, signal);
+    if (this.attached.get(tabId) !== state || state.revision !== revision || state.frameRevision !== frameRevision) throw new Error('PAGE_CHANGED: frame changed while creating the isolated world');
     state.frames.set(frame.id, { url: frame.url, contextId: executionContextId });
     return executionContextId;
   }
@@ -770,19 +762,31 @@ export class BrowserController {
   }
 
   async frameAct(tabId, action, args, signal, options = {}) {
+    const attempt = { sent: false };
+    try {
+      return await this.runFrameAction(tabId, action, args, signal, options, attempt);
+    } catch (error) {
+      if (attempt.sent !== false) {
+        error.failure = { ...failureFromError(error, action), actionSent: attempt.sent, retry: 'inspect', hint: 'Check the frame before another action; input may have reached it.' };
+      }
+      throw error;
+    }
+  }
+
+  async runFrameAction(tabId, action, args, signal, options, attempt) {
     const state = this.attached.get(tabId);
     const saved = state?.refs.get(args.ref);
     if (!saved?.frameId) throw new Error('STALE_ELEMENT: take a fresh snapshot');
     // The clipboard path works in a same-site subframe through execCommand;
     // the frame cannot receive a trusted paste keystroke of its own.
-    if (action === 'paste') return this.framePaste(tabId, args, signal);
+    if (action === 'paste') return this.framePaste(tabId, args, signal, attempt);
     if (action === 'click' && (args.mode === 'trusted' || args.chooser)) {
       throw new Error('FRAME_UNSUPPORTED: trusted clicks and chooser interception are unavailable for this subframe');
     }
     if (action === 'click' && (args.button && args.button !== 'left' || (args.count ?? 1) !== 1)) {
       throw new Error('FRAME_UNSUPPORTED: a subframe is clicked through JavaScript, so only a single left click is available');
     }
-    const lookup = `document.querySelectorAll(${JSON.stringify(FRAME_SELECTOR)})[${saved.index}]`;
+    const lookup = frameLookup(saved);
     let expression;
     if (action === 'click') {
       expression = `(() => { const node = ${lookup}; if (!node) return 'MISSING'; node.click(); return 'OK'; })()`;
@@ -821,28 +825,11 @@ export class BrowserController {
     }
     let result;
     try {
-      const guard = `(() => {
-        const node = ${lookup};
-        if (!node) return 'MISSING';
-        const tag = node.tagName.toLowerCase();
-        const label = (node.innerText || node.value || node.getAttribute('aria-label') || node.getAttribute('placeholder') || node.getAttribute('name') || '').trim().replace(/\\s+/g, ' ').slice(0, 120);
-        const role = node.getAttribute('role') || ({ a: 'link', button: 'button', input: 'textbox', select: 'combobox', textarea: 'textbox' }[tag] || '');
-        return JSON.stringify({ label, role });
-      })()`;
-      const checked = await this.command(tabId, 'Runtime.evaluate', { expression: guard, contextId: saved.contextId, returnByValue: true }, signal);
-      if (checked?.result?.value === 'MISSING') throw new Error('STALE_ELEMENT: the frame element is gone; take a fresh snapshot');
-      let found = null;
-      try {
-        found = JSON.parse(String(checked?.result?.value ?? 'null'));
-      } catch {
-        found = null;
-      }
-      // Position and label alone are not enough: the same spot can become a
-      // different control. Compare the role the snapshot recorded too.
-      if (!found || found.label !== String(saved.name ?? '') || (saved.role && found.role !== saved.role)) {
-        throw new Error('STALE_ELEMENT: the frame element changed since the snapshot; take a fresh snapshot');
-      }
-      const dispatch = () => this.command(tabId, 'Runtime.evaluate', { expression, contextId: saved.contextId, returnByValue: true }, signal);
+      const dispatch = () => {
+        assertCurrentRef(this.attached, tabId, state, args.ref, saved);
+        if (action !== 'fill') attempt.sent = null;
+        return this.command(tabId, 'Runtime.evaluate', { expression, contextId: saved.contextId, returnByValue: true }, signal);
+      };
       if (action === 'click') {
         await options.beforeClick?.();
         const clicked = await this.dispatchWithDialog(state, dispatch, signal);
@@ -859,16 +846,19 @@ export class BrowserController {
       throw error;
     }
     const value = result?.result?.value;
+    if (['MISSING', 'NOT_EDITABLE', 'NOT_SELECT', 'OPTION_NOT_FOUND'].includes(value)) attempt.sent = false;
     if (value === 'MISSING') throw new Error('STALE_ELEMENT: the frame element is gone; take a fresh snapshot');
     if (value === 'NOT_EDITABLE') throw new Error('NOT_EDITABLE: this frame element cannot take text');
     if (value === 'NOT_SELECT') throw new Error('NOT_SELECT: use chrome_click for custom dropdowns');
     if (value === 'OPTION_NOT_FOUND') throw new Error(`OPTION_NOT_FOUND: ${args.value}`);
+    if (value !== 'OK' || result.exceptionDetails) throw new Error('FRAME_ACTION_FAILED: inspect the frame before retrying');
     if (action === 'fill') {
       const text = String(args.text ?? '');
       // Read and write through the world the snapshot recorded: that is the
       // world the guard above just verified, and a frame that navigates while
       // we fill breaks the context instead of silently reading another document.
       const frameEval = async expression => {
+        assertCurrentRef(this.attached, tabId, state, args.ref, saved);
         try {
           return (await this.command(tabId, 'Runtime.evaluate', { expression, contextId: saved.contextId, returnByValue: true }, signal))?.result?.value;
         } catch (error) {
@@ -888,6 +878,7 @@ export class BrowserController {
       try { before = raw ? JSON.parse(String(raw)) : null; } catch { before = null; }
       if (!before) throw new Error('STALE_ELEMENT: the frame element is gone; take a fresh snapshot');
       if (NATIVE_VALUE_INPUT.has(before.type)) {
+        attempt.sent = null;
         const after = await frameEval(`(() => {
           const node = ${lookup};
           if (!node) return null;
@@ -904,6 +895,9 @@ export class BrowserController {
       }
       // Typing only reaches a frame while the tab is really visible.
       await this.reveal(tabId, signal);
+      const focused = await frameEval(`(() => { const node = ${lookup}; return !!node && document.hasFocus() && document.activeElement === node; })()`);
+      assertCurrentRef(this.attached, tabId, state, args.ref, saved);
+      if (focused !== true) throw new Error('STALE_ELEMENT: the frame lost focus before typing');
       const readBack = `(() => {
         const node = ${lookup};
         if (!node || String(window.__dshFillToken) !== ${JSON.stringify(before.token)}) return null;
@@ -923,11 +917,16 @@ export class BrowserController {
       };
       if (!text) {
         const key = { key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 };
+        attempt.sent = null;
         await this.command(tabId, 'Input.dispatchKeyEvent', { ...key, type: 'keyDown' }, signal);
+        attempt.sent = true;
         await this.command(tabId, 'Input.dispatchKeyEvent', { ...key, type: 'keyUp' }, signal);
+        if (await readKept() !== '') throw new Error('INPUT_SYNTHETIC_REJECTED: the frame field did not clear');
         return { tabId, action, frame: true, completed: true, note: 'Cleared the same-site subframe element with a real Backspace; confirm the result before the next step.' };
       }
+      attempt.sent = null;
       await this.command(tabId, 'Input.insertText', { text }, signal);
+      attempt.sent = true;
       let kept;
       for (let attempt = 0; attempt < 12 && kept === undefined; attempt++) {
         if (changed(await readKept())) kept = 'typed';
@@ -935,7 +934,8 @@ export class BrowserController {
       }
       if (kept === undefined) {
         // Some editors only accept the paste path, which execCommand still takes.
-        await frameEval(`(() => { const node = ${lookup}; if (!node) return 'MISSING'; node.focus(); document.execCommand('insertText', false, ${JSON.stringify(text)}); return 'OK'; })()`);
+        const pasted = await frameEval(`(() => { const node = ${lookup}; if (!node || !document.hasFocus() || document.activeElement !== node) return 'MISSING'; document.execCommand('insertText', false, ${JSON.stringify(text)}); return 'OK'; })()`);
+        if (pasted !== 'OK') throw new Error('STALE_ELEMENT: the frame lost focus before paste');
         for (let attempt = 0; attempt < 4 && kept === undefined; attempt++) {
           if (changed(await readKept())) kept = 'pasted';
           else await sleep(25);
@@ -1912,14 +1912,15 @@ export class BrowserController {
 
   // A same-site subframe gets the same guarantee through execCommand: paste
   // events do not cross into it, but its own editing command does.
-  async framePaste(tabId, args, signal) {
+  async framePaste(tabId, args, signal, attempt) {
     const text = await readClipboardText();
     if (!text) throw new Error('CLIPBOARD_EMPTY: the system clipboard holds no text; copy the value to paste first');
     const state = this.attached.get(tabId);
     const saved = state?.refs.get(args.ref);
     if (!saved?.frameId) throw new Error('STALE_ELEMENT: take a fresh snapshot');
     await this.reveal(tabId, signal);
-    const lookup = `document.querySelectorAll(${JSON.stringify(FRAME_SELECTOR)})[${saved.index}]`;
+    assertCurrentRef(this.attached, tabId, state, args.ref, saved);
+    const lookup = frameLookup(saved);
     const frameEval = async expression => {
       try {
         return (await this.command(tabId, 'Runtime.evaluate', { expression, contextId: saved.contextId, returnByValue: true }, signal))?.result?.value;
@@ -1928,6 +1929,7 @@ export class BrowserController {
         throw error;
       }
     };
+    attempt.sent = null;
     const value = await frameEval(`(() => {
       const node = ${lookup};
       if (!node) return 'MISSING';
@@ -1940,14 +1942,17 @@ export class BrowserController {
         selection.addRange(range);
       } else if ('value' in node && typeof node.select === 'function') node.select();
       else return 'NOT_EDITABLE';
-      if (!document.execCommand('insertText', false, ${JSON.stringify(text)})) return 'REJECTED';
-      return String(node.isContentEditable ? node.innerText : node.value ?? '');
+      if (!document.hasFocus() || document.activeElement !== node || node !== ${lookup}) return 'MISSING';
+      const text = ${JSON.stringify(text)};
+      if (!document.execCommand('insertText', false, text)) return 'REJECTED';
+      const actual = String(node.isContentEditable ? node.innerText : node.value ?? '');
+      return { kept: node.isConnected && (actual === text || (actual.trim() === text.trim() && text.trim().length > 0)), length: actual.length };
     })()`);
+    if (value === 'MISSING' || value === 'NOT_EDITABLE') attempt.sent = false;
     if (value === 'MISSING') throw new Error('STALE_ELEMENT: the frame no longer holds this element; take a fresh snapshot');
     if (value === 'NOT_EDITABLE') throw new Error('NOT_TEXT_INPUT: chrome_paste needs text input, a textarea or a contenteditable element');
     if (value === 'REJECTED') throw new Error(`CLIPBOARD_PASTE_REJECTED: the subframe editor rejected all ${text.length} characters; confirm the field accepts text, then retry`);
-    const kept = typeof value === 'string' && (value === text || (value.trim() === text.trim() && text.trim().length > 0));
-    if (!kept) throw new Error(`CLIPBOARD_PASTE_REJECTED: the subframe field kept ${typeof value === 'string' ? value.length : 0} of ${text.length} characters; confirm the field accepts text, then retry`);
+    if (!value?.kept) throw new Error(`CLIPBOARD_PASTE_REJECTED: the subframe field kept ${value?.length ?? 0} of ${text.length} characters; inspect before retrying`);
     return { tabId, action: 'paste', frame: true, completed: true, inputMode: 'insertText', length: text.length, note: 'The clipboard text went into a same-site subframe through its own editing command and was replaced in-place; it was never returned. Confirm the result before the next step.' };
   }
 
@@ -2489,7 +2494,8 @@ export class BrowserController {
           const index = start + item.index;
           const ref = `${prefix}-${index}`;
           const prior = state.refs.get(ref);
-          if (!prior) state.refs.set(ref, { frameId: frame.id, contextId: row.value.contextId, index: item.index, role: item.role, name: item.name });
+          if (prior && (prior.id !== item.id || prior.contextId !== row.value.contextId)) throw new Error('PAGE_CHANGED: frame targets changed; take a fresh snapshot');
+          if (!prior) state.refs.set(ref, { frameId: frame.id, contextId: row.value.contextId, index: item.index, role: item.role, name: item.name, id: item.id, type: item.type });
           entries.push({ ref, role: prior?.role ?? item.role, name: prior?.name ?? item.name, frame: true, frameUrl: clip(frame.url, 300) });
         }
       }

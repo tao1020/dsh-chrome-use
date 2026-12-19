@@ -61,16 +61,14 @@ function fixture(overrides = {}) {
 }
 // Emulates a same-site subframe for the isolated-world path: the count query,
 // the paged collector and the action guard all run through Runtime.evaluate.
-function frameWorld(names, options = {}) {
+function frameWorld(names) {
+  const world = {};
+  const nodes = names.map(innerText => ({ tagName: 'BUTTON', isConnected: true, innerText, getAttribute: () => null, click() {} }));
   return params => {
     const expression = String(params.expression);
-    if (expression.includes('node.click()')) return { result: { value: 'OK' } };
-    if (expression.includes('const label =')) return { result: { value: JSON.stringify(options.guard ?? { label: names[0] ?? '', role: 'button' }) } };
-    if (/\.length\s*$/.test(expression.trim())) return { result: { value: names.length } };
-    const slice = expression.match(/nodes\.slice\((\d+),\s*(\d+)\)/);
-    const offset = slice ? Number(slice[1]) : 0;
-    const end = slice ? Number(slice[2]) : names.length;
-    return { result: { value: JSON.stringify(names.slice(offset, end).map((name, position) => ({ index: offset + position, role: 'button', name }))) } };
+    if (!params.contextId) return { result: { value: null } };
+    const run = new Function('document', 'globalThis', `return ${expression}`);
+    return { result: { value: run({ querySelectorAll: () => nodes }, world) } };
   };
 }
 
@@ -2482,12 +2480,55 @@ test('a long subframe list is paged like the main document, never capped or misl
   assert.deepEqual(seen, names);
 });
 
+test('subframe snapshots never read input values or editable contents as labels', () => {
+  const nodes = ['INPUT', 'TEXTAREA', 'DIV'].map(tagName => ({
+    tagName, isContentEditable: tagName === 'DIV',
+    get value() { throw new Error('read a private value'); },
+    get innerText() { throw new Error('read private text'); },
+    getAttribute: key => key === 'aria-label' ? 'Account' : null,
+  }));
+  const rows = new Function('document', 'globalThis', `return ${frameCollect(0, 5)}`)({ querySelectorAll: () => nodes }, {});
+  assert.deepEqual(JSON.parse(rows).map(row => row.name), ['Account', 'Account', 'Account']);
+});
+
+test('subframe click rejects a same-label replacement in the actual dispatch script', async () => {
+  let clicks = 0;
+  const button = () => ({ isConnected: true, tagName: 'BUTTON', innerText: 'Save', getAttribute: () => null, click() { clicks++; } });
+  const nodes = [button(), button()];
+  const world = {};
+  const { controller, listeners } = fixture({
+    'Accessibility.getFullAXTree': () => ({ nodes: [] }),
+    'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main' }, childFrames: [{ frame: { id: 'child', url: 'https://widget.example/' } }] } }),
+    'Page.createIsolatedWorld': () => ({ executionContextId: 7 }),
+    'Runtime.evaluate': ({ contextId, expression }) => {
+      if (contextId !== 7) return { result: { value: null } };
+      const evaluate = new Function('document', 'globalThis', `return ${expression}`);
+      return { result: { value: evaluate({ querySelectorAll: () => nodes }, world) } };
+    },
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const { elements } = await controller.execute('snapshot', { tabId: 7 });
+  const { ref } = elements[0];
+  await controller.execute('click', { tabId: 7, ref });
+  assert.equal(clicks, 1);
+  nodes[0].getAttribute = key => key === 'role' ? 'link' : null;
+  await assert.rejects(controller.execute('click', { tabId: 7, ref }), /STALE_ELEMENT/);
+  nodes[0].getAttribute = () => null;
+  nodes.reverse();
+  await assert.rejects(controller.execute('click', { tabId: 7, ref }), /STALE_ELEMENT/);
+  assert.equal(clicks, 1);
+  listeners.event({ tabId: 7 }, 'Page.frameNavigated', { frame: { id: 'child', parentId: 'main' } });
+  assert.equal(controller.attached.get(7).refs.has(ref), false);
+});
+
 test('a subframe label keeps every character, including s', () => {
   const expression = frameCollect(0, 5);
   const node = { tagName: 'BUTTON', innerText: 'save changes', value: '', getAttribute: () => null };
   const document = { querySelectorAll: () => [node] };
-  const collected = JSON.parse(new Function('document', `return ${expression}`)(document));
-  assert.deepEqual(collected, [{ index: 0, role: 'button', name: 'save changes' }]);
+  const collected = JSON.parse(new Function('document', 'globalThis', `return ${expression}`)(document, {}));
+  assert.equal(collected[0].name, 'save changes');
+  assert.equal(collected[0].role, 'button');
+  assert.ok(collected[0].id);
 });
 
 test('a subframe that cannot be read is reported instead of silently missing', async () => {
@@ -2504,18 +2545,27 @@ test('a subframe that cannot be read is reported instead of silently missing', a
   assert.equal(snapshot.elements.length, 0);
 });
 
-test('a subframe control that changes role between snapshot and click is refused', async () => {
+test('a subframe that loses focus before typing receives no input', async () => {
+  const evaluate = frameWorld(['Save']);
   const built = fixture({
     'Accessibility.getFullAXTree': () => ({ nodes: [] }),
     'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main' }, childFrames: [{ frame: { id: 'child', url: 'https://widget.example/embed' } }] } }),
     'Page.createIsolatedWorld': () => ({ executionContextId: 7 }),
-    'Runtime.evaluate': frameWorld(['Save'], { guard: { label: 'Save', role: 'link' } }),
+    'Runtime.evaluate': params => {
+      const { expression } = params;
+      if (expression.includes('document.visibilityState')) return { result: { value: 'visible' } };
+      if (expression.includes('selectNodeContents')) return { result: { value: 'OK' } };
+      if (expression.includes('window.__dshFillToken =')) return { result: { value: JSON.stringify({ before: '', type: 'text', token: 't' }) } };
+      if (expression.includes('document.hasFocus()')) return { result: { value: false } };
+      return evaluate(params);
+    },
   });
   const { controller } = built;
   await controller.execute('claim', { tabId: 7 });
   const snapshot = await controller.execute('snapshot', { tabId: 7 });
   const framed = snapshot.elements.find(entry => entry.frame);
-  await assert.rejects(controller.execute('click', { tabId: 7, ref: framed.ref }), /STALE_ELEMENT/);
+  await assert.rejects(controller.execute('fill', { tabId: 7, ref: framed.ref, text: 'private' }), /STALE_ELEMENT/);
+  assert.ok(!built.calls.some(([method]) => method === 'Input.insertText'));
 });
 
 test('a subframe fill types through the browser instead of assigning the value', async () => {
@@ -2528,9 +2578,9 @@ test('a subframe fill types through the browser instead of assigning the value',
       const expression = String(params.expression);
       if (expression.includes('document.visibilityState')) return { result: { value: 'visible' } };
       if (expression.includes('window.__dshFillToken =')) return { result: { value: JSON.stringify({ before: '', type: 'text', token: 't1' }) } };
-      if (expression.includes('window.__dshFillToken !==')) return { result: { value: 'typed' } };
+      if (expression.includes('document.hasFocus()')) return { result: { value: true } };
+      if (expression.includes('window.__dshFillToken')) return { result: { value: 'typed' } };
       if (expression.includes('selectNodeContents')) return { result: { value: 'OK' } };
-      if (expression.includes('const label =')) return { result: { value: JSON.stringify({ label: 'Rich', role: 'button' }) } };
       return frameWorld(['Rich'])(params);
     },
   });
@@ -2555,7 +2605,6 @@ test('a subframe fill of a date input uses the native setter', async () => {
       const expression = String(params.expression);
       if (expression.includes('window.__dshFillToken =')) return { result: { value: JSON.stringify({ before: '2000-01-01', type: 'date', token: 't1' }) } };
       if (expression.includes('descriptor.set.call')) return { result: { value: '2026-12-03' } };
-      if (expression.includes('const label =')) return { result: { value: JSON.stringify({ label: 'Due', role: 'button' }) } };
       if (expression.includes('selectNodeContents')) return { result: { value: 'OK' } };
       return frameWorld(['Due'])(params);
     },
@@ -2580,7 +2629,7 @@ test('a subframe that navigates mid-fill reports a stale ref, not a rejected key
       // The rebuilt document has no token, which is what a navigation looks like.
       if (expression.includes('__dshFillToken')) return { result: { value: null } };
       if (expression.includes('selectNodeContents')) return { result: { value: 'OK' } };
-      if (expression.includes('const label =')) return { result: { value: JSON.stringify({ label: 'Rich', role: 'button' }) } };
+      if (expression.includes('document.hasFocus()')) return { result: { value: true } };
       return frameWorld(['Rich'])(params);
     },
   });
@@ -2588,7 +2637,36 @@ test('a subframe that navigates mid-fill reports a stale ref, not a rejected key
   await controller.execute('claim', { tabId: 7 });
   const snapshot = await controller.execute('snapshot', { tabId: 7 });
   const framed = snapshot.elements.find(entry => entry.name === 'Rich');
-  await assert.rejects(controller.execute('fill', { tabId: 7, ref: framed.ref, text: 'typed' }), /STALE_ELEMENT/);
+  await assert.rejects(controller.execute('fill', { tabId: 7, ref: framed.ref, text: 'typed' }), error => {
+    assert.match(error.message, /STALE_ELEMENT/);
+    assert.equal(error.failure.actionSent, true);
+    assert.equal(error.failure.retry, 'inspect');
+    return true;
+  });
+});
+
+test('a lost subframe click reply is unknown and never triggers a second click', async () => {
+  const evaluate = frameWorld(['Save']);
+  let attempts = 0;
+  const { controller } = fixture({
+    'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main' }, childFrames: [{ frame: { id: 'child', url: 'https://widget.example/' } }] } }),
+    'Page.createIsolatedWorld': () => ({ executionContextId: 7 }),
+    'Runtime.evaluate': params => {
+      if (params.expression.includes('node.click()')) {
+        attempts++;
+        throw new Error('Execution context was destroyed');
+      }
+      return evaluate(params);
+    },
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const { elements } = await controller.execute('snapshot', { tabId: 7 });
+  await assert.rejects(controller.execute('click', { tabId: 7, ref: elements.find(item => item.frame).ref }), error => {
+    assert.equal(error.failure.actionSent, null);
+    assert.equal(error.failure.retry, 'inspect');
+    return true;
+  });
+  assert.equal(attempts, 1);
 });
 
 test('a mock body that cannot be encoded is refused before interception starts', async () => {
@@ -2607,7 +2685,6 @@ test('a cross-origin frame is read into the snapshot and clicked through its own
     'Runtime.evaluate': params => {
       sent.push(params);
       if (String(params.expression).includes('node.click()')) return { result: { value: 'OK' } };
-      if (String(params.expression).includes('const label =')) return { result: { value: JSON.stringify({ label: 'Inner Button', role: 'button' }) } };
       return frameWorld(['Inner Button'])(params);
     },
   });
@@ -2647,6 +2724,33 @@ async function withClipboard(text, run) {
     if (original === undefined) delete globalThis.chrome; else globalThis.chrome = original;
   }
 }
+
+test('subframe paste keeps status-like clipboard text private and refuses stolen focus', async () => {
+  const world = {};
+  let stolen = false;
+  let writes = 0;
+  const input = { tagName: 'INPUT', isConnected: true, value: '', getAttribute: () => null,
+    focus() { doc.activeElement = stolen ? {} : input; }, select() {} };
+  const doc = { querySelectorAll: () => [input], hasFocus: () => true,
+    execCommand(command, _, text) { writes++; input.value = text; return true; } };
+  const { controller } = fixture({
+    'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main' }, childFrames: [{ frame: { id: 'child', url: 'https://widget.example/' } }] } }),
+    'Page.createIsolatedWorld': () => ({ executionContextId: 7 }),
+    'Runtime.evaluate': ({ contextId, expression }) => {
+      if (contextId !== 7) return { result: { value: expression.includes('document.visibilityState') ? 'visible' : null } };
+      return { result: { value: new Function('document', 'globalThis', `return ${expression}`)(doc, world) } };
+    },
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const { elements } = await controller.execute('snapshot', { tabId: 7 });
+  const paste = () => withClipboard('MISSING', () => controller.execute('paste', { tabId: 7, ref: elements.find(item => item.frame).ref }));
+  const result = await paste();
+  assert.equal(result.length, 7);
+  assert.doesNotMatch(JSON.stringify(result), /MISSING/);
+  stolen = true;
+  await assert.rejects(paste(), /STALE_ELEMENT/);
+  assert.equal(writes, 1);
+});
 
 const PASTE_VALUE_FN = 'isContentEditable ? this.innerText';
 // The paste shortcut follows the platform: macOS uses meta, the others ctrl.
