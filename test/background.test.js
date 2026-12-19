@@ -152,10 +152,10 @@ async function fixture(t, initial = {}) {
       if (autoReady && !heldReady.has(this.port)) queueMicrotask(reply);
       else this.pendingReady = reply;
     }
-    close() {
+    close(code = 1000) {
       if (this.readyState === 3) return;
       this.readyState = 3;
-      this.onclose?.();
+      this.onclose?.({ code });
     }
   };
   // Separate module instances model a newly started extension worker. No browser or network is used.
@@ -270,6 +270,24 @@ test('a saved pair waits for Connect, then reconnects without a code and restore
   assert.equal(socketCount(18791), 1); // one original, never a duplicate
   await settled();
   assert.equal((await message('status')).connected, true);
+});
+
+test('an unchanged reconnect skips storage mutations but a renamed peer persists', async t => {
+  const { api, message, setReadyName, stored, socketFor } = await fixture(t, {
+    connections: [{ port: 18791, token: 'a'.repeat(64), host: '127.0.0.1' }], enabled: true,
+  });
+  socketFor(18791).close();
+  const { set, remove } = api.storage.local;
+  const writes = [];
+  api.storage.local.set = async values => { writes.push(Object.keys(values)); await set(values); };
+  api.storage.local.remove = async key => { writes.push([key]); await remove(key); };
+  assert.equal((await message('connect', { port: 18791 })).connected, true);
+  assert.deepEqual(writes, []);
+  socketFor(18791).close();
+  setReadyName(18791, 'Renamed');
+  assert.equal((await message('connect', { port: 18791 })).connected, true);
+  assert.deepEqual(writes, [['connections', 'enabled']]);
+  assert.equal(stored.connections[0].name, 'Renamed');
 });
 
 test('a bridge name is saved and shown in status, and survives a reconnect without one', async t => {
@@ -405,6 +423,38 @@ test('DOM clicks on another leased tab run during trusted input', async t => {
     await Promise.all([first, click]);
   }
   assert.equal(socket.sent.find(item => item.id === 'key').metrics.tabSwitches, 1);
+});
+
+test('plan timeout holds the native input lock through cleanup and reports uncertain outcome', async t => {
+  const { api, command, socketFor } = await fixture(t, {
+    connections: [{ port: 18791, token: 'a'.repeat(64) }], enabled: true, foregroundMode: false,
+  });
+  for (const tabId of [7, 8]) await command(`claim-${tabId}`, 'claim', { tabId });
+  const socket = socketFor(18791);
+  const send = api.debugger.sendCommand;
+  api.debugger.sendCommand = async (target, method, params) => method === 'Runtime.evaluate' && params.expression.includes('location.href')
+    ? { result: { value: 'document' } } : send(target, method, params);
+  const focused = [];
+  api.tabs.update = async id => { focused.push(id); if (id === 7) return new Promise(() => {}); return { id }; };
+  let release;
+  let cleaning = false;
+  const gate = new Promise(resolve => { release = resolve; });
+  api.debugger.detach = async () => { cleaning = true; await gate; };
+  const key = { action: 'key', args: { key: 'Tab' } };
+  const first = command('plan', 'batch', { tabId: 7, plan: true, budget: { timeoutMs: 100 }, steps: [key, key] });
+  await until(() => focused.length || resultOf(socket, 'plan'));
+  assert.deepEqual(focused, [7]);
+  const next = command('next', 'key', { tabId: 8, key: 'Tab' });
+  try {
+    await until(() => cleaning);
+    assert.deepEqual(focused, [7]);
+    assert.equal(resultOf(socket, 'plan'), undefined);
+  } finally { release(); await Promise.all([first, next]); }
+  assert.deepEqual(focused, [7, 8]);
+  const { failure } = resultOf(socket, 'plan');
+  assert.equal(failure.code, 'PLAN_TIMEOUT');
+  assert.equal(failure.actionSent, null);
+  assert.equal(failure.retry, 'inspect');
 });
 
 test('cancellation holds tab and input lock until detach completes and acknowledges cleanup', async t => {
@@ -659,6 +709,183 @@ test('the same command id and cancel id on two connections stay isolated', async
   assert.equal(aResult.result?.pressed, 'Enter', JSON.stringify(aResult));
 });
 
+test('network loss reauthenticates only the lost port after cleanup, without replay or inherited claims', async t => {
+  const { api, socketFor, commandOn, socketCount, settled, listeners } = await twoHarnesses(t);
+  await commandOn(18791, 'old', 'claim', { tabId: 7 });
+  const detach = Promise.withResolvers();
+  api.debugger.detach = () => detach.promise;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const old = socketFor(18791);
+  old.close(1006);
+  await settled();
+  t.mock.timers.tick(500);
+  await settled();
+  assert.equal(socketCount(18791), 1);
+  detach.resolve();
+  await settled();
+  t.mock.timers.tick(500);
+  await settled();
+  assert.equal(socketCount(18791), 2);
+  const next = socketFor(18791);
+  assert.deepEqual(next.sent.map(item => item.type), ['auth']);
+  assert.equal(next.sent[0].token === 'a'.repeat(64), true);
+  await commandOn(18791, 'new', 'key', { tabId: 7, key: 'Enter' });
+  assert.match(resultOf(next, 'new').error, /TAB_NOT_LEASED/);
+  old.onclose({ code: 1006 });
+  listeners.alarm({ name: 'reconnect' });
+  await settled();
+  t.mock.timers.tick(10000);
+  await settled();
+  assert.equal(socketCount(18791), 2);
+  assert.equal(socketCount(18793), 1);
+});
+
+test('network retries back off, stop after three attempts and leave the alarm available', async t => {
+  const { socketFor, socketCount, heldReady, settled, listeners, alarms } = await twoHarnesses(t);
+  heldReady.add(18791);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const [index, delay] of [250, 1000, 4000].entries()) {
+    socketFor(18791).close(1006);
+    await settled();
+    t.mock.timers.tick(delay - 1);
+    await settled();
+    assert.equal(socketCount(18791), index + 1);
+    t.mock.timers.tick(251);
+    await settled();
+    assert.equal(socketCount(18791), index + 2);
+  }
+  socketFor(18791).close(1006);
+  await settled();
+  t.mock.timers.tick(30000);
+  await settled();
+  assert.equal(socketCount(18791), 4);
+  assert.ok(alarms.has('reconnect'));
+  heldReady.delete(18791);
+  listeners.alarm({ name: 'reconnect' });
+  await settled();
+  assert.equal(socketCount(18791), 5);
+});
+
+for (const action of ['disconnect', 'forget', 'disable', 'policy', 'authentication failure']) {
+  test(`fast reconnect cannot override ${action}`, async t => {
+    const { socketFor, socketCount, settled, message, stored, heldReady } = await twoHarnesses(t);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    socketFor(18791).close(action === 'policy' ? 1008 : 1006);
+    await settled();
+    if (action === 'disable') stored.enabled = false;
+    if (action === 'disconnect' || action === 'forget') await message(action, { port: 18791 });
+    if (action === 'authentication failure') {
+      heldReady.add(18791);
+      t.mock.timers.tick(500);
+      await settled();
+      await socketFor(18791).onmessage({ data: JSON.stringify({ type: 'error', error: 'AUTH_FAILED' }) });
+    }
+    t.mock.timers.tick(15000);
+    await settled();
+    assert.equal(socketCount(18791), action === 'authentication failure' ? 2 : 1);
+    assert.equal(socketCount(18793), 1);
+  });
+}
+
+test('disconnect while retiring a host prevents the replacement dial', async t => {
+  const { api, message, commandOn, socketCount, stored } = await twoHarnesses(t);
+  await commandOn(18791, 'claim', 'claim', { tabId: 7 });
+  const detach = Promise.withResolvers();
+  let retiring = false;
+  api.debugger.detach = () => { retiring = true; return detach.promise; };
+  const switching = message('connect', { port: 18791, code: '12345678', host: '127.0.0.2' });
+  await until(() => retiring);
+  await message('disconnect');
+  detach.resolve();
+  assert.match((await switching).error, /COMMAND_CANCELED/);
+  assert.equal(socketCount(18791), 1);
+  assert.equal(stored.enabled, false);
+});
+
+test('recovery after an interrupted open never creates the tab twice', async t => {
+  const { api, socketFor, socketCount, commandOn, settled } = await twoHarnesses(t);
+  let created = 0;
+  const create = api.tabs.create;
+  api.tabs.create = options => { created++; return create(options); };
+  const group = Promise.withResolvers();
+  let grouping = false;
+  api.tabs.group = () => { grouping = true; return group.promise; };
+  const opening = commandOn(18791, 'open', 'open', { url: 'https://example.com/', group: 'fixture' });
+  await until(() => grouping);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  socketFor(18791).close(1006);
+  group.resolve(77);
+  await opening;
+  await settled();
+  t.mock.timers.tick(500);
+  await settled();
+  assert.equal(socketCount(18791), 2);
+  assert.equal(created, 1);
+  assert.deepEqual(socketFor(18791).sent.map(item => item.type), ['auth']);
+});
+
+test('a manual pairing replaces an automatic dial rather than accepting its old identity', async t => {
+  const { socketFor, socketCount, settled, message, heldReady } = await twoHarnesses(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  heldReady.add(18791);
+  socketFor(18791).close(1006);
+  await settled();
+  t.mock.timers.tick(500);
+  await settled();
+  const automatic = socketFor(18791);
+  assert.equal(automatic.sent[0].type, 'auth');
+  heldReady.delete(18791);
+  const result = await message('connect', { port: 18791, code: '12345678' });
+  assert.equal(result.ok, true);
+  assert.equal(automatic.readyState, 3);
+  assert.equal(socketCount(18791), 3);
+  assert.equal(socketFor(18791).sent[0].type, 'pair');
+  assert.equal(socketFor(18791).sent[0].code, '12345678');
+});
+
+test('a stalled cleanup bounds manual waits and does not block another port on the next alarm', async t => {
+  const { api, socketFor, socketCount, commandOn, message, listeners, settled } = await twoHarnesses(t);
+  await commandOn(18791, 'old', 'claim', { tabId: 7 });
+  const detach = Promise.withResolvers();
+  api.debugger.detach = () => detach.promise;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    await socketFor(18791).onmessage({ data: 'not JSON' });
+    await settled();
+    listeners.alarm({ name: 'reconnect' });
+    await settled();
+    const manual = message('connect', { port: 18791 });
+    await settled();
+    socketFor(18793).close();
+    await settled();
+    listeners.alarm({ name: 'reconnect' });
+    await settled();
+    assert.equal(socketCount(18793), 2);
+    assert.equal(socketCount(18791), 1);
+    t.mock.timers.tick(6000);
+    assert.match((await manual).error, /BROWSER_CLEANUP_PENDING/);
+    const retry = message('connect', { port: 18791 });
+    await message('disconnect');
+    assert.match((await retry).error, /COMMAND_CANCELED/);
+  } finally { detach.resolve(); await settled(); }
+  t.mock.timers.tick(10000);
+  await settled();
+  assert.equal(socketCount(18791), 1);
+});
+
+test('short-lived connections do not reset the retry budget', async t => {
+  const { socketFor, socketCount, settled } = await twoHarnesses(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const delay of [500, 1250, 4250, 10000]) {
+    socketFor(18791).close(1012);
+    await settled();
+    t.mock.timers.tick(delay);
+    await settled();
+  }
+  assert.equal(socketCount(18791), 4);
+  assert.equal(socketFor(18791), undefined);
+});
+
 test('a stale socket cannot delete or command a newer connection on the same port', async t => {
   const { message, socketFor, socketCount } = await fixture(t, {
     connections: [{ port: 18791, token: 'a'.repeat(64) }],
@@ -673,6 +900,97 @@ test('a stale socket cannot delete or command a newer connection on the same por
   old.onmessage?.({ data: JSON.stringify({ type: 'command', id: 'stale', action: 'tabs', args: {}, deadline: Date.now() + 5000 }) });
   assert.equal((await message('status')).connected, true);
   assert.equal(socketFor(18791).sent.some(item => item.id === 'stale'), false);
+});
+
+async function pendingHandshake(t) {
+  const f = await fixture(t, { enabled: false });
+  f.holdReady(18793);
+  const connecting = f.message('connect', { port: 18793, code: '12345678' });
+  await until(() => f.socketFor(18793)?.pendingReady);
+  const socket = f.socketFor(18793);
+  const receive = message => socket.onmessage({ data: JSON.stringify(message) });
+  const ready = features => receive({ type: 'ready', protocol: 1, token: 'a'.repeat(64), features });
+  return { ...f, socket, receive, ready, connecting };
+}
+
+test('failed initial cursor write cannot leave a saved connection or send ready-ack', async t => {
+  const { api, socket, ready, connecting, stored, message, setAutoReady, releaseReady } = await pendingHandshake(t);
+  stored.agentSeq = 14;
+  const set = api.storage.local.set;
+  api.storage.local.set = async patch => {
+    if (patch.agentCursors) throw new Error('storage unavailable');
+    await set(patch);
+  };
+  await ready(['ready-ack']);
+  assert.equal((await connecting).ok, false);
+  assert.ok(!stored.connections?.length);
+  assert.ok(!socket.sent.some(item => item.type === 'ready-ack'));
+  api.storage.local.set = set;
+  setAutoReady(true);
+  releaseReady(18793);
+  assert.equal((await message('connect', { port: 18793 })).ok, false);
+  stored.agentSeq = 18;
+  assert.equal((await message('connect', { port: 18793, code: '12345678' })).ok, true);
+  assert.equal(stored.agentCursors['18793'], 18);
+});
+
+test('negotiated ready acknowledgement follows persistence', async t => {
+  const { socket, ready, connecting, stored } = await pendingHandshake(t);
+  const ack = () => socket.sent.filter(item => item.type === 'ready-ack');
+  const pending = ready(['ready-ack']);
+  assert.equal(ack().length, 0);
+  await pending;
+  assert.equal((await connecting).ok, true);
+  assert.equal(stored.connections[0].port, 18793);
+  assert.deepEqual(ack(), [{ type: 'ready-ack' }]);
+});
+
+test('legacy early commands run once after ready, excluding cancellation and expiry', async t => {
+  const { socket, ready, connecting, receive, commandOn, api, settled } = await pendingHandshake(t);
+  const attached = [];
+  api.debugger.attach = async target => { attached.push(target.tabId); };
+  const pending = ready();
+  const first = commandOn(18793, 'first', 'claim', { tabId: 7 });
+  const cancel = commandOn(18793, 'cancel', 'claim', { tabId: 8 });
+  const expired = receive({ type: 'command', id: 'expired', action: 'claim', args: { tabId: 9 }, deadline: Date.now() - 1 });
+  const cancellation = receive({ type: 'cancel', id: 'cancel' });
+  assert.deepEqual(attached, []);
+  await Promise.all([pending, first, cancel, expired, cancellation]);
+  await settled();
+  assert.equal((await connecting).ok, true);
+  assert.deepEqual(attached, [7]);
+  assert.equal(resultOf(socket, 'first').result.tabId, 7);
+  assert.match(resultOf(socket, 'cancel').error, /CANCELED/);
+  assert.match(resultOf(socket, 'expired').error, /TIMEOUT/);
+  assert.ok(!socket.sent.some(item => item.type === 'ready-ack'));
+});
+
+for (const scenario of ['duplicate id', 'overflow', 'command before negotiated ack']) {
+  test(`early ${scenario} fails closed without executing a queued command`, async t => {
+    const { socket, ready, connecting, commandOn, api } = await pendingHandshake(t);
+    let attached = 0;
+    api.debugger.attach = async () => { attached++; };
+    const pending = ready(scenario === 'command before negotiated ack' ? ['ready-ack'] : undefined);
+    const count = scenario === 'overflow' ? 33 : scenario === 'duplicate id' ? 2 : 1;
+    const commands = Array.from({ length: count }, (_, i) =>
+      commandOn(18793, scenario === 'duplicate id' ? 'same' : String(i), 'claim', { tabId: i + 1 }));
+    await Promise.all([pending, ...commands]);
+    assert.equal((await connecting).ok, false);
+    assert.equal(socket.readyState, 3);
+    assert.equal(attached, 0);
+  });
+}
+
+test('closing during ready discards early commands without touching the tab', async t => {
+  const { socket, ready, connecting, commandOn, api } = await pendingHandshake(t);
+  let queries = 0;
+  api.tabs.query = async () => { queries++; return []; };
+  const pending = ready();
+  const command = commandOn(18793, 'first', 'tabs');
+  socket.close();
+  await Promise.all([pending, command]);
+  assert.equal((await connecting).ok, false);
+  assert.equal(queries, 0);
 });
 
 test('a late ready after disconnect does not persist a new connection', async t => {
@@ -775,6 +1093,71 @@ test('disconnect also cleans a tab that was opened but never released', async t 
   assert.deepEqual(removed, [9]);
   await commandOn(18793, 'b-claim9', 'claim', { tabId: 9 });
   assert.equal(resultOf(socketFor(18793), 'b-claim9').result.attached, true);
+});
+
+for (const action of ['close', 'cleanup', 'idle']) {
+  test(`uncertain ${action} is not replayed by cleanup, alarms or disconnect`, async t => {
+    const { api, commandOn, socketFor, settled, session, listeners } = await twoHarnesses(t);
+    await commandOn(18791, 'open', 'open', { url: 'https://example.com/', group: 'fixture' });
+    await until(() => session.openedTabActivity?.length === 1);
+    let attempts = 0;
+    api.tabs.remove = async () => { attempts++; throw new Error('reply lost'); };
+    if (action === 'idle') {
+      await commandOn(18791, 'release', 'release', { tabId: 9 });
+      await settled();
+      session.openedTabActivity[0].lastActivityAt = Date.now() - IDLE_CLOSE_MS - 10;
+      listeners.alarm({ name: 'idle-tabs' });
+      await until(() => attempts > 0);
+    } else await commandOn(18791, 'first', action, action === 'close' ? { tabId: 9 } : {});
+    await settled();
+    await commandOn(18791, 'second', 'cleanup', {});
+    listeners.alarm({ name: 'idle-tabs' });
+    socketFor(18791).close();
+    await settled();
+    await settled();
+    assert.equal(attempts, 1);
+    assert.deepEqual(session.openedTabActivity, []);
+    await commandOn(18793, 'claim', 'claim', { tabId: 9 });
+    assert.match(resultOf(socketFor(18793), 'claim').error, /QUARANTINED/);
+  });
+}
+
+test('cancel while waiting for idle storage sends no close and allows a fresh claim', async t => {
+  const { api, commandOn, socketFor } = await twoHarnesses(t);
+  await commandOn(18791, 'open', 'open', { url: 'https://example.com/', group: 'fixture' });
+  let attempts = 0;
+  api.tabs.remove = async () => { attempts++; };
+  const set = api.storage.session.set;
+  const blocked = Promise.withResolvers();
+  let clearing = false;
+  api.storage.session.set = async patch => {
+    if (patch.openedTabActivity?.length === 0) { clearing = true; await blocked.promise; }
+    return set(patch);
+  };
+  const closing = commandOn(18791, 'close', 'close', { tabId: 9 });
+  await until(() => clearing);
+  await socketFor(18791).onmessage({ data: JSON.stringify({ type: 'cancel', id: 'close' }) });
+  await closing;
+  blocked.resolve();
+  await commandOn(18793, 'claim', 'claim', { tabId: 9 });
+  assert.equal(resultOf(socketFor(18793), 'claim').result.attached, true);
+  assert.equal(attempts, 0);
+});
+
+test('cleanup rechecks ownership after reading a released tab description', async t => {
+  const { commandOn, api, tabUrls, socketFor } = await twoHarnesses(t);
+  await commandOn(18791, 'open', 'open', { url: 'https://example.com/', group: 'fixture' });
+  await commandOn(18791, 'release', 'release', { tabId: 9 });
+  const get = api.tabs.get;
+  api.tabs.get = async id => {
+    api.tabs.get = get;
+    await commandOn(18793, 'claim', 'claim', { tabId: id });
+    return get(id);
+  };
+  await commandOn(18791, 'cleanup', 'cleanup', {});
+  assert.equal(resultOf(socketFor(18793), 'claim').result.attached, true);
+  assert.ok(tabUrls.has(9));
+  assert.match(resultOf(socketFor(18791), 'cleanup').result.failed[0].error, /TAB_OWNED_BY_ANOTHER_HARNESS/);
 });
 
 test('a canceled close stays quarantined instead of handing the tab to another Harness', async t => {

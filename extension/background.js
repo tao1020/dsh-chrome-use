@@ -1,7 +1,9 @@
-import { BrowserController } from './controller.js';
+import { BrowserController, bounded } from './controller.js';
+import { responsePrefix } from './private-echo.js';
 import { createIdleTabs, IDLE_ALARM, IDLE_CHECK_MINUTES, IDLE_CLOSE_SECONDS, MAX_IDLE_CLOSE_SECONDS, IDLE_SETTING, IDLE_TIMEOUT_SETTING } from './idle-tabs.js';
 import { TabLeases } from './leases.js';
-import { PORT, MAX_MESSAGE, CAPABILITIES, MESSAGE_UNREAD_MAX, validateArgs } from './protocol.js';
+import { Reconnects } from './reconnect.js';
+import { PORT, MAX_MESSAGE, CAPABILITIES, MESSAGE_UNREAD_MAX, READY_ACK, validateArgs } from './protocol.js';
 import { classifyPairingCode } from './pairing-code.js';
 import { DEFAULT_HOST, bridgeUrl, normalizeServerHost } from './host.js';
 import { classifyFailure, needsInputLock } from './failures.js';
@@ -21,6 +23,7 @@ const MESSAGE_RATE_PER_MINUTE = 20;
 const MESSAGE_TARGET_ERROR = 'MESSAGE_TARGET: to must be a port between 1024 and 65535';
 const MESSAGE_STORAGE_KEYS = ['agentMessages', 'agentSeq', 'agentCursors'];
 const clients = new Map();
+const reconnects = new Reconnects();
 const portErrors = new Map();
 const leases = new TabLeases();
 const busyTabs = new Map();
@@ -113,7 +116,7 @@ const controller = new BrowserController(chrome, (tabId, reason, details = {}) =
   }
 });
 const idleTabs = createIdleTabs(chrome.storage.session);
-const idleClosing = new Set();
+const closingTabs = new Set();
 const badge = text => { chrome.action.setBadgeText({ text }); chrome.action.setBadgeBackgroundColor({ color: '#185adb' }); };
 const updateBadge = () => badge([...clients.values()].some(client => client.connected) ? 'ON' : '');
 const isToken = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -221,9 +224,9 @@ async function migrateLegacy() {
   await mutateStorage(async () => {
     const stored = await readStored();
     const connections = validConnections(stored.connections);
-    if (!connections.length && isToken(stored.token)) connections.push({ port: PORT, token: stored.token });
-    if (connections.length) await chrome.storage.local.set({ connections });
-    await chrome.storage.local.remove('token');
+    if (!connections.length && isToken(stored.token)) connections.push({ port: PORT, token: stored.token, host: DEFAULT_HOST });
+    if (connections.length && JSON.stringify(connections) !== JSON.stringify(stored.connections)) await chrome.storage.local.set({ connections });
+    if (stored.token !== undefined) await chrome.storage.local.remove('token');
   });
 }
 migration = migrateLegacy().catch(error => { lastError = String(error.message); });
@@ -270,12 +273,25 @@ async function saveToken(client, port, token, name, host = DEFAULT_HOST) {
     client.persist.wasSaved = Boolean(existing) && existing.host === host;
     if (!isCurrent(client)) return false;
     const keptName = cleanName(name) ?? existing?.name;
+    // Re-authentication is the common path after a worker restart. Check the
+    // latest state inside the storage queue instead of rewriting every port.
+    if (client.persist.wasSaved && stored.enabled === true && stored.token === undefined
+      && existing.token === token && existing.name === keptName) return true;
     const next = connections.filter(item => item.port !== port)
       .concat({ port, token, host, ...(keptName ? { name: keptName } : {}) })
       .sort((a, b) => a.port - b.port);
-    await chrome.storage.local.set({ connections: next, enabled: true });
-    await chrome.storage.local.remove('token');
+    const patch = { connections: next, enabled: true };
+    if (!client.persist.wasSaved) {
+      // Publish the pairing and its initial cursor in one write. Otherwise
+      // a restart between writes would expose history to a new connection.
+      const inbox = await chrome.storage.local.get(MESSAGE_STORAGE_KEYS);
+      if (!isCurrent(client) || client.socket.readyState !== WebSocket.OPEN) return false;
+      patch.agentCursors = validMessageCursors(inbox.agentCursors);
+      patch.agentCursors[String(port)] = messageSeq(inbox, pruneMessages(validMessages(inbox.agentMessages), Date.now()));
+    }
+    await chrome.storage.local.set(patch);
     client.persist.wrote = true;
+    if (stored.token !== undefined) await chrome.storage.local.remove('token');
     return true;
   });
 }
@@ -362,6 +378,45 @@ function forgetIdleTab(tabId) {
   });
 }
 
+// All four close paths share one exclusion gate. Consume the persisted idle
+// record before dispatch, so even a restarted worker cannot replay the close.
+async function closeOnce(client, tabId, source, dispatch, { idle, manual = false, signal } = {}) {
+  const lease = leases.get(tabId);
+  if (lease && lease.client !== client) throw new Error('TAB_OWNED_BY_ANOTHER_HARNESS: ownership changed before close');
+  if (lease?.state === 'quarantined') throw new Error('TAB_LEASE_QUARANTINED: inspect the tab before retrying');
+  if (closingTabs.has(tabId) || (!manual && busyTabs.has(tabId))) throw new Error('TAB_BUSY: tab is in use');
+  if (!manual && !idle && !client.opened.has(tabId)) throw new Error('TAB_NOT_LEASED: tab is no longer tracked');
+  if (manual && !lease) throw new Error('TAB_NOT_LEASED: lease lost before close');
+  closingTabs.add(tabId);
+  try {
+    signal?.throwIfAborted();
+    const removed = await bounded(idleTabs.forget(tabId, idle), signal, 'idle record removal', 2000);
+    if (idle && !removed) return; // Updated or consumed after the alarm took its snapshot.
+    if (!lease && !removed) throw new Error('TAB_NOT_LEASED: released tab no longer has its opening record');
+    if (lease !== leases.get(tabId)) throw new Error('TAB_NOT_LEASED: lease changed during close');
+    client?.opened.delete(tabId);
+    if (removed) syncIdleAlarm().catch(error => { lastError = error.message; });
+    let sent = false;
+    const beforeClose = () => { sent = true; noteClose(tabId, source); };
+    try {
+      const result = await dispatch(beforeClose);
+      if (!manual && client) leases.release(tabId, client);
+      return result;
+    } catch (error) {
+      if (/^(No tab with id|Invalid tab ID)/i.test(error.message)) {
+        if (client) leases.release(tabId, client);
+      } else if (sent || controller.pendingCleanup.has(tabId)) {
+        // An idle tab may outlive its connection. Reserve even an unowned
+        // tab until Chrome reports removal or the worker is restarted.
+        const owner = client ?? { connected: false };
+        leases.reserve(tabId, owner);
+        leases.quarantine(tabId, owner);
+      }
+      throw error;
+    }
+  } finally { closingTabs.delete(tabId); }
+}
+
 // Only tabs this extension opened are tracked. A released tab has no lease and
 // no debugger session; once its last agent action is older than the configured
 // idle timeout it can be removed without touching user tabs or another
@@ -388,7 +443,7 @@ async function sweepIdleTabs() {
   }
   for (const record of due) {
     const tabId = record.tabId;
-    if (idleClosing.has(tabId) || busyTabs.has(tabId) || controller.attached.has(tabId) || attachedTargets.has(tabId) || leases.get(tabId)) continue;
+    if (closingTabs.has(tabId) || busyTabs.has(tabId) || controller.attached.has(tabId) || attachedTargets.has(tabId) || leases.get(tabId)) continue;
     try {
       const tab = await chrome.tabs.get(tabId);
       if (!tab || !/^https?:\/\//.test(tab.url ?? '')) {
@@ -406,15 +461,12 @@ async function sweepIdleTabs() {
       continue;
     }
     // A command may have claimed the tab while tabs.get was pending.
-    if (idleClosing.has(tabId) || busyTabs.has(tabId) || controller.attached.has(tabId) || attachedTargets.has(tabId) || leases.get(tabId)) continue;
-    idleClosing.add(tabId);
+    if (closingTabs.has(tabId) || busyTabs.has(tabId) || controller.attached.has(tabId) || attachedTargets.has(tabId) || leases.get(tabId)) continue;
     try {
       // This close is opt-in through the popup switch, so it does not ask the
       // page's beforeunload guard. Manual chrome_close still follows its own setting.
-      noteClose(tabId, 'idle');
-      await controller.closeTab(tabId, undefined, { force: true, attachIfNeeded: true });
-      clients.get(record.port)?.opened.delete(tabId);
-      await idleTabs.forget(tabId);
+      await closeOnce(clients.get(record.port), tabId, 'idle',
+        beforeClose => controller.closeTab(tabId, undefined, { force: true, attachIfNeeded: true, beforeClose }), { idle: record });
     } catch (error) {
       const message = String(error?.message ?? error).slice(0, 500);
       if (/No tab with id|Invalid tab ID/i.test(message)) {
@@ -424,8 +476,6 @@ async function sweepIdleTabs() {
         lastError = message;
         portErrors.set(record.port, message);
       }
-    } finally {
-      idleClosing.delete(tabId);
     }
   }
   await syncIdleAlarm();
@@ -436,9 +486,9 @@ async function drainClient(client, { closeOpened = false } = {}) {
   client.drain = (async () => {
     // Block commands as soon as cleanup starts, before the first await.
     for (const tabId of leases.ownedBy(client)) leases.beginClose(tabId, client);
-    const forceClose = closeOpened ? await forceCloseBeforeUnload() : false;
     const tasks = [...client.tasks.values()];
     for (const task of tasks) task.cancellation.abort();
+    const forceClose = closeOpened ? await forceCloseBeforeUnload() : false;
     await Promise.allSettled(tasks.map(task => task.done));
     // Tasks may have released a lease, or a canceled open may have reserved a
     // new one. Re-enumerate; never trust the pre-abort snapshot.
@@ -452,8 +502,7 @@ async function drainClient(client, { closeOpened = false } = {}) {
         const wasOpened = closeOpened && client.opened.has(tabId);
         if (wasOpened) {
           // Close before detaching so the beforeunload event is still visible.
-          noteClose(tabId, `disconnect ${client.port}`);
-          try { await controller.closeTab(tabId, undefined, { force: forceClose, attachIfNeeded: true }); }
+          try { await closeOnce(client, tabId, `disconnect ${client.port}`, beforeClose => controller.closeTab(tabId, undefined, { force: forceClose, attachIfNeeded: true, beforeClose })); }
           catch (error) {
             const message = String(error?.message ?? error).slice(0, 2000);
             if (!/No tab with id|Invalid tab ID/i.test(message)) {
@@ -462,9 +511,7 @@ async function drainClient(client, { closeOpened = false } = {}) {
               portErrors.set(client.port, message);
             }
           }
-          client.opened.delete(tabId);
-          forgetIdleTab(tabId);
-          if (leases.owner(tabId) === client) leases.release(tabId, client);
+          if (leases.owner(tabId) === client) leases.quarantine(tabId, client);
           continue;
         }
         try {
@@ -489,12 +536,12 @@ async function drainClient(client, { closeOpened = false } = {}) {
     // on disconnect, but never a tab another Harness has claimed meanwhile.
     if (closeOpened) {
       for (const tabId of [...client.opened]) {
+        if (leases.get(tabId)?.state === 'quarantined') continue;
         const owner = leases.owner(tabId);
         if (owner && owner !== client) { client.opened.delete(tabId); continue; }
         // A detached tab has no dialog listener, so closeTab briefly reattaches
         // for the forced close; a failure still falls back to plain removal.
-        noteClose(tabId, `disconnect ${client.port}`);
-        try { await controller.closeTab(tabId, undefined, { force: forceClose, attachIfNeeded: true }); }
+        try { await closeOnce(client, tabId, `disconnect ${client.port}`, beforeClose => controller.closeTab(tabId, undefined, { force: forceClose, attachIfNeeded: true, beforeClose })); }
         catch (error) {
           const message = String(error?.message ?? error).slice(0, 2000);
           if (!/No tab with id|Invalid tab ID/i.test(message)) {
@@ -502,8 +549,6 @@ async function drainClient(client, { closeOpened = false } = {}) {
             portErrors.set(client.port, message);
           }
         }
-        client.opened.delete(tabId);
-        forgetIdleTab(tabId);
       }
     }
   })();
@@ -526,17 +571,16 @@ async function storedHost() {
   }
 }
 
-async function startClient(client, { code, restoreEpoch, host: requestedHost } = {}) {
+async function startClient(client, { code, restoreEpoch, host: requestedHost, attempt = 0 } = {}) {
   const port = client.port;
-  const storedConnections = (await savedConnections()).connections;
-  const known = storedConnections.find(item => item.port === port);
+  if (reconnects.draining(port)) await reconnects.wait(client);
+  const { connections, enabled } = await savedConnections();
+  if (restoreEpoch !== undefined && !enabled) throw new Error(`COMMAND_CANCELED: automatic connection to port ${port} was disabled`);
+  const known = connections.find(item => item.port === port);
   // Prefer the address this port was paired with. A token is only ever sent to
   // the machine that issued it.
   const host = requestedHost ? normalizeServerHost(requestedHost) : known?.host ?? await storedHost();
   const staleRestore = () => restoreEpoch !== undefined && restoreEpoch !== lifecycleEpoch;
-  if (staleRestore()) throw new Error(`COMMAND_CANCELED: restore for port ${port} was canceled`);
-  if (!code && forgottenPorts.has(port)) throw new Error(`COMMAND_CANCELED: port ${port} was forgotten`);
-  const connections = storedConnections;
   if (staleRestore() || client.revoked) throw new Error(`COMMAND_CANCELED: connection to port ${port} was canceled`);
   if (!code && forgottenPorts.has(port)) throw new Error(`COMMAND_CANCELED: port ${port} was forgotten`);
   const saved = known;
@@ -556,6 +600,8 @@ async function startClient(client, { code, restoreEpoch, host: requestedHost } =
     client.host = host;
     return await new Promise((resolve, reject) => {
       let done = false;
+      let failed = false;
+      let connectedAt;
       let timer;
       const finish = (settle, value) => {
         if (done) return;
@@ -564,11 +610,18 @@ async function startClient(client, { code, restoreEpoch, host: requestedHost } =
         settle(value);
       };
       const fail = error => {
+        failed = true;
         finish(reject, error instanceof Error ? error : new Error(String(error)));
         try { socket.close(); } catch {}
       };
       timer = setTimeout(() => fail(new Error(`Connection to ${host}:${port} timed out. Check that a Harness bridge is listening there.`)), 6000);
       client.abortStart = () => fail(new Error(`COMMAND_CANCELED: connection to port ${port} was canceled`));
+      // Old hosts can dispatch immediately after ready. Hold only that socket's
+      // in-flight arrivals, never requeue commands after disconnect or timeout.
+      let initializing = false;
+      let acknowledge = false;
+      const early = new Map();
+      let earlySize = 0;
       socket.onopen = () => {
         if (!isCurrent(client, socket)) return;
         socket.send(JSON.stringify({ ...(code ? { type: 'pair', code } : { type: 'auth', token: saved.token }), version: chrome.runtime.getManifest().version, features: CAPABILITIES }));
@@ -579,17 +632,19 @@ async function startClient(client, { code, restoreEpoch, host: requestedHost } =
           if (typeof event.data !== 'string' || event.data.length > MAX_MESSAGE) throw new Error('Invalid bridge message');
           const message = JSON.parse(event.data);
           if (message.type === 'ready') {
+            if (initializing || done) throw new Error('Unexpected duplicate ready');
             if (message.protocol !== 1 || !isToken(message.token)) throw new Error('Unsupported bridge protocol');
+            initializing = true;
+            acknowledge = Array.isArray(message.features) && message.features.includes(READY_ACK);
             const name = cleanName(message.name);
             const persisted = await saveToken(client, port, message.token, name, host);
-            if (!persisted || !isCurrent(client, socket)) {
+            if (!persisted || done || !isCurrent(client, socket) || socket.readyState !== WebSocket.OPEN) {
               fail(new Error(`COMMAND_CANCELED: connection to port ${port} was canceled`));
               return;
             }
-            // A first pairing starts at the current message head; a reconnect
-            // keeps its saved cursor so messages that arrived offline are read.
-            if (client.persist.wasSaved === false) await initMessageCursor(client, port);
+            if (acknowledge) socket.send(JSON.stringify({ type: READY_ACK }));
             client.connected = true;
+            connectedAt = performance.now();
             client.persist.committed = true;
             client.version = chrome.runtime.getManifest().version;
             client.name = name ?? client.name ?? null;
@@ -603,9 +658,26 @@ async function startClient(client, { code, restoreEpoch, host: requestedHost } =
             client.lastError = String(message.error).slice(0, 2000);
             lastError = client.lastError;
             fail(new Error(client.lastError));
-          } else if (message.type === 'command' && client.connected) {
+          } else if (message.type === 'command') {
+            if (!client.connected) {
+              if (!initializing || done || acknowledge) throw new Error('Unexpected command before ready');
+              if (early.has(message.id)) throw new Error('DUPLICATE_COMMAND_ID');
+              if (early.size >= 32 || earlySize + event.data.length > MAX_MESSAGE) throw new Error('Too many commands before ready');
+              earlySize += event.data.length;
+              early.set(message.id, false);
+              try { await client.ready; } catch { return; } // Failed connection; nothing was dispatched.
+              const canceled = early.get(message.id);
+              early.delete(message.id);
+              if (!isCurrent(client, socket) || !client.connected || socket.readyState !== WebSocket.OPEN) return;
+              if (canceled || message.deadline <= Date.now()) {
+                const code = canceled ? 'COMMAND_CANCELED' : 'BROWSER_TIMEOUT';
+                sendResult(client, message, failResult(message.action, message, `${code}: command not dispatched during connection setup`));
+                return;
+              }
+            }
             await handleCommand(client, message);
           } else if (message.type === 'cancel') {
+            if (early.has(message.id)) early.set(message.id, true);
             if (typeof message.id === 'string') client.tasks.get(message.id)?.cancellation.abort();
           }
         } catch (error) {
@@ -615,15 +687,26 @@ async function startClient(client, { code, restoreEpoch, host: requestedHost } =
         }
       };
       socket.onerror = () => { client.lastError = `Cannot reach a Harness bridge on port ${port}.`; };
-      socket.onclose = () => {
+      socket.onclose = event => {
         if (clients.get(port) !== client || client.socket !== socket) {
           finish(reject, new Error(client.lastError || `Connection to port ${port} closed. Reconnect to continue.`));
           return;
         }
+        const trackCleanup = client.connected || attempt > 0;
         client.connected = false;
         clients.delete(port);
         updateBadge();
-        drainClient(client, { closeOpened: true }).catch(error => { lastError = String(error.message); });
+        const cleanup = drainClient(client, { closeOpened: true });
+        cleanup.catch(error => { lastError = String(error.message); });
+        if (trackCleanup) {
+          // A flapping host must not earn three more attempts on each brief
+          // handshake. A stable connection gets a fresh budget on its next loss.
+          const previous = connectedAt !== undefined && performance.now() - connectedAt >= 30000 ? 0 : attempt;
+          reconnects.lost(port, failed ? undefined : event?.code, previous, cleanup, next => {
+            if (clients.has(port) || forgottenPorts.has(port)) return;
+            connectPort(port, { restoreEpoch: lifecycleEpoch, host, attempt: next }).catch(() => {}); // connectPort records port errors.
+          });
+        }
         finish(reject, new Error(client.lastError || `Connection to port ${port} closed. Reconnect to continue.`));
       };
     });
@@ -645,6 +728,7 @@ function beginIntent(port) {
 }
 
 function connectPort(port, options = {}) {
+  reconnects.cancel(port);
   if (options.code) {
     forgottenPorts.delete(port);
     beginIntent(port);
@@ -654,11 +738,22 @@ function connectPort(port, options = {}) {
     // Same host: keep the live socket. A different host needs a new dial, and the
     // old token must not be replayed to the new machine.
     if (!options.host || options.host === existing.host) return Promise.resolve(existing);
-    return retireClient(existing).catch(() => {}).then(() => connectPort(port, options));
+    const epoch = lifecycleEpoch;
+    const intent = portIntents.get(port);
+    return retireClient(existing).then(() => {
+      if (epoch !== lifecycleEpoch || intent !== portIntents.get(port) || clients.has(port)) {
+        throw new Error('COMMAND_CANCELED: connection changed while switching hosts');
+      }
+      return connectPort(port, options);
+    });
   }
-  if (existing?.ready) return existing.ready;
+  // An explicit change of address or pairing code cannot reuse an automatic
+  // dial: it would silently authenticate the previously saved machine.
+  const replaceRestore = existing?.automatic && options.restoreEpoch === undefined && (options.code || options.host);
+  if (existing?.ready && !replaceRestore) return existing.ready;
   if (existing) retireClient(existing).catch(() => {});
   const client = createClient(port);
+  client.automatic = options.restoreEpoch !== undefined;
   clients.set(port, client);
   const start = startClient(client, options);
   const ready = start.finally(() => {
@@ -666,7 +761,7 @@ function connectPort(port, options = {}) {
     if (!client.connected && !client.revoked && clients.get(port) === client) clients.delete(port);
   });
   client.ready = ready;
-  ready.catch(error => { if (!/^COMMAND_CANCELED/.test(error.message)) portErrors.set(port, String(error.message).slice(0, 2000)); });
+  ready.catch(error => { if (!client.revoked && !/^COMMAND_CANCELED/.test(error.message)) portErrors.set(port, String(error.message).slice(0, 2000)); });
   return ready;
 }
 
@@ -758,19 +853,6 @@ async function readAgentMessages(client, message, args) {
   sendResult(client, message, { result: outcome });
 }
 
-async function initMessageCursor(client, port) {
-  await mutateStorage(async () => {
-    if (!isCurrent(client)) return;
-    const stored = await chrome.storage.local.get(MESSAGE_STORAGE_KEYS);
-    const messages = pruneMessages(validMessages(stored.agentMessages), Date.now());
-    const cursors = validMessageCursors(stored.agentCursors);
-    // A fresh pairing starts at the current head instead of replaying history;
-    // a reconnect keeps its saved cursor so offline messages still arrive.
-    cursors[String(port)] = messageSeq(stored, messages);
-    await chrome.storage.local.set({ agentCursors: cursors });
-  });
-}
-
 async function settleFailedLease(client, tabId, action, canceled = false) {
   if (tabId === undefined || leases.owner(tabId) !== client) return;
   // A failed command must never clear a tab that is waiting for native cleanup.
@@ -787,7 +869,8 @@ async function settleFailedLease(client, tabId, action, canceled = false) {
 async function tabBrief(tabId) {
   try {
     const tab = await chrome.tabs.get(tabId);
-    return { tabId, title: String(tab.title ?? '').slice(0, 300), url: String(tab.url ?? '').slice(0, 2000) };
+    const state = controller.attached.get(tabId);
+    return { tabId, title: responsePrefix(state, String(tab.title ?? ''), 300), url: responsePrefix(state, String(tab.url ?? ''), 2000) };
   } catch {
     return { tabId };
   }
@@ -828,11 +911,8 @@ async function cleanupOpenedTabs(client, args, signal) {
       // Close while the debugger session is still attached so a beforeunload
       // prompt can be accepted. closeTab removes the tab and drops local state;
       // the lease is released explicitly below.
-      noteClose(tabId, `cleanup ${client.port}`);
-      await controller.closeTab(tabId, signal, { force: forceClose, attachIfNeeded: true });
-      leases.release(tabId, client);
-      client.opened.delete(tabId);
-      forgetIdleTab(tabId);
+      signal.throwIfAborted();
+      await closeOnce(client, tabId, `cleanup ${client.port}`, beforeClose => controller.closeTab(tabId, signal, { force: forceClose, attachIfNeeded: true, beforeClose }), { signal });
       closed.push(brief);
     } catch (error) {
       const message = String(error?.message ?? error).slice(0, 500);
@@ -851,7 +931,7 @@ async function cleanupOpenedTabs(client, args, signal) {
     closed,
     kept,
     failed,
-    note: closed.length ? 'Closed tabs opened by this Harness. User-opened tabs and other Harnesses are untouched.' : 'No tabs opened by this Harness were open.',
+    note: failed.length ? 'Some closes were not confirmed; inspect the tab list.' : closed.length ? 'Closed tabs opened by this Harness. User-opened tabs and other Harnesses are untouched.' : 'No tabs opened by this Harness were open.',
   };
 }
 
@@ -905,8 +985,8 @@ async function handleCommand(client, message) {
     sendResult(client, message, failResult(action, message, 'TAB_LEASE_CLOSING: this tab is being cleaned up; retry after cleanup settles'));
     return;
   }
-  if (tabId !== undefined && idleClosing.has(tabId)) {
-    sendResult(client, message, failResult(action, message, 'TAB_BUSY: this tab is being closed as idle; retry in a moment'));
+  if (tabId !== undefined && closingTabs.has(tabId)) {
+    sendResult(client, message, failResult(action, message, 'TAB_BUSY: this tab is being closed; inspect it before retrying'));
     return;
   }
   if (tabId !== undefined && busyTabs.has(tabId)) {
@@ -918,7 +998,10 @@ async function handleCommand(client, message) {
       leases.acquire(tabId, client);
       // A tab opened by another session is no longer idle bookkeeping for that
       // session once this connection takes it over.
-      if (!client.opened.has(tabId)) forgetIdleTab(tabId);
+      if (!client.opened.has(tabId)) {
+        for (const other of clients.values()) other.opened.delete(tabId);
+        forgetIdleTab(tabId);
+      }
     } catch (error) { sendResult(client, message, failResult(action, message, error)); return; }
   } else if (action === 'release' || action === 'close') {
     const owner = tabId === undefined ? undefined : leases.owner(tabId);
@@ -936,7 +1019,18 @@ async function handleCommand(client, message) {
   const task = { id, client, tabId, cancellation, done };
   client.tasks.set(id, task);
   if (tabId !== undefined) busyTabs.set(tabId, task);
-  const deadline = setTimeout(() => cancellation.abort(), message.deadline - Date.now());
+  // Reuse the command cancellation so late native input stays locked until
+  // debugger cleanup. Never resolve a competing timeout promise early.
+  const commandMs = message.deadline - Date.now();
+  const planMs = action === 'batch' ? args.budget?.timeoutMs : undefined;
+  const expires = performance.now() + (planMs ?? Infinity);
+  let planExpired = false;
+  const expire = () => {
+    if (cancellation.signal.aborted) return;
+    planExpired = planMs !== undefined && planMs < commandMs;
+    cancellation.abort();
+  };
+  const deadline = setTimeout(expire, Math.min(commandMs, planMs ?? Infinity));
   let response;
   let releaseInput;
   let openedTabId;
@@ -955,6 +1049,11 @@ async function handleCommand(client, message) {
   };
   const options = {
     stats,
+    checkLease() {
+      if (performance.now() >= expires) expire();
+      cancellation.signal.throwIfAborted();
+      if (leases.owner(tabId) !== client || busyTabs.get(tabId) !== task || client.tasks.get(id) !== task) throw new Error('TAB_NOT_LEASED: ownership changed during batch');
+    },
     async withInput(work) {
       if (releaseInput) return work();
       await beginInput();
@@ -985,13 +1084,21 @@ async function handleCommand(client, message) {
     const commandArgs = action === 'close' && args.force === undefined
       ? { ...args, force: await forceCloseBeforeUnload() }
       : args;
-    if (action === 'close' && tabId !== undefined) noteClose(tabId, `chat ${client.port}`);
-    response = { result: action === 'cleanup' ? await cleanupOpenedTabs(client, args, cancellation.signal) : await controller.execute(action, commandArgs, cancellation.signal, options) };
-    if (action === 'close' && tabId !== undefined) { client.opened.delete(tabId); forgetIdleTab(tabId); }
+    const execute = () => controller.execute(action, commandArgs, cancellation.signal, options);
+    if (action === 'close') response = { result: await closeOnce(client, tabId, `chat ${client.port}`, beforeClose => {
+      options.beforeClose = beforeClose;
+      return execute();
+    }, { manual: true, signal: cancellation.signal }) };
+    else response = { result: action === 'cleanup' ? await cleanupOpenedTabs(client, args, cancellation.signal) : await execute() };
   } catch (error) {
     response = failResult(action, message, error);
   } finally {
     clearTimeout(deadline);
+    if (planExpired) {
+      const error = new Error('PLAN_TIMEOUT: worker budget exhausted; inspect the page before continuing, do not replay the plan');
+      error.failure = { code: 'PLAN_TIMEOUT', message: error.message, actionSent: null, retry: 'inspect' };
+      response = failResult(action, message, error);
+    }
     try {
       if (tabId !== undefined && leases.owner(tabId) === client && (cancellation.signal.aborted || controller.pendingCleanup.has(tabId))) {
         // A canceled command detaches without reporting a release: the bridge
@@ -1008,9 +1115,11 @@ async function handleCommand(client, message) {
           leases.quarantine(tabId, client);
           client.lastError = 'BROWSER_CLEANUP_PENDING: native cleanup did not settle; reload the extension before touching this tab';
           portErrors.set(client.port, client.lastError);
-        } else if (action === 'close') leases.quarantine(tabId, client);
-        // A canceled command keeps its lease; see settleFailedLease.
-        else if (!cancellation.signal.aborted) leases.release(tabId, client);
+        } else if (leases.get(tabId)?.state !== 'quarantined' && (action === 'close' || !cancellation.signal.aborted)) {
+          // The host drops its claim on close. Only a close canceled before
+          // dispatch may hand the tab back; sent closes stay quarantined.
+          leases.release(tabId, client);
+        }
       }
     } finally {
       client.tasks.delete(id);
@@ -1042,6 +1151,7 @@ async function handleCommand(client, message) {
 
 async function disconnectAll() {
   lifecycleEpoch++;
+  reconnects.clear();
   portErrors.clear();
   const current = [...clients.values()];
   const oldClients = new Set(current);
@@ -1081,6 +1191,7 @@ async function forgetConnection(port) {
   // before the first await. A concurrent explicit pairing must not receive the
   // soon-to-retire client.
   lifecycleEpoch++;
+  reconnects.cancel(port);
   forgottenPorts.add(port);
   const intent = beginIntent(port);
   portErrors.delete(port);
@@ -1119,7 +1230,7 @@ async function restoreConnections() {
     // after disconnect or forget.
     await Promise.allSettled(connections.slice(0, MAX_CONNECTIONS).map(({ port }) => {
       if (epoch !== lifecycleEpoch) return null;
-      if (clients.get(port)?.connected) return null;
+      if (clients.get(port)?.connected || reconnects.draining(port)) return null;
       return connectPort(port, { restoreEpoch: epoch }).catch(error => { lastError = String(error.message).slice(0, 2000); });
     }));
     if (epoch !== lifecycleEpoch) { updateBadge(); return; }
@@ -1189,13 +1300,16 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       version: chrome.runtime.getManifest().version,
       error: lastError,
       idle: await idleSummary(),
-      tabs: (await chrome.tabs.query({})).filter(tab => controller.attached.has(tab.id)).map(tab => ({ id: tab.id, title: tab.title, attached: true })),
+      tabs: (await chrome.tabs.query({})).filter(tab => controller.attached.has(tab.id)).map(tab => ({ id: tab.id,
+        title: responsePrefix(controller.attached.get(tab.id), String(tab.title ?? ''), 300), attached: true })),
     };
   })().then(result => respond({ ok: true, ...result }), error => respond({ ok: false, error: error.message }));
   return true;
 });
 
 chrome.tabs.onRemoved.addListener(tabId => {
+  if (leases.get(tabId)?.state === 'quarantined') leases.release(tabId);
+  for (const client of clients.values()) client.opened.delete(tabId);
   forgetIdleTab(tabId);
 });
 chrome.storage.onChanged.addListener((changes, area) => {

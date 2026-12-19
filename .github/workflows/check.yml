@@ -20,6 +20,9 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run check
       - run: npm test
+      - name: Verify AX benchmark results (timings are diagnostic)
+        if: matrix.os == 'ubuntu-latest' && matrix.node == 24
+        run: node scripts/bench-ax.mjs
       - run: npm pack --dry-run
   package:
     runs-on: ubuntu-latest

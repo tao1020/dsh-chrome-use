@@ -1,0 +1,56 @@
+// Shared by the host renderer and the worker's delta cost check. No aliases
+// or session state: every target
+// remains directly copyable, including when rendering a persisted old result.
+const attributes = ['checked', 'disabled', 'expanded', 'selected', 'required', 'frame', 'frameUrl'];
+const known = new Set(['ref', 'name', 'role', ...attributes]);
+
+function table(elements) {
+  if (!Array.isArray(elements) || elements.length < 8 || elements.length > 2000) return;
+  const first = elements[0];
+  const present = new Set();
+  const shared = new Set();
+  for (const row of elements) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return;
+    for (const key of Object.keys(row)) {
+      const value = row[key];
+      if (!known.has(key) || (typeof value !== 'string' && typeof value !== 'boolean')) return;
+      present.add(key);
+      if (row === first && key !== 'name' && key !== 'ref') shared.add(key);
+    }
+  }
+  const common = {};
+  for (const key of shared) {
+    if (elements.every(row => row[key] === first[key])) common[key] = first[key];
+  }
+  const varying = key => present.has(key) && !Object.hasOwn(common, key);
+  const columns = ['ref', 'role', 'name'].filter(varying);
+  const optional = attributes.filter(varying);
+  const rows = elements.map(row => {
+    const cells = columns.map(key => row[key] ?? null);
+    let extra;
+    for (const key of optional) {
+      if (Object.hasOwn(row, key)) (extra ??= {})[key] = row[key];
+    }
+    if (extra) cells.push(extra);
+    return cells;
+  });
+  if (optional.length) columns.push('attributes');
+  return { columns, common, rows };
+}
+
+// JSON already quotes CR, LF, quotes and backslashes. Also prevent page text
+// from introducing visual line breaks or changing the direction of nearby refs.
+function escapeControls(text) {
+  return text.replace(/[\u0085\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g,
+    c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
+
+export function renderAx(value) {
+  const original = JSON.stringify(value);
+  const elements = table(value?.elements);
+  if (elements) {
+    const compact = JSON.stringify({ ...value, elements });
+    if (compact.length + 32 < original.length) return escapeControls(compact);
+  }
+  return escapeControls(original);
+}

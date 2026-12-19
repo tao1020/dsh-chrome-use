@@ -3,15 +3,18 @@ import { randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto
 import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
-import { PORT, MAX_MESSAGE, DEADLINE_MS, PARALLEL_TABS, HANDOFF_WAIT, MESSAGE_UNREAD_MAX, CAPABILITIES } from '../extension/protocol.js';
+import { PORT, MAX_MESSAGE, DEADLINE_MS, PARALLEL_TABS, HANDOFF_WAIT, MESSAGE_UNREAD_MAX, CAPABILITIES, READY_ACK, AX_DELTA, BATCH_PREFLIGHT, LOCAL_PLAN, PLAN_BUDGET, VERIFIED_RESUME, CONTENT_PAGES, VISUAL_PREVIEW, PASTE_ONCE, VERIFIED_FILL } from '../extension/protocol.js';
 import { classifyPairingCode, generatePairingCode, normalizePairingCode } from '../extension/pairing-code.js';
 import { portStateDir, preferencePath, readPreferredPort, writePreferredPort } from './port-selector.js';
 import { DEFAULT_HOST, normalizeServerHost } from '../extension/host.js';
 import { BrowserPerformance } from './performance.js';
+import { TabReads } from './tab-reads.js';
 
 const equal = (a, b) => typeof a === 'string' && typeof b === 'string' && a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 const extensionOrigin = /^chrome-extension:\/\/[a-p]{32}$/;
 const CLAIM_WAIT_MS = 10000;
+const MAX_PENDING = 64;
+const MAX_WAITERS_PER_TAB = 16;
 // How long to wait for a previous incumbent of the same port to let go. The
 // port itself never changes; only the wait does.
 const BIND_ATTEMPTS = 20;
@@ -62,6 +65,7 @@ export class Bridge {
     // One in-flight command per tab. Commands without a tabId may run together.
     this.pending = new Map();
     this.performance = new BrowserPerformance();
+    this.tabReads = new TabReads();
     this.busyTabs = new Map();
     // Chats queue here when they want a tab another chat already claimed.
     this.claimWaiters = new Map();
@@ -191,7 +195,7 @@ export class Bridge {
 
   status() {
     return {
-      connected: this.peer?.readyState === WebSocket.OPEN,
+      connected: this.peer?.authenticated === true && this.peer.readyState === WebSocket.OPEN,
       port: this.port,
       bindHost: this.bindHost,
       extensionVersion: this.peer?.extensionVersion ?? null,
@@ -240,10 +244,18 @@ export class Bridge {
       }
     });
     client.on('message', async (bytes, binary) => {
+      if (this.closed || client.readyState !== WebSocket.OPEN || (client.authenticating && this.peer !== client)) return;
       try {
         if (binary) throw new Error('INVALID_MESSAGE');
         const message = JSON.parse(bytes.toString());
         if (!message || typeof message !== 'object' || Array.isArray(message)) throw new Error('INVALID_MESSAGE');
+        if (client.awaitingReady) {
+          if (message.type !== READY_ACK) throw new Error('READY_ACK_REQUIRED');
+          client.awaitingReady = false;
+          client.authenticated = true;
+          clearTimeout(timer);
+          return;
+        }
         if (!client.authenticated) {
           if (client.authenticating) throw new Error('AUTH_IN_PROGRESS');
           client.authenticating = true;
@@ -285,13 +297,16 @@ export class Bridge {
           }
           if (client.readyState !== WebSocket.OPEN || this.closed) throw new Error('BROWSER_DISCONNECTED');
           this.identity = identity;
-          client.authenticated = true;
           client.extensionVersion = typeof message.version === 'string' && /^\d+(\.\d+){0,3}$/.test(message.version) ? message.version : null;
           client.features = Array.isArray(message.features) ? message.features.filter(feature => typeof feature === 'string' && feature.length <= 60).slice(0, 40) : [];
           client.parallel = client.features.includes(PARALLEL_TABS);
           this.lastError = undefined;
-          clearTimeout(timer);
-          client.send(JSON.stringify({ type: 'ready', token: identity.token, protocol: 1, ...(this.name ? { name: this.name } : {}) }));
+          client.awaitingReady = client.features.includes(READY_ACK);
+          client.authenticated = !client.awaitingReady;
+          if (client.authenticated) clearTimeout(timer);
+          const ready = { type: 'ready', token: identity.token, protocol: 1, ...(this.name ? { name: this.name } : {}) };
+          if (client.awaitingReady) ready.features = CAPABILITIES.filter(feature => client.features.includes(feature));
+          client.send(JSON.stringify(ready));
           return;
         }
         if (message.type === 'inbox') {
@@ -375,6 +390,10 @@ export class Bridge {
         reject(new Error('TAB_CLAIM_PENDING: this chat is already waiting for the tab; await its first claim'));
         return;
       }
+      if (queue.length >= MAX_WAITERS_PER_TAB || (!queue.length && this.claimWaiters.size >= MAX_PENDING)) {
+        reject(new Error('BROWSER_BUSY: tab claim queue is full; nothing was sent'));
+        return;
+      }
       let timer;
       let abort;
       const waiter = { owner, done: false, finish: error => {
@@ -422,6 +441,10 @@ export class Bridge {
   }
 
   async call(action, args, owner, signal = new AbortController().signal) {
+    const peer = this.peer;
+    const share = action === 'tabs' && owner && peer?.authenticated && peer.parallel === true &&
+      peer.readyState === WebSocket.OPEN && args && Object.getPrototypeOf(args) === Object.prototype && !Object.keys(args).length;
+    if (!share) this.tabReads.flush();
     if (action === 'performance') {
       signal.throwIfAborted();
       if (!owner) throw new Error('MISSING_CHAT_ID');
@@ -431,9 +454,16 @@ export class Bridge {
     let metrics;
     let ok = false;
     try {
-      const result = await this.dispatch(action, args, owner, signal, value => {
+      const observe = value => {
         if (value && typeof value === 'object' && Number.isFinite(value.browserMs)) metrics = value;
-      });
+      };
+      const result = share
+        ? await this.tabReads.schedule(peer, owner, signal, observe, async (cancel, received) => {
+          if (this.closed) throw new Error('BRIDGE_STOPPED');
+          if (this.peer !== peer) throw new Error('BROWSER_DISCONNECTED: connection changed before tab read');
+          return this.dispatch('tabs', {}, owner, cancel, received);
+        })
+        : await this.dispatch(action, args, owner, signal, observe);
       ok = result.completed !== false && result.expectation?.matched !== false;
       return result;
     } finally {
@@ -454,6 +484,7 @@ export class Bridge {
     let reserved = false;
     let acquired = false;
     let closing = false;
+    let confirmedClosed = false;
     let id;
     let timer;
     let abort;
@@ -474,6 +505,32 @@ export class Bridge {
       if (this.peer !== peer || !peer.authenticated || peer.readyState !== WebSocket.OPEN) throw new Error('BROWSER_NOT_CONNECTED: the extension disconnected; nothing was changed');
       // A queued claim may resume after another legacy command started.
       if (!parallel && this.pending.size) throw new Error('BROWSER_BUSY: another command is running; wait for its result');
+      if (this.pending.size >= MAX_PENDING) throw new Error('BROWSER_BUSY: connection command limit reached; nothing was sent');
+      if (!peer.features?.includes(VERIFIED_FILL) && (action === 'fill' || action === 'fill_many' ||
+          (action === 'batch' && args.steps.some(step => step.action === 'fill' || step.action === 'fill_many')))) {
+        throw new Error('ACTION_NOT_ALLOWED: upgrade the extension for verified fill; no steps sent');
+      }
+      if ((action === 'paste' || (action === 'batch' && args.steps.some(step => step.action === 'paste'))) && !peer.features?.includes(PASTE_ONCE)) {
+        throw new Error('ACTION_NOT_ALLOWED: upgrade the extension for single-dispatch paste; no steps sent');
+      }
+      if (action === 'screenshot' && args.preview && !peer.features?.includes(VISUAL_PREVIEW)) {
+        throw new Error('ACTION_NOT_ALLOWED: extension does not support visual preview; no capture sent');
+      }
+      if (action === 'content' && (args.contentId !== undefined || args.offset !== undefined || args.format === 'table') && !peer.features?.includes(CONTENT_PAGES)) {
+        throw new Error('ACTION_NOT_ALLOWED: extension does not support content pages; no request sent');
+      }
+      if (action === 'batch' && args.plan && !peer.features?.includes(LOCAL_PLAN)) {
+        throw new Error('ACTION_NOT_ALLOWED: extension does not support local plans; no steps sent');
+      }
+      if (action === 'batch' && args.resume && !peer.features?.includes(VERIFIED_RESUME)) {
+        throw new Error('ACTION_NOT_ALLOWED: extension does not support verified resume; no steps sent');
+      }
+      if (action === 'batch' && args.budget && !peer.features?.includes(PLAN_BUDGET)) {
+        throw new Error('ACTION_NOT_ALLOWED: extension does not support plan budgets; no steps sent');
+      }
+      if (action === 'batch' && !peer.features?.includes(BATCH_PREFLIGHT) && args.steps.some(step => step.args?.expect || step.action === 'fill_many')) {
+        throw new Error('ACTION_NOT_ALLOWED: this extension cannot safely verify nested clicks or stop on partial forms; use separate tools or upgrade the extension');
+      }
       id = randomUUID();
       if (action === 'close' && tabId !== undefined) {
         this.closingTabs.add(tabId);
@@ -516,6 +573,10 @@ export class Bridge {
         timer = setTimeout(() => uncertain('BROWSER_TIMEOUT'), deadlineMs);
         abort = () => uncertain('CANCELED');
         signal.addEventListener('abort', abort, { once: true });
+        if (action === 'snapshot' && args.baselineId !== undefined && !peer.features?.includes(AX_DELTA)) {
+          args = { ...args };
+          delete args.baselineId;
+        }
         peer.send(JSON.stringify({ type: 'command', id, action, args, deadline: Date.now() + deadlineMs }));
       });
       // A received result wins a simultaneous cancellation; preserve ownership
@@ -528,6 +589,7 @@ export class Bridge {
         acquired = true;
       }
       if (action === 'release') this.releaseClaim(args.tabId, owner);
+      if (closing) confirmedClosed = result.closed === true;
       // A doctor run right after a failure should explain why the tab detached,
       // not just report that it is not attached.
       if (action === 'doctor' && tabId !== undefined) {
@@ -546,7 +608,7 @@ export class Bridge {
       return result;
     } catch (error) {
       // The extension lost its debugger session; free the claim so the next chat can attach.
-      if (action === 'release' && /^TAB_NOT_ATTACHED/.test(error.message)) this.releaseClaim(args.tabId, owner);
+      if (this.peer === peer && action === 'release' && /^TAB_NOT_ATTACHED/.test(error.message)) this.releaseClaim(args.tabId, owner);
       throw error;
     } finally {
       clearTimeout(timer);
@@ -555,13 +617,13 @@ export class Bridge {
       if (id && !cleaningUp) this.pending.delete(id);
       if (!cleaningUp && tabId !== undefined && this.busyTabs.get(tabId) === id) this.busyTabs.delete(tabId);
       // Failed claims release their reservation, but canceled work retains its busy lock.
-      if (action === 'claim' && reserved && !acquired) this.releaseClaim(tabId, owner);
-      if (closing) {
+      if (this.peer === peer && action === 'claim' && reserved && !acquired) this.releaseClaim(tabId, owner);
+      if (this.peer === peer && closing) {
         this.closingTabs.delete(tabId);
         this.claims.delete(tabId);
-        this.rejectWaiters(tabId, new Error('TAB_CLOSED: the tab was closed; claim another tab'));
+        this.rejectWaiters(tabId, new Error(confirmedClosed ? 'TAB_CLOSED: the tab was closed; claim another tab' : 'CLOSE_OUTCOME_UNKNOWN: inspect the tab list before claiming again'));
       }
-      if (tabId !== undefined) this.wake(tabId);
+      if (this.peer === peer && tabId !== undefined) this.wake(tabId);
     }
   }
 

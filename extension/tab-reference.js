@@ -80,10 +80,20 @@ async function askOffscreen(message, failure) {
 }
 
 // Read the clipboard without ever exposing its text to the caller's output.
+export function boundedClipboard(text) {
+  if (typeof text !== 'string') throw new Error('CLIPBOARD_READ_FAILED: expected plain text');
+  if (text.length > 65536) throw new Error('CLIPBOARD_TOO_LARGE: maximum 65536 UTF-16 units; no input sent');
+  return text;
+}
+
 export async function readClipboardText() {
-  const response = await askOffscreen({ type: CLIPBOARD_READ_MESSAGE }, 'CLIPBOARD_READ_FAILED');
-  if (typeof response.text !== 'string') throw new Error('CLIPBOARD_READ_FAILED: the offscreen page returned no text');
-  return response.text;
+  try {
+    const response = await askOffscreen({ type: CLIPBOARD_READ_MESSAGE }, 'CLIPBOARD_READ_FAILED');
+    return boundedClipboard(response.text);
+  } catch (error) {
+    if (String(error?.message).startsWith('CLIPBOARD_TOO_LARGE:')) throw new Error('CLIPBOARD_TOO_LARGE: maximum 65536 UTF-16 units; no input sent');
+    throw new Error('CLIPBOARD_READ_FAILED: unable to read clipboard text');
+  }
 }
 
 export async function copyTabReference(tab) {

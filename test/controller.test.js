@@ -47,8 +47,8 @@ function fixture(overrides = {}) {
           if (params.functionDeclaration.includes('window.scrollX')) return { result: { value: { x: 10, y: 20, top: 120, left: 30, width: 100, height: 50, pageHeight: 3000 } } };
           // fill reads the value back; report that a typed text stuck.
           if (params.functionDeclaration.includes('JSON.stringify({ value:')) {
-            const typed = calls.some(([name]) => name === 'Input.insertText');
-            return { result: { value: JSON.stringify({ value: typed ? 'typed' : '', type: 'text' }) } };
+            const last = calls.findLast(([name, p]) => name === 'Input.insertText' || (name === 'Input.dispatchKeyEvent' && p.key === 'Backspace'));
+            return { result: { value: JSON.stringify({ value: last?.[1].text ?? '', type: 'text' }) } };
           }
           return { result: { value: params.functionDeclaration.includes('getBoundingClientRect') ? { x: 20, y: 30, tag: 'INPUT', type: 'text' } : true } };
         }
@@ -61,16 +61,14 @@ function fixture(overrides = {}) {
 }
 // Emulates a same-site subframe for the isolated-world path: the count query,
 // the paged collector and the action guard all run through Runtime.evaluate.
-function frameWorld(names, options = {}) {
+function frameWorld(names) {
+  const world = {};
+  const nodes = names.map(innerText => ({ tagName: 'BUTTON', isConnected: true, innerText, getAttribute: () => null, click() {} }));
   return params => {
     const expression = String(params.expression);
-    if (expression.includes('node.click()')) return { result: { value: 'OK' } };
-    if (expression.includes('const label =')) return { result: { value: JSON.stringify(options.guard ?? { label: names[0] ?? '', role: 'button' }) } };
-    if (/\.length\s*$/.test(expression.trim())) return { result: { value: names.length } };
-    const slice = expression.match(/nodes\.slice\((\d+),\s*(\d+)\)/);
-    const offset = slice ? Number(slice[1]) : 0;
-    const end = slice ? Number(slice[2]) : names.length;
-    return { result: { value: JSON.stringify(names.slice(offset, end).map((name, position) => ({ index: offset + position, role: 'button', name }))) } };
+    if (!params.contextId) return { result: { value: null } };
+    const run = new Function('document', 'globalThis', `return ${expression}`);
+    return { result: { value: run({ querySelectorAll: () => nodes }, world) } };
   };
 }
 
@@ -179,7 +177,7 @@ test('emulation applies viewport, media, network, CPU, timezone and locale', asy
   assert.equal(network[1].latency, 400);
   assert.equal(network[1].offline, false);
   assert.ok(calls.some(([method, params]) => method === 'Emulation.setCPUThrottlingRate' && params.rate === 4));
-  assert.ok(calls.some(([method, params]) => method === 'Emulation.setTimezoneOverride' && params.timezone === 'Asia/Tokyo'));
+  assert.ok(calls.some(([method, params]) => method === 'Emulation.setTimezoneOverride' && params.timezoneId === 'Asia/Tokyo'));
   assert.ok(calls.some(([method, params]) => method === 'Emulation.setLocaleOverride' && params.locale === 'ja-JP'));
 });
 test('emulation accumulates per tab, is reported by doctor and cleared on release', async () => {
@@ -199,15 +197,28 @@ test('emulation accumulates per tab, is reported by doctor and cleared on releas
 test('emulation reset clears every override', async () => {
   const { controller, calls } = fixture();
   await controller.execute('claim', { tabId: 7 });
-  await controller.execute('emulate', { tabId: 7, width: 390, height: 844, network: 'offline' });
+  await controller.execute('emulate', { tabId: 7, width: 390, height: 844, network: 'offline', timezone: 'Asia/Tokyo' });
   const result = await controller.execute('emulate', { tabId: 7, reset: true });
   assert.equal(result.cleared, true);
   assert.equal(controller.attached.get(7).emulation, null);
+  assert.deepEqual(calls.filter(([method]) => method === 'Emulation.setTimezoneOverride').at(-1)[1], { timezoneId: '' });
   assert.ok(calls.some(([method]) => method === 'Emulation.clearDeviceMetricsOverride'));
   const network = calls.filter(([method]) => method === 'Network.emulateNetworkConditions').at(-1);
   assert.equal(network[1].offline, false);
   assert.equal(network[1].downloadThroughput, -1);
 });
+test('restricted timezone and locale methods cannot block viewport changes or reset', async () => {
+  const denied = () => { throw new Error('only available to trusted clients'); };
+  const { controller, calls } = fixture({ 'Emulation.setTimezoneOverride': denied, 'Emulation.setLocaleOverride': denied });
+  await controller.execute('claim', { tabId: 7 });
+  await controller.execute('emulate', { tabId: 7, width: 640, height: 480 });
+  await controller.execute('emulate', { tabId: 7, reset: true });
+  assert.ok(!calls.some(([method]) => /set(Timezone|Locale)Override/.test(method)));
+  await assert.rejects(controller.execute('emulate', { tabId: 7, timezone: 'Asia/Tokyo' }), /EMULATION_FAILED: .*trusted clients/);
+  assert.equal(controller.attached.get(7).emulation, null);
+  await controller.execute('emulate', { tabId: 7, reset: true });
+});
+
 test('emulation rejects a half viewport and a viewport-less first call', async () => {
   const { controller } = fixture();
   await controller.execute('claim', { tabId: 7 });
@@ -352,6 +363,50 @@ test('close skips the beforeunload dialog by closing the target directly', async
   assert.ok(calls.some(([method, params]) => method === 'Target.closeTarget' && params.targetId === 'target-7'));
   assert.ok(!calls.some(([method]) => method === 'tabs.remove'));
 });
+test('cancel during target lookup never falls through to tab removal', async () => {
+  const cancel = new AbortController();
+  const { controller, calls } = fixture({ 'Target.getTargetInfo': () => { cancel.abort(); return {}; } });
+  await controller.execute('claim', { tabId: 7 });
+  const state = controller.attached.get(7);
+  await assert.rejects(controller.execute('close', { tabId: 7 }, cancel.signal), /CANCELED|aborted/i);
+  assert.equal(calls.filter(([name]) => name === 'tabs.remove' || name === 'Target.closeTarget').length, 0);
+  assert.equal(state.acceptBeforeUnload, false);
+  assert.equal(controller.attached.has(7), false);
+  assert.equal(calls.filter(([name]) => name === 'detach').length, 1);
+});
+
+test('accepting an existing leave dialog does not close a new document or leak the debugger', async () => {
+  const { controller, calls, listeners } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  listeners.event({ tabId: 7 }, 'Page.javascriptDialogOpening', { type: 'beforeunload', message: 'Leave?' });
+  await assert.rejects(controller.execute('close', { tabId: 7 }), /CLOSE_OUTCOME_UNKNOWN/);
+  assert.equal(calls.filter(([name]) => name === 'Page.handleJavaScriptDialog').length, 1);
+  assert.ok(!calls.some(([name]) => name === 'tabs.remove' || name === 'Target.closeTarget'));
+  assert.equal(calls.filter(([name]) => name === 'detach').length, 1);
+});
+
+test('a lost target close reply never triggers a second close', async () => {
+  const { controller, calls } = fixture({
+    'Target.getTargetInfo': () => ({ targetInfo: { targetId: 'page' } }),
+    'Target.closeTarget': () => { throw new Error('reply lost'); },
+  });
+  await controller.execute('claim', { tabId: 7 });
+  await assert.rejects(controller.execute('close', { tabId: 7 }), error => {
+    assert.equal(error.failure.retry, 'inspect');
+    assert.equal(error.failure.actionSent, null);
+    return true;
+  });
+  assert.equal(calls.filter(([name]) => name === 'Target.closeTarget').length, 1);
+  assert.ok(!calls.some(([name]) => name === 'tabs.remove'));
+});
+
+test('automatic close uses a real signal and falls back only on failed discovery', async () => {
+  const { controller, calls } = fixture({ 'Target.getTargetInfo': () => { throw new Error('unsupported'); } });
+  await controller.closeTab(7, undefined, { attachIfNeeded: true });
+  assert.equal(calls.filter(([name]) => name === 'Target.getTargetInfo').length, 1);
+  assert.equal(calls.filter(([name]) => name === 'tabs.remove').length, 1);
+});
+
 test('close auto-accepts a beforeunload prompt by default', async () => {
   const { controller, api, calls, listeners } = fixture();
   await controller.execute('claim', { tabId: 7 });
@@ -496,6 +551,166 @@ test('drag toText also searches open shadow roots for the drop target', async ()
   await controller.execute('drag', { tabId: 7, fromRef: snapshot.elements[0].ref, toText: 'Drop here' });
   const planExpression = expressions.find(text => text.includes('aIn'));
   assert.match(planExpression, /shadowRoot/);
+});
+
+const flushWait = () => new Promise(resolve => setImmediate(resolve));
+
+for (const action of ['wait', 'assert']) {
+  test(`${action} rechecks a URL change during tabs.get and wakes on same-document navigation`, async t => {
+    const { controller, api, listeners } = fixture();
+    await controller.execute('claim', { tabId: 7 });
+    const state = controller.attached.get(7);
+    state.mainFrameId = 'main';
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
+    let reads = 0;
+    let url = 'https://example.com/start';
+    api.tabs.get = async () => {
+      if (++reads === 2) { // The first read is the common URL safety check.
+        listeners.event({ tabId: 7 }, 'Page.frameNavigated', { frame: { id: 'main' } });
+        return { id: 7, url: 'https://example.com/done' }; // stale hit
+      }
+      return { id: 7, url };
+    };
+    const waiting = controller.execute(action, { tabId: 7, urlContains: '/done', timeoutMs: 1000 });
+    await flushWait();
+    assert.equal(reads, 3);
+    assert.equal(state.waitEvents.size, 1);
+    listeners.event({ tabId: 7 }, 'Page.navigatedWithinDocument', { frameId: 'child', url: 'https://example.com/done' });
+    await flushWait();
+    assert.equal(reads, 3);
+    url = 'https://example.com/done';
+    listeners.event({ tabId: 7 }, 'Page.navigatedWithinDocument', { frameId: 'main' });
+    await flushWait();
+    assert.equal(state.waitEvents.size, 0);
+    assert.equal((await waiting).waitedMs, 0);
+  });
+}
+
+test('a missed navigation event still falls back to a URL read', async t => {
+  const { controller, api } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
+  const pending = controller.execute('wait', { tabId: 7, urlContains: '/done' });
+  await flushWait();
+  api.tabs.get = async id => ({ id, url: 'https://example.com/done' });
+  t.mock.timers.tick(250);
+  assert.equal((await pending).waitedMs, 250);
+  assert.equal(controller.attached.get(7).waitEvents.size, 0);
+});
+
+test('a replacement attachment during URL preflight never receives the old navigation', async () => {
+  const { controller, api, calls, listeners } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const get = api.tabs.get;
+  api.tabs.get = async id => {
+    api.tabs.get = get;
+    listeners.detach({ tabId: id }, 'target_closed');
+    await controller.execute('claim', { tabId: id });
+    return get(id);
+  };
+  await assert.rejects(controller.perform('navigate', { tabId: 7, url: 'https://example.com/new' }), /TAB_NOT_ATTACHED/);
+  assert.ok(!calls.some(([method]) => method === 'Page.navigate'));
+});
+
+test('failed and canceled reloads stop their load listener without replay', async () => {
+  let fail = true;
+  const { controller, calls } = fixture({ 'Page.reload': () => { if (fail) throw new Error('reload failed'); return {}; } });
+  await controller.execute('claim', { tabId: 7 });
+  const state = controller.attached.get(7);
+  const reload = signal => controller.execute('history', { tabId: 7, action: 'reload' }, signal);
+  await assert.rejects(reload(), /reload failed/);
+  assert.equal(state.waitEvents.size, 0);
+  fail = false;
+  const cancel = new AbortController();
+  const pending = reload(cancel.signal);
+  await flushWait();
+  assert.equal(state.waitEvents.size, 1);
+  cancel.abort();
+  await assert.rejects(pending, /COMMAND_CANCELED/);
+  assert.equal(state.waitEvents.size, 0);
+  assert.equal(calls.filter(([method]) => method === 'Page.reload').length, 2);
+});
+
+test('network idle schedules the exact remaining quiet time and rechecks intervening traffic', async t => {
+  const { controller, listeners } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const state = controller.attached.get(7);
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
+  const event = (method, requestId) => listeners.event({ tabId: 7 }, `Network.${method}`, { requestId, request: { url: 'https://example.com/path' } });
+  event('requestWillBeSent', 'first');
+  let result;
+  const waiting = controller.execute('wait', { tabId: 7, networkIdle: true, timeoutMs: 2000 }).then(value => { result = value; });
+  await flushWait();
+  assert.equal(state.waitEvents.size, 1);
+  t.mock.timers.tick(117);
+  event('loadingFinished', 'first');
+  await flushWait();
+  t.mock.timers.tick(432);
+  event('requestWillBeSent', 'second');
+  event('loadingFailed', 'second');
+  await flushWait();
+  t.mock.timers.tick(68);
+  await flushWait();
+  t.mock.timers.tick(431);
+  await flushWait();
+  assert.equal(result, undefined);
+  t.mock.timers.tick(1);
+  await flushWait();
+  assert.equal(result?.waitedMs, 1049);
+  assert.equal(state.waitEvents.size, 0);
+  await waiting;
+});
+
+test('network wait diagnostics omit credentials, queries, fragments and excess URLs', async () => {
+  const { controller, listeners } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  for (let i = 0; i < 10; i++) listeners.event({ tabId: 7 }, 'Network.requestWillBeSent', {
+    requestId: String(i), request: { url: `https://secret@example.com/p${i}?token=secret#secret` },
+  });
+  await assert.rejects(controller.execute('wait', { tabId: 7, networkIdle: true, timeoutMs: 100 }), error => {
+    assert.match(error.message, /WAIT_TIMEOUT.*inFlight=10.*example.com/);
+    assert.doesNotMatch(error.message, /secret|token/);
+    assert.ok(error.message.match(/example.com/g).length <= 5);
+    return true;
+  });
+});
+
+test('detach rejects active response and idle waits and removes listeners synchronously', async () => {
+  const { controller, listeners } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const state = controller.attached.get(7);
+  const pending = [controller.execute('wait_response', { tabId: 7, status: 200, timeoutMs: 500 }),
+    controller.execute('wait', { tabId: 7, networkIdle: true, timeoutMs: 500 })].map(p => assert.rejects(p, /TAB_NOT_ATTACHED/));
+  await flushWait();
+  listeners.detach({ tabId: 7 }, 'target_closed');
+  assert.equal(state.waitEvents.size, 0);
+  await Promise.all(pending);
+});
+
+test('detach after a matching event cannot read the body from a different session', async () => {
+  const { controller, calls, listeners } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const pending = controller.execute('wait_response', { tabId: 7, status: 200, includeBody: true });
+  const target = { tabId: 7 };
+  const requestId = 'r';
+  const url = 'https://example.com/';
+  listeners.event(target, 'Network.requestWillBeSent', { requestId, request: { url, method: 'GET' } });
+  listeners.event(target, 'Network.responseReceived', { requestId, response: { url, status: 200 } });
+  listeners.event(target, 'Network.loadingFinished', { requestId });
+  listeners.detach(target, 'target_closed');
+  await assert.rejects(pending, /TAB_NOT_ATTACHED/);
+  assert.ok(!calls.some(([method]) => method === 'Network.getResponseBody'));
+});
+
+test('changed text returned during detach cannot satisfy a wait', async () => {
+  const { controller, listeners } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  let reads = 0;
+  controller.text = async () => {
+    if (++reads === 2) listeners.detach({ tabId: 7 }, 'target_closed');
+    return { digest: reads, preview: String(reads) };
+  };
+  await assert.rejects(controller.execute('wait', { tabId: 7, selector: '#status', changed: true }), /TAB_NOT_ATTACHED/);
 });
 
 test('networkIdle forgets requests that belong to the previous document', async () => {
@@ -665,7 +880,7 @@ test('wait deep-scans shadow roots on a bounded rhythm while it keeps polling', 
   // A busy page wakes the poll every few milliseconds; before the rhythm existed
   // every one of those wakes ran the full shadow-root walk.
   const wake = setInterval(() => {
-    listeners.event({ tabId: 7 }, 'Runtime.bindingCalled', { name: '__dshChromeDomChanged', executionContextId: 42 });
+    listeners.event({ tabId: 7 }, 'Runtime.bindingCalled', { name: '__dshChromeDomChanged', executionContextId: 42, payload: controller.attached.get(7).domObserver?.token });
   }, 5);
   try {
     await assert.rejects(
@@ -726,7 +941,7 @@ test('a wait shorter than the poll gap still deep-scans after the first round', 
     return {};
   };
   const wake = setInterval(() => {
-    listeners.event({ tabId: 7 }, 'Runtime.bindingCalled', { name: '__dshChromeDomChanged', executionContextId: 42 });
+    listeners.event({ tabId: 7 }, 'Runtime.bindingCalled', { name: '__dshChromeDomChanged', executionContextId: 42, payload: controller.attached.get(7).domObserver?.token });
   }, 5);
   try {
     await assert.rejects(
@@ -1296,6 +1511,32 @@ test('screenshot downscales with maxWidth and passes jpeg options through', asyn
   assert.equal(viewport.format, 'jpeg');
 });
 
+test('preview budgets physical pixels, validates target modes and discards navigation during capture', async () => {
+  let navigate = false;
+  const { controller, calls, listeners } = fixture({
+    'Runtime.evaluate': params => params.uniqueContextId ? { result: { value: { x: 10, y: 201, width: 1200, height: 800, dpr: 2, partial: false } } } : { result: { value: true } },
+    'Page.captureScreenshot': ({ clip }) => {
+      if (navigate) listeners.event({ tabId: 7 }, 'Page.navigatedWithinDocument', { frameId: 'main' });
+      assert.ok(clip.scale <= 0.25);
+      assert.equal(clip.y, 201);
+      return { data: 'png' };
+    },
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const state = controller.attached.get(7);
+  Object.assign(state, { mainFrameId: 'main', domWorld: { id: 42, uniqueId: 'preview' }, domContext: 42 });
+  const shoot = opts => controller.execute('screenshot', { tabId: 7, preview: true, maxWidth: 600, ...opts });
+  for (const opts of [{ quality: 80 }, { fullPage: true }, { format: 'jpeg' }, { ref: 'x', selector: '#x' }]) {
+    await assert.rejects(shoot(opts), /SCREENSHOT_TARGET/);
+  }
+  assert.equal(calls.filter(([method]) => method === 'Page.captureScreenshot').length, 0);
+  const result = await shoot();
+  assert.deepEqual(result.pageRect, { x: 10, y: 201, width: 1200, height: 800 });
+  navigate = true;
+  await assert.rejects(shoot(), /PAGE_CHANGED/);
+  assert.equal(calls.filter(([method]) => method === 'Page.captureScreenshot').length, 2);
+});
+
 test('a click reports the tab it opened and stops listening afterwards', async () => {
   const { controller, api } = fixture();
   let created;
@@ -1479,7 +1720,7 @@ test('fill types into contenteditable elements', async () => {
   assert.ok(select, 'contenteditable selection uses a Range');
 });
 
-test('fill reports INPUT_SYNTHETIC_REJECTED when the editor drops both the keystroke and the paste', async () => {
+test('fill reports INPUT_SYNTHETIC_REJECTED without replaying a dropped keystroke', async () => {
   const { controller, calls } = fixture({ 'Runtime.callFunctionOn': params => {
     if (params.functionDeclaration.includes('getBoundingClientRect')) return { result: { value: { x: 5, y: 6, tag: 'DIV', readOnly: false, editable: true } } };
     // The editor re-renders from its own model, so the text never sticks.
@@ -1489,7 +1730,32 @@ test('fill reports INPUT_SYNTHETIC_REJECTED when the editor drops both the keyst
   await controller.execute('claim', { tabId: 7 });
   const snapshot = await controller.execute('snapshot', { tabId: 7 });
   await assert.rejects(controller.execute('fill', { tabId: 7, ref: snapshot.elements[0].ref, text: 'hello' }), /INPUT_SYNTHETIC_REJECTED/);
-  assert.ok(calls.some(([method, params]) => method === 'Runtime.callFunctionOn' && params.functionDeclaration.includes('execCommand')), 'the paste fallback is attempted before giving up');
+  assert.equal(calls.filter(([method]) => method === 'Input.insertText').length, 1);
+  assert.ok(!calls.some(([method, params]) => method === 'Runtime.callFunctionOn' && params.functionDeclaration.includes('execCommand')));
+});
+
+test('truncation stops a batch before Enter, and an ignored Backspace is not a successful clear', async () => {
+  const { controller, calls } = fixture({ 'Runtime.callFunctionOn': ({ functionDeclaration: fn }) => {
+    if (fn.includes('getBoundingClientRect')) return { result: { value: { tag: 'INPUT', type: 'text' } } };
+    if (fn.includes('JSON.stringify({ value:')) return { result: { value: JSON.stringify({ value: calls.some(([m]) => m === 'Input.insertText') ? 'abc' : 'old', type: 'text' }) } };
+    return { result: { value: true } };
+  } });
+  await controller.execute('claim', { tabId: 7 });
+  const ref = (await controller.execute('snapshot', { tabId: 7 })).elements[1].ref;
+  const steps = [{ action: 'fill', args: { ref, text: 'abcdef' } }, { action: 'key', args: { key: 'Enter' } }];
+  const verify = e => e.failure.code === 'INPUT_SYNTHETIC_REJECTED' && e.failure.actionSent === true && e.failure.retry === 'inspect';
+  await assert.rejects(controller.execute('batch', { tabId: 7, steps }), verify);
+  await assert.rejects(controller.execute('fill', { tabId: 7, ref, text: '' }), verify);
+  assert.deepEqual(calls.filter(([m]) => m === 'Input.dispatchKeyEvent').map(([, p]) => p.key), ['Backspace', 'Backspace']);
+  assert.equal(calls.filter(([m]) => m === 'Input.insertText').length, 1);
+});
+
+test('fill transport loss is unknown and never retried', async () => {
+  const { controller, calls } = fixture({ 'Input.insertText': () => { throw new Error('lost input reply'); } });
+  await controller.execute('claim', { tabId: 7 });
+  const ref = (await controller.execute('snapshot', { tabId: 7 })).elements[1].ref;
+  await assert.rejects(controller.execute('fill', { tabId: 7, ref, text: 'sample' }), e => e.failure.actionSent === null && e.failure.retry === 'inspect');
+  assert.equal(calls.filter(([m]) => m === 'Input.insertText').length, 1);
 });
 
 test('fill fails when a field that already held text drops the keystroke', async () => {
@@ -1820,6 +2086,78 @@ test('click expectation compares the new text to the pre-click baseline', async 
   assert.deepEqual([result.expectation.matched, result.expectation.before, result.expectation.after], [true, 'Ready', 'Saved']);
 });
 
+test('DOM agent reuses only the current world, rejects old wakeups and stops before release', async () => {
+  let worlds = 0;
+  const { controller, calls, listeners } = fixture({
+    'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main' } } }),
+    'Page.createIsolatedWorld': () => {
+      const id = ++worlds;
+      listeners.event({ tabId: 7 }, 'Runtime.executionContextCreated', { context: { id, uniqueId: `world-${id}`, name: 'dsh-chrome-use-wait', auxData: { type: 'isolated', frameId: 'main' } } });
+      return { executionContextId: id };
+    },
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const state = controller.attached.get(7);
+  const start = () => controller.observeDom(7, state, new AbortController().signal);
+  assert.equal(worlds, 0);
+  const first = await start();
+  await controller.stopObservingDom(7, state);
+  const second = await start();
+  assert.equal(worlds, 1);
+  assert.equal(calls.filter(([method, params]) => method === 'Runtime.evaluate' && params.uniqueContextId === 'world-1').length, 3);
+  assert.equal(calls.filter(([method]) => method === 'Runtime.addBinding').length, 1);
+  const wake = payload => listeners.event({ tabId: 7 }, 'Runtime.bindingCalled', { name: '__dshChromeDomChanged', executionContextId: 1, payload });
+  wake(first.token);
+  assert.equal(second.generation, 0);
+  wake(second.token);
+  assert.equal(second.generation, 1);
+  listeners.event({ tabId: 7 }, 'Runtime.executionContextDestroyed', { executionContextId: 1 });
+  assert.equal(state.domObserver, null);
+  assert.equal((await start()).contextId, 2);
+  await controller.execute('release', { tabId: 7 });
+  assert.equal(state.domObserver, null);
+  const removed = calls.findIndex(([method]) => method === 'Runtime.removeBinding');
+  assert.ok(removed > 0 && removed < calls.findIndex(([method]) => method === 'detach'));
+});
+
+test('DOM agent does not reuse bare numeric IDs and an install error leaves polling usable', async () => {
+  let worlds = 0;
+  let checks = 0;
+  const { controller } = fixture({
+    'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main' } } }),
+    'Page.createIsolatedWorld': () => ({ executionContextId: ++worlds }),
+    'Runtime.evaluate': params => {
+      if (params.contextId === 2 && params.expression.includes('MutationObserver')) throw new Error('context lost');
+      return { result: { value: Boolean(params.contextId) || ++checks === 2 } };
+    },
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const state = controller.attached.get(7);
+  const first = await controller.observeDom(7, state, new AbortController().signal);
+  assert.equal(first.contextId, 1);
+  await controller.stopObservingDom(7, state, first);
+  const result = await controller.execute('wait', { tabId: 7, selector: '#ready', timeoutMs: 1000 });
+  assert.equal(result.gone, false);
+  assert.equal(checks, 2);
+  assert.equal(worlds, 2);
+  assert.equal(state.domObserver, null);
+  assert.equal(state.domContext, null);
+});
+
+test('DOM agent never installs into a world returned after navigation', async () => {
+  const { controller, calls, listeners } = fixture({
+    'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main' } } }),
+    'Page.createIsolatedWorld': () => {
+      listeners.event({ tabId: 7 }, 'Page.frameNavigated', { frame: { id: 'new' } });
+      return { executionContextId: 42 };
+    },
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const state = controller.attached.get(7);
+  assert.equal(await controller.observeDom(7, state, new AbortController().signal), null);
+  assert.ok(!calls.some(([method, params]) => method === 'Runtime.addBinding' || params?.contextId === 42));
+});
+
 test('DOM mutations wake a pending condition and cancellation removes the observer', async () => {
   const { controller, api, calls, listeners } = fixture();
   await controller.execute('claim', { tabId: 7 });
@@ -1845,13 +2183,14 @@ test('DOM mutations wake a pending condition and cancellation removes the observ
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(state.waitEvents.size, 1);
   const wake = new Promise(resolve => { read = resolve; });
-  listeners.event({ tabId: 7 }, 'Runtime.bindingCalled', { name: '__dshChromeDomChanged', executionContextId: 42 });
+  const token = state.domObserver.token;
+  listeners.event({ tabId: 7 }, 'Runtime.bindingCalled', { name: '__dshChromeDomChanged', executionContextId: 42, payload: token });
   await wake;
   signal.abort();
   await assert.rejects(waiting, /CANCELED|AbortError|aborted/i);
   assert.equal(state.waitEvents.size, 0);
   assert.equal(state.domObserver, null);
-  assert.ok(calls.some(([method, params]) => method === 'Runtime.evaluate' && params.expression === 'globalThis.__dshStopObserver?.()'));
+  assert.ok(calls.some(([method, params]) => method === 'Runtime.evaluate' && params.expression === `globalThis.__dshStopObserver?.("${token}")`));
 });
 
 test('assert passes at once and fails with the page still readable', async () => {
@@ -1885,6 +2224,56 @@ test('content reads one region, the body or a JSON outline', async () => {
   assert.deepEqual(outline.content, '[{"tag":"h1","text":"Title"}]');
   api.debugger.sendCommand = async () => ({ result: { value: { error: 'SELECTOR_NOT_FOUND' } } });
   await assert.rejects(controller.execute('content', { tabId: 7, selector: '#missing' }), /SELECTOR_NOT_FOUND/);
+});
+
+test('paged content masks before splitting, keeps a stable document and rejects a different tab or navigation', async () => {
+  let text = 'a'.repeat(99) + '😀' + 'b'.repeat(97) + 'secret-value' + '尾'.repeat(120);
+  let reads = 0;
+  const { controller, listeners } = fixture({ 'Runtime.evaluate': ({ expression }) => {
+    reads++;
+    return { result: { value: new Function('document', `return ${expression}`)({ body: { innerText: text } }) } };
+  } });
+  await controller.execute('claim', { tabId: 7 });
+  await controller.execute('claim', { tabId: 8 });
+  controller.rememberSecret(7, 'secret-value');
+  const expected = text.replace('secret-value', '••••');
+  const read = (args = {}) => controller.execute('content', { tabId: 7, maxChars: 100, ...args });
+  const first = await read({ format: 'text', contentId: 'new' });
+  assert.equal(first.nextOffset, 99);
+  assert.equal(first.chars, expected.length);
+  const next = { contentId: first.contentId, offset: first.nextOffset };
+  await assert.rejects(read({ ...next, tabId: 8 }), /CONTENT_EXPIRED/);
+  await assert.rejects(read({ ...next, selector: 'other' }), /INVALID_ARGUMENT/);
+  await assert.rejects(read({ ...next, offset: 100 }), /INVALID_ARGUMENT/);
+  const count = reads;
+  text = 'changed';
+  let row = first;
+  let combined = row.content;
+  while (row.truncated) {
+    row = await read({ contentId: row.contentId, offset: row.nextOffset });
+    combined += row.content;
+  }
+  assert.equal(combined, expected);
+  assert.equal(reads, count);
+  listeners.event({ tabId: 7 }, 'Page.navigatedWithinDocument', { frameId: 'main', url: 'https://example.com/new' });
+  await assert.rejects(read(next), /CONTENT_EXPIRED/);
+});
+
+test('paged JSON preserves long labels and all blocks; ordinary caps are explicit', async () => {
+  const items = Array.from({ length: 510 }, (_, i) => ({ tagName: 'P', innerText: i ? `row ${i}` : '界'.repeat(2100) }));
+  const { controller } = fixture({ 'Runtime.evaluate': ({ expression }) => {
+    const body = { querySelectorAll: selector => selector.startsWith('p,') ? items : [] };
+    return { result: { value: new Function('document', `return ${expression}`)({ body }) } };
+  } });
+  await controller.execute('claim', { tabId: 7 });
+  const read = contentId => controller.execute('content', { tabId: 7, format: 'json', ...(contentId ? { contentId } : {}) });
+  const limited = await read();
+  assert.equal(limited.truncated, true);
+  assert.equal(limited.charsExact, false);
+  const all = await read('new');
+  const blocks = JSON.parse(all.content);
+  assert.equal(blocks.length, 510);
+  assert.equal(blocks[0].text.length, 2100);
 });
 
 test('long HTML is limited before it is returned by the page evaluation', async () => {
@@ -2027,6 +2416,267 @@ test('the click point is translated from a same-origin frame into top-level coor
   assert.equal(inner.frame, true);
 });
 
+test('stable refs follow unchanged AX nodes, never a label, position or retired id', async () => {
+  const nodes = [1, 2].map(backendDOMNodeId => ({ backendDOMNodeId, role: { value: 'button' }, name: { value: 'Twin' } }));
+  const { controller, listeners } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }) });
+  await controller.execute('claim', { tabId: 7 });
+  const read = async (tabId = 7) => (await controller.execute('snapshot', { tabId })).elements.map(row => row.ref);
+  const [first, second] = await read();
+  assert.notEqual(first, second);
+  nodes.reverse();
+  assert.deepEqual(await read(), [second, first]);
+  const found = await controller.execute('find', { tabId: 7, name: 'Twin' });
+  assert.deepEqual(found.elements.map(row => row.ref), [second, first]);
+  nodes.pop();
+  assert.deepEqual(await read(), [second]);
+  const refs = () => controller.attached.get(7).refs;
+  assert.equal(refs().has(first), false);
+  nodes[0].name.value = 'Different';
+  const [renamed] = await read();
+  assert.notEqual(renamed, second);
+  assert.equal(refs().has(second), false);
+  nodes[0].name.value = 'Twin';
+  const [restored] = await read();
+  assert.notEqual(restored, second);
+  await controller.execute('claim', { tabId: 8 });
+  assert.notEqual((await read(8))[0], restored);
+  listeners.event({ tabId: 7 }, 'DOM.documentUpdated', {});
+  const [newDocument] = await read();
+  assert.notEqual(newDocument, restored);
+  await controller.execute('release', { tabId: 7 });
+  await controller.execute('claim', { tabId: 7 });
+  assert.notEqual((await read())[0], newDocument);
+});
+
+test('find cannot lose an in-batch hit to eviction or evict snapshot refs', async () => {
+  const nodes = [1, 2, 3].map(backendDOMNodeId => ({ backendDOMNodeId, role: { value: 'button' }, name: { value: 'Twin' } }));
+  const { controller } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }) });
+  await controller.execute('claim', { tabId: 7 });
+  const first = await controller.execute('snapshot', { tabId: 7, maxElements: 1 });
+  const refs = controller.attached.get(7).refs;
+  const oldest = (await controller.execute('find', { tabId: 7, name: 'Twin', maxResults: 2 })).elements[1].ref;
+  for (let i = 0; i < 4999; i++) refs.issue({ backendNodeId: 20 + i }, undefined, true);
+  const found = await controller.execute('find', { tabId: 7, name: 'Twin' });
+  assert.equal(found.elements[0].ref, first.elements[0].ref);
+  assert.equal(found.elements[1].ref, oldest);
+  for (const row of found.elements) assert.ok(refs.has(row.ref));
+  assert.equal(refs.size, 5001);
+});
+
+test('old pagination cannot overwrite a renamed target discovered by find', async () => {
+  const nodes = [1, 2].map(backendDOMNodeId => ({ backendDOMNodeId, role: { value: 'button' }, name: { value: 'Before' } }));
+  const { controller } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }) });
+  await controller.execute('claim', { tabId: 7 });
+  const first = await controller.execute('snapshot', { tabId: 7, maxElements: 1 });
+  nodes[0].name.value = 'After';
+  const found = await controller.execute('find', { tabId: 7, name: 'After' });
+  await assert.rejects(controller.execute('snapshot', { tabId: 7, snapshotId: first.snapshotId, offset: 0 }), /STALE_SNAPSHOT/);
+  const refs = controller.attached.get(7).refs;
+  assert.equal(refs.has(first.elements[0].ref), false);
+  assert.equal(refs.get(found.elements[0].ref).name, 'After');
+});
+
+test('navigation retires the pagination cursor before any document event arrives', async () => {
+  const { controller } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const { snapshotId } = await controller.execute('snapshot', { tabId: 7, maxElements: 1 });
+  assert.ok(snapshotId);
+  await controller.execute('navigate', { tabId: 7, url: 'https://example.org/next' });
+  await assert.rejects(controller.execute('snapshot', { tabId: 7, snapshotId, offset: 1 }), /STALE_SNAPSHOT/);
+});
+
+test('explicit AX baselines round-trip changes, insertions, deletions and unchanged reads', async () => {
+  const nodes = Array.from({ length: 80 }, (_, i) => ({ backendDOMNodeId: i + 1, role: { value: 'button' }, name: { value: `Item ${i}` } }));
+  const { controller } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }),
+    'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main' } } }) });
+  await controller.execute('claim', { tabId: 7 });
+  const read = baselineId => controller.execute('snapshot', { tabId: 7, baselineId });
+  let result = await read('new');
+  assert.ok(result.baselineId);
+  const rows = structuredClone(result.elements);
+  for (const change of [() => {}, () => { nodes[2].properties = [{ name: 'disabled', value: { value: false } }]; },
+    () => nodes.splice(3, 1), () => nodes.splice(7, 0, { backendDOMNodeId: 200, role: { value: 'link' }, name: { value: 'New' } }),
+    () => { nodes[4].name.value = 'Changed'; nodes[69].name.value = 'Changed'; }]) {
+    change();
+    const old = result.baselineId;
+    result = await read(old);
+    assert.equal(result.delta.from, old);
+    assert.notEqual(result.baselineId, old);
+    assert.equal(result.elements, undefined);
+    for (const { at, remove, insert } of result.delta.splices) rows.splice(at, remove, ...insert);
+    assert.equal(rows.length, result.delta.count);
+    const state = controller.attached.get(7);
+    assert.deepEqual(rows.map(row => state.refs.get(row.ref).backendNodeId), nodes.map(n => n.backendDOMNodeId));
+    assert.deepEqual(rows.map(row => row.name), nodes.map(n => n.name.value));
+    assert.equal(rows[2].disabled, nodes[2].properties?.[0].value.value);
+  }
+  assert.deepEqual(rows, (await controller.execute('snapshot', { tabId: 7 })).elements);
+});
+
+test('AX delta fails back to full on mismatch, scope change, navigation, churn and expired state', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
+  const nodes = Array.from({ length: 30 }, (_, i) => ({ backendDOMNodeId: i + 1, role: { value: 'button' }, name: { value: `Item ${i}` } }));
+  const { controller, listeners } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }),
+    'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main' } } }) });
+  await controller.execute('claim', { tabId: 7 });
+  const read = (baselineId, extra) => controller.execute('snapshot', { tabId: 7, baselineId, ...extra });
+  const full = async (id, extra) => {
+    const result = await read(id, extra);
+    assert.ok(result.elements && result.baselineId && !result.delta);
+    return result.baselineId;
+  };
+  const start = await full('new');
+  const newer = await full('missing');
+  await full(start);
+  const fresh = await full(newer);
+  await full(fresh, { includeFrames: false });
+  const next = await full('new');
+  listeners.event({ tabId: 7 }, 'DOM.documentUpdated', {});
+  const nav = await full(next);
+  nodes.reverse();
+  const churn = await full(nav);
+  t.mock.timers.tick(60001);
+  const timed = await full(churn);
+  const plain = await controller.execute('snapshot', { tabId: 7 });
+  assert.ok(plain.elements && !plain.baselineId && !plain.delta);
+  await full(timed);
+});
+
+test('AX delta cannot cross tabs, pagination cursors, or navigation during tabs.get', async () => {
+  const nodes = Array.from({ length: 40 }, (_, i) => ({ backendDOMNodeId: i + 1, role: { value: 'button' }, name: { value: `Item ${i}` } }));
+  const { controller, api, listeners } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }) });
+  for (const tabId of [7, 8]) await controller.execute('claim', { tabId });
+  const read = (tabId, baselineId) => controller.execute('snapshot', { tabId, maxElements: 20, includeFrames: false, baselineId });
+  const first = await read(7, 'new');
+  const foreign = await read(8, first.baselineId);
+  assert.ok(foreign.elements && foreign.baselineId !== first.baselineId);
+  const repeated = await read(7, first.baselineId);
+  assert.deepEqual(repeated.delta.splices, []);
+  assert.notEqual(repeated.snapshotId, first.snapshotId);
+  assert.equal(repeated.nextOffset, 20);
+  await assert.rejects(controller.execute('snapshot', { tabId: 7, offset: 20, snapshotId: first.snapshotId }), /STALE_SNAPSHOT/);
+  const get = api.tabs.get;
+  api.tabs.get = id => {
+    listeners.event({ tabId: id }, 'Page.navigatedWithinDocument', { frameId: 'main' });
+    return get(id);
+  };
+  await assert.rejects(read(7, repeated.baselineId), /PAGE_CHANGED/);
+  assert.equal(controller.attached.get(7).axBaseline, null);
+});
+
+test('AX delta requires complete, bounded, unchallenged reads and never echoes removed secrets', async () => {
+  let challenge = null;
+  const nodes = Array.from({ length: 300 }, (_, i) => ({ backendDOMNodeId: i + 1, role: { value: 'button' }, name: { value: `Item ${i}` } }));
+  const { controller } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }),
+    'Runtime.evaluate': () => ({ result: { value: challenge } }) });
+  await controller.execute('claim', { tabId: 7 });
+  const read = (baselineId, extra) => controller.execute('snapshot', { tabId: 7, includeFrames: false, baselineId, ...extra });
+  const skipped = await read('new', { includeFrames: true });
+  assert.ok(skipped.skippedFrames && !skipped.baselineId);
+  challenge = { type: 'captcha' };
+  assert.equal((await read('new')).baselineId, undefined);
+  challenge = null;
+  controller.rememberSecret(7, 'hidden-word');
+  nodes[0].name.value = 'hidden-word';
+  const first = await read('new');
+  assert.doesNotMatch(JSON.stringify(controller.attached.get(7).axBaseline.rows), /hidden-word/);
+  nodes.shift();
+  const removed = await read(first.baselineId);
+  assert.deepEqual(removed.delta.splices, [{ at: 0, remove: 1, insert: [] }]);
+  assert.doesNotMatch(JSON.stringify(removed), /hidden-word/);
+  for (const row of nodes) row.name.value = 'x'.repeat(1000);
+  const huge = await read(removed.baselineId);
+  assert.ok(huge.elements && !huge.baselineId && !huge.delta);
+  assert.equal(controller.attached.get(7).axBaseline, null);
+  await assert.rejects(read('new', { snapshotId: 'old' }), /SNAPSHOT_SCOPE/);
+  await assert.rejects(read('new', { format: 'text' }), /SNAPSHOT_SCOPE/);
+});
+
+test('snapshot retention expires while idle without clearing newer pages or direct refs', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
+  const { controller } = fixture();
+  const read = () => controller.execute('snapshot', { tabId: 7, maxElements: 1 });
+  await controller.execute('claim', { tabId: 7 });
+  const state = controller.attached.get(7);
+  await read();
+  t.mock.timers.tick(1000);
+  const newer = await read();
+  t.mock.timers.tick(59000);
+  assert.equal(state.snapshot.id, newer.snapshotId);
+  t.mock.timers.tick(1000);
+  assert.ok(!state.snapshot);
+  assert.ok(state.refs.has(newer.elements[0].ref));
+  await read();
+  await controller.execute('release', { tabId: 7 });
+  assert.ok(!state.snapshot && !state.snapshotTimer);
+});
+
+test('snapshot retention preserves earlier tabs and signals live pagination on text pressure', async () => {
+  const nodes = Array.from({ length: 8192 }, (_, i) => ({ backendDOMNodeId: i + 1, name: { value: 'a'.repeat(1024) }, role: { value: 'button' } }));
+  const { controller } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }) });
+  for (const tabId of [7, 8]) await controller.execute('claim', { tabId });
+  const first = await controller.execute('snapshot', { tabId: 7, maxElements: 1 });
+  assert.ok(first.snapshotId);
+  const live = await controller.execute('snapshot', { tabId: 8, maxElements: 1 });
+  assert.equal(live.snapshotId, undefined);
+  assert.equal(live.nextOffset, 1);
+  assert.equal(live.truncated, true);
+  assert.match(live.paginationNote, /live/);
+  assert.ok(!controller.attached.get(8).snapshot);
+  const next = await controller.execute('snapshot', { tabId: 7, snapshotId: first.snapshotId, offset: 1 });
+  assert.equal(next.elements.length, 500);
+  await controller.execute('release', { tabId: 7 });
+  assert.ok((await controller.execute('snapshot', { tabId: 8 })).snapshotId);
+});
+
+test('snapshot retention rechecks expiry after asynchronous frame reads even if timers stall', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
+  const { controller } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const { snapshotId } = await controller.execute('snapshot', { tabId: 7, maxElements: 1 });
+  const state = controller.attached.get(7);
+  controller.readSnapshotFrames = async () => { t.mock.timers.setTime(70001); return []; };
+  await assert.rejects(controller.execute('snapshot', { tabId: 7, snapshotId, offset: 1 }), /STALE_SNAPSHOT/);
+  assert.equal(state.refs.size, 1);
+  assert.equal(state.snapshot, null);
+});
+
+test('reference label pressure fails closed and frame removal restores space', async () => {
+  const { controller } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const { refs } = controller.attached.get(7);
+  const name = 'x'.repeat(1024 * 1024);
+  for (let i = 1; i <= 32; i++) refs.issue({ backendNodeId: i, axFrame: 'child', name });
+  assert.throws(() => refs.issue({ backendNodeId: 33, role: 'b' }), /REFERENCE_LIMIT/);
+  assert.equal(refs.size, 32);
+  refs.removeFrame('child');
+  assert.ok(refs.issue({ backendNodeId: 33, name }));
+});
+
+test('reference label pressure during find cannot leave an old cursor after a rename', async () => {
+  const nodes = [1, 2].map(backendDOMNodeId => ({ backendDOMNodeId, name: { value: 'old' }, role: { value: 'button' } }));
+  const { controller } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }) });
+  await controller.execute('claim', { tabId: 7 });
+  const first = await controller.execute('snapshot', { tabId: 7, maxElements: 1 });
+  const state = controller.attached.get(7);
+  nodes[0].name.value = 'new';
+  nodes[1].name.value = 'x'.repeat(32 * 1024 * 1024);
+  await assert.rejects(controller.execute('find', { tabId: 7, role: 'button' }), /REFERENCE_LIMIT/);
+  assert.equal(state.snapshot, null);
+  assert.equal(state.refs.has(first.elements[0].ref), false);
+});
+
+test('snapshot retention never emits an unusable offset past the protocol ceiling', async () => {
+  const nodes = Array.from({ length: 100002 }, (_, i) => ({ backendDOMNodeId: i + 1, role: { value: 'button' } }));
+  const { controller } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }) });
+  await controller.execute('claim', { tabId: 7 });
+  const last = await controller.execute('snapshot', { tabId: 7, offset: 100000, maxElements: 1 });
+  assert.equal(last.truncated, true);
+  assert.equal(last.nextOffset, undefined);
+  assert.match(last.paginationNote, /region/);
+  assert.ok(!controller.attached.get(7).snapshot);
+});
+
 test('snapshot pages through the accessibility tree', async () => {
   const nodes = [
     { role: { value: 'button' }, name: { value: 'One' }, backendDOMNodeId: 1 },
@@ -2039,6 +2689,9 @@ test('snapshot pages through the accessibility tree', async () => {
   assert.deepEqual(first.elements.map(entry => entry.name), ['One', 'Two']);
   assert.equal(first.truncated, true);
   assert.equal(first.nextOffset, 2);
+  assert.match(first.snapshotId, /^[A-Za-z0-9_-]{22}$/);
+  assert.match(first.elements[0].ref, /^r[A-Za-z0-9_-]{16}\d+$/);
+  assert.ok(!first.elements[0].ref.includes(first.snapshotId));
   const second = await controller.execute('snapshot', { tabId: 7, maxElements: 2, offset: first.nextOffset, snapshotId: first.snapshotId });
   assert.deepEqual(second.elements.map(entry => entry.name), ['Three']);
   assert.equal(second.truncated, false);
@@ -2103,13 +2756,69 @@ test('a ref invalidated by a re-render is rebound when role and name stay unique
   });
   await ambiguous.controller.execute('claim', { tabId: 7 });
   const saved = await ambiguous.controller.execute('snapshot', { tabId: 7 });
-  const tree2 = [
+  tree = [
     { role: { value: 'button' }, name: { value: 'Submit' }, backendDOMNodeId: 90 },
     { role: { value: 'button' }, name: { value: 'Submit' }, backendDOMNodeId: 91 },
   ];
   ambiguous.calls.length = 0;
   await assert.rejects(ambiguous.controller.execute('click', { tabId: 7, ref: saved.elements[0].ref }), /STALE_ELEMENT/);
 });
+
+for (const action of ['snapshot', 'find']) {
+  test(`${action} never rebinds a deleted duplicate to its surviving sibling outside the result limit`, async () => {
+    const nodes = [41, 42].map(backendDOMNodeId => ({ backendDOMNodeId, role: { value: 'button' }, name: { value: 'Delete' } }));
+    const { controller, calls } = fixture({
+      'Accessibility.getFullAXTree': () => ({ nodes }),
+      'DOM.resolveNode': ({ backendNodeId }) => backendNodeId === 41 ? {} : { object: { objectId: 'wrong' } },
+    });
+    await controller.execute('claim', { tabId: 7 });
+    const result = await controller.execute(action, action === 'find' ? { tabId: 7, name: 'Delete', maxResults: 1 } : { tabId: 7, maxElements: 1 });
+    nodes.shift();
+    await assert.rejects(controller.execute('click', { tabId: 7, ref: result.elements[0].ref }), /STALE_ELEMENT/);
+    assert.equal(calls.filter(([method]) => method === 'DOM.resolveNode').length, 1);
+    assert.ok(!calls.some(([method]) => method === 'Input.dispatchMouseEvent'));
+  });
+}
+
+for (const expired of [false, true]) {
+  test(`last page rebind requires its original uniqueness evidence (expired=${expired})`, async () => {
+    let nodes = ['First', 'Second'].map((value, i) => ({ backendDOMNodeId: i + 1, role: { value: 'button' }, name: { value } }));
+    const { controller } = fixture({
+      'Accessibility.getFullAXTree': () => ({ nodes }),
+      'DOM.resolveNode': ({ backendNodeId }) => backendNodeId === 3 ? { object: { objectId: 'new' } } : {},
+    });
+    await controller.execute('claim', { tabId: 7 });
+    const { snapshotId } = await controller.execute('snapshot', { tabId: 7, maxElements: 1 });
+    const { elements } = await controller.execute('snapshot', { tabId: 7, snapshotId, offset: 1 });
+    if (expired) controller.attached.get(7).snapshot.expiresAt = 0;
+    nodes = [{ ...nodes[1], backendDOMNodeId: 3 }];
+    const resolved = controller.element(7, elements[0].ref, new AbortController().signal);
+    if (expired) await assert.rejects(resolved, /STALE_ELEMENT/);
+    else assert.equal(await resolved, 'new');
+  });
+}
+
+for (const boundary of ['resolve', 'search', 'replacement']) {
+  test(`navigation during ${boundary} cannot resurrect a ref or return a new document object`, async () => {
+    let reads = 0;
+    const navigate = () => listeners.event({ tabId: 7 }, 'DOM.documentUpdated', {});
+    const { controller, listeners } = fixture({
+      'Accessibility.getFullAXTree': () => {
+        if (++reads === 2 && boundary === 'search') navigate();
+        return { nodes: [{ backendDOMNodeId: reads, role: { value: 'button' }, name: { value: 'Buy' } }] };
+      },
+      'DOM.resolveNode': ({ backendNodeId }) => {
+        if (backendNodeId === 1 && boundary !== 'resolve') return {};
+        if (boundary !== 'search') navigate();
+        return { object: { objectId: 'new-document' } };
+      },
+    });
+    await controller.execute('claim', { tabId: 7 });
+    const { elements } = await controller.execute('snapshot', { tabId: 7 });
+    await assert.rejects(controller.element(7, elements[0].ref, new AbortController().signal), /STALE_ELEMENT|PAGE_CHANGED/);
+    assert.equal(controller.attached.get(7).refs.size, 0);
+  });
+}
 
 test('network lists can be filtered by method, status and URL text', async () => {
   const { controller, listeners } = fixture();
@@ -2220,12 +2929,55 @@ test('a long subframe list is paged like the main document, never capped or misl
   assert.deepEqual(seen, names);
 });
 
+test('subframe snapshots never read input values or editable contents as labels', () => {
+  const nodes = ['INPUT', 'TEXTAREA', 'DIV'].map(tagName => ({
+    tagName, isContentEditable: tagName === 'DIV',
+    get value() { throw new Error('read a private value'); },
+    get innerText() { throw new Error('read private text'); },
+    getAttribute: key => key === 'aria-label' ? 'Account' : null,
+  }));
+  const rows = new Function('document', 'globalThis', `return ${frameCollect(0, 5)}`)({ querySelectorAll: () => nodes }, {});
+  assert.deepEqual(JSON.parse(rows).map(row => row.name), ['Account', 'Account', 'Account']);
+});
+
+test('subframe click rejects a same-label replacement in the actual dispatch script', async () => {
+  let clicks = 0;
+  const button = () => ({ isConnected: true, tagName: 'BUTTON', innerText: 'Save', getAttribute: () => null, click() { clicks++; } });
+  const nodes = [button(), button()];
+  const world = {};
+  const { controller, listeners } = fixture({
+    'Accessibility.getFullAXTree': () => ({ nodes: [] }),
+    'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main' }, childFrames: [{ frame: { id: 'child', url: 'https://widget.example/' } }] } }),
+    'Page.createIsolatedWorld': () => ({ executionContextId: 7 }),
+    'Runtime.evaluate': ({ contextId, expression }) => {
+      if (contextId !== 7) return { result: { value: null } };
+      const evaluate = new Function('document', 'globalThis', `return ${expression}`);
+      return { result: { value: evaluate({ querySelectorAll: () => nodes }, world) } };
+    },
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const { elements } = await controller.execute('snapshot', { tabId: 7 });
+  const { ref } = elements[0];
+  await controller.execute('click', { tabId: 7, ref });
+  assert.equal(clicks, 1);
+  nodes[0].getAttribute = key => key === 'role' ? 'link' : null;
+  await assert.rejects(controller.execute('click', { tabId: 7, ref }), /STALE_ELEMENT/);
+  nodes[0].getAttribute = () => null;
+  nodes.reverse();
+  await assert.rejects(controller.execute('click', { tabId: 7, ref }), /STALE_ELEMENT/);
+  assert.equal(clicks, 1);
+  listeners.event({ tabId: 7 }, 'Page.frameNavigated', { frame: { id: 'child', parentId: 'main' } });
+  assert.equal(controller.attached.get(7).refs.has(ref), false);
+});
+
 test('a subframe label keeps every character, including s', () => {
   const expression = frameCollect(0, 5);
   const node = { tagName: 'BUTTON', innerText: 'save changes', value: '', getAttribute: () => null };
   const document = { querySelectorAll: () => [node] };
-  const collected = JSON.parse(new Function('document', `return ${expression}`)(document));
-  assert.deepEqual(collected, [{ index: 0, role: 'button', name: 'save changes' }]);
+  const collected = JSON.parse(new Function('document', 'globalThis', `return ${expression}`)(document, {}));
+  assert.equal(collected[0].name, 'save changes');
+  assert.equal(collected[0].role, 'button');
+  assert.ok(collected[0].id);
 });
 
 test('a subframe that cannot be read is reported instead of silently missing', async () => {
@@ -2242,18 +2994,27 @@ test('a subframe that cannot be read is reported instead of silently missing', a
   assert.equal(snapshot.elements.length, 0);
 });
 
-test('a subframe control that changes role between snapshot and click is refused', async () => {
+test('a subframe that loses focus before typing receives no input', async () => {
+  const evaluate = frameWorld(['Save']);
   const built = fixture({
     'Accessibility.getFullAXTree': () => ({ nodes: [] }),
     'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main' }, childFrames: [{ frame: { id: 'child', url: 'https://widget.example/embed' } }] } }),
     'Page.createIsolatedWorld': () => ({ executionContextId: 7 }),
-    'Runtime.evaluate': frameWorld(['Save'], { guard: { label: 'Save', role: 'link' } }),
+    'Runtime.evaluate': params => {
+      const { expression } = params;
+      if (expression.includes('document.visibilityState')) return { result: { value: 'visible' } };
+      if (expression.includes('selectNodeContents')) return { result: { value: 'OK' } };
+      if (expression.includes('window.__dshFillToken =')) return { result: { value: JSON.stringify({ before: '', type: 'text', token: 't' }) } };
+      if (expression.includes('document.hasFocus()')) return { result: { value: false } };
+      return evaluate(params);
+    },
   });
   const { controller } = built;
   await controller.execute('claim', { tabId: 7 });
   const snapshot = await controller.execute('snapshot', { tabId: 7 });
   const framed = snapshot.elements.find(entry => entry.frame);
-  await assert.rejects(controller.execute('click', { tabId: 7, ref: framed.ref }), /STALE_ELEMENT/);
+  await assert.rejects(controller.execute('fill', { tabId: 7, ref: framed.ref, text: 'private' }), /STALE_ELEMENT/);
+  assert.ok(!built.calls.some(([method]) => method === 'Input.insertText'));
 });
 
 test('a subframe fill types through the browser instead of assigning the value', async () => {
@@ -2266,9 +3027,9 @@ test('a subframe fill types through the browser instead of assigning the value',
       const expression = String(params.expression);
       if (expression.includes('document.visibilityState')) return { result: { value: 'visible' } };
       if (expression.includes('window.__dshFillToken =')) return { result: { value: JSON.stringify({ before: '', type: 'text', token: 't1' }) } };
-      if (expression.includes('window.__dshFillToken !==')) return { result: { value: 'typed' } };
+      if (expression.includes('document.hasFocus()')) return { result: { value: true } };
+      if (expression.includes('window.__dshFillToken')) return { result: { value: 'typed' } };
       if (expression.includes('selectNodeContents')) return { result: { value: 'OK' } };
-      if (expression.includes('const label =')) return { result: { value: JSON.stringify({ label: 'Rich', role: 'button' }) } };
       return frameWorld(['Rich'])(params);
     },
   });
@@ -2283,6 +3044,10 @@ test('a subframe fill types through the browser instead of assigning the value',
   assert.ok(activation >= 0 && activation < calls.findIndex(([method]) => method === 'Input.insertText'), 'the frame is revealed before typing');
   assert.ok(!sent.some(params => /\.textContent\s*=|node\.value\s*=/.test(String(params.expression))), 'the frame fill never assigns textContent or value');
   assert.ok(!calls.some(([method, params]) => method === 'Runtime.evaluate' && params.expression.includes('execCommand')), 'no paste fallback when the text stuck');
+  await assert.rejects(controller.execute('fill', { tabId: 7, ref: framed.ref, text: 'typed but truncated' }),
+    e => e.failure.code === 'INPUT_SYNTHETIC_REJECTED' && e.failure.actionSent === true && e.failure.retry === 'inspect');
+  assert.equal(calls.filter(([method]) => method === 'Input.insertText').length, 2);
+  assert.ok(!sent.some(params => params.expression.includes('execCommand')));
 });
 
 test('a subframe fill of a date input uses the native setter', async () => {
@@ -2293,7 +3058,6 @@ test('a subframe fill of a date input uses the native setter', async () => {
       const expression = String(params.expression);
       if (expression.includes('window.__dshFillToken =')) return { result: { value: JSON.stringify({ before: '2000-01-01', type: 'date', token: 't1' }) } };
       if (expression.includes('descriptor.set.call')) return { result: { value: '2026-12-03' } };
-      if (expression.includes('const label =')) return { result: { value: JSON.stringify({ label: 'Due', role: 'button' }) } };
       if (expression.includes('selectNodeContents')) return { result: { value: 'OK' } };
       return frameWorld(['Due'])(params);
     },
@@ -2318,7 +3082,7 @@ test('a subframe that navigates mid-fill reports a stale ref, not a rejected key
       // The rebuilt document has no token, which is what a navigation looks like.
       if (expression.includes('__dshFillToken')) return { result: { value: null } };
       if (expression.includes('selectNodeContents')) return { result: { value: 'OK' } };
-      if (expression.includes('const label =')) return { result: { value: JSON.stringify({ label: 'Rich', role: 'button' }) } };
+      if (expression.includes('document.hasFocus()')) return { result: { value: true } };
       return frameWorld(['Rich'])(params);
     },
   });
@@ -2326,7 +3090,36 @@ test('a subframe that navigates mid-fill reports a stale ref, not a rejected key
   await controller.execute('claim', { tabId: 7 });
   const snapshot = await controller.execute('snapshot', { tabId: 7 });
   const framed = snapshot.elements.find(entry => entry.name === 'Rich');
-  await assert.rejects(controller.execute('fill', { tabId: 7, ref: framed.ref, text: 'typed' }), /STALE_ELEMENT/);
+  await assert.rejects(controller.execute('fill', { tabId: 7, ref: framed.ref, text: 'typed' }), error => {
+    assert.match(error.message, /STALE_ELEMENT/);
+    assert.equal(error.failure.actionSent, true);
+    assert.equal(error.failure.retry, 'inspect');
+    return true;
+  });
+});
+
+test('a lost subframe click reply is unknown and never triggers a second click', async () => {
+  const evaluate = frameWorld(['Save']);
+  let attempts = 0;
+  const { controller } = fixture({
+    'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main' }, childFrames: [{ frame: { id: 'child', url: 'https://widget.example/' } }] } }),
+    'Page.createIsolatedWorld': () => ({ executionContextId: 7 }),
+    'Runtime.evaluate': params => {
+      if (params.expression.includes('node.click()')) {
+        attempts++;
+        throw new Error('Execution context was destroyed');
+      }
+      return evaluate(params);
+    },
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const { elements } = await controller.execute('snapshot', { tabId: 7 });
+  await assert.rejects(controller.execute('click', { tabId: 7, ref: elements.find(item => item.frame).ref }), error => {
+    assert.equal(error.failure.actionSent, null);
+    assert.equal(error.failure.retry, 'inspect');
+    return true;
+  });
+  assert.equal(attempts, 1);
 });
 
 test('a mock body that cannot be encoded is refused before interception starts', async () => {
@@ -2345,7 +3138,6 @@ test('a cross-origin frame is read into the snapshot and clicked through its own
     'Runtime.evaluate': params => {
       sent.push(params);
       if (String(params.expression).includes('node.click()')) return { result: { value: 'OK' } };
-      if (String(params.expression).includes('const label =')) return { result: { value: JSON.stringify({ label: 'Inner Button', role: 'button' }) } };
       return frameWorld(['Inner Button'])(params);
     },
   });
@@ -2386,10 +3178,43 @@ async function withClipboard(text, run) {
   }
 }
 
+test('subframe paste keeps status-like clipboard text private and refuses stolen focus', async () => {
+  const world = {};
+  let stolen = false;
+  let writes = 0;
+  const input = { tagName: 'INPUT', isConnected: true, value: '', getAttribute: () => null,
+    focus() { doc.activeElement = stolen ? {} : input; }, select() {} };
+  const doc = { querySelectorAll: () => [input], hasFocus: () => true,
+    execCommand(command, _, text) { writes++; input.value = text; return true; } };
+  const { controller } = fixture({
+    'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main' }, childFrames: [{ frame: { id: 'child', url: 'https://widget.example/' } }] } }),
+    'Page.createIsolatedWorld': () => ({ executionContextId: 7 }),
+    'Runtime.evaluate': ({ contextId, expression }) => {
+      if (contextId !== 7) return { result: { value: expression.includes('document.visibilityState') ? 'visible' : null } };
+      return { result: { value: new Function('document', 'globalThis', `return ${expression}`)(doc, world) } };
+    },
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const { elements } = await controller.execute('snapshot', { tabId: 7 });
+  const paste = () => withClipboard('MISSING', () => controller.execute('paste', { tabId: 7, ref: elements.find(item => item.frame).ref }));
+  const result = await paste();
+  assert.equal(result.length, 7);
+  assert.doesNotMatch(JSON.stringify(result), /MISSING/);
+  assert.equal(controller.secretMask(7)?.('MISSING'), '••••');
+  stolen = true;
+  await assert.rejects(paste(), /STALE_ELEMENT/);
+  assert.equal(writes, 1);
+});
+
 const PASTE_VALUE_FN = 'isContentEditable ? this.innerText';
 // The paste shortcut follows the platform: macOS uses meta, the others ctrl.
 const pasteFixture = (readValue, extra = {}, os = 'mac') => {
   const built = fixture({
+    'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main' } } }),
+    'Page.createIsolatedWorld': () => {
+      built.listeners.event({ tabId: 7 }, 'Runtime.executionContextCreated', { context: { id: 42, uniqueId: 'paste-world', name: 'dsh-chrome-use-wait', auxData: { type: 'isolated', frameId: 'main' } } });
+      return { executionContextId: 42 };
+    },
     'Runtime.callFunctionOn': params => {
       if (params.functionDeclaration.includes('getBoundingClientRect')) return { result: { value: { x: 20, y: 30, tag: 'INPUT', type: 'password' } } };
       if (params.functionDeclaration.includes(PASTE_VALUE_FN)) return { result: { value: readValue() } };
@@ -2403,7 +3228,13 @@ const pasteFixture = (readValue, extra = {}, os = 'mac') => {
 };
 
 test('chrome_paste pastes from the clipboard and returns only the length', async () => {
-  const { controller, calls } = pasteFixture(() => 'tok-secret-123');
+  let field = '';
+  const { controller, calls } = pasteFixture(() => field, {
+    'Input.dispatchKeyEvent': params => {
+      if (params.type === 'keyDown' && params.commands?.[0] === 'paste') field = 'tok-secret-123';
+      return {};
+    },
+  });
   await controller.execute('claim', { tabId: 7 });
   const snapshot = await controller.execute('snapshot', { tabId: 7 });
   const result = await withClipboard('tok-secret-123', () => controller.execute('paste', { tabId: 7, ref: snapshot.elements[1].ref }));
@@ -2415,17 +3246,75 @@ test('chrome_paste pastes from the clipboard and returns only the length', async
   const pasteKey = calls.find(([name, params]) => name === 'Input.dispatchKeyEvent' && params.commands?.includes('paste'));
   assert.ok(pasteKey, 'a real paste shortcut is dispatched');
   assert.equal(pasteKey[1].modifiers, 4, 'macOS pastes with meta, everything else with ctrl');
-  assert.ok(!calls.some(([name]) => name === 'Input.insertText'), 'the direct insertion path is the fallback only');
+  assert.deepEqual(calls.filter(([m]) => m === 'Input.dispatchKeyEvent').map(([, p]) => [p.type, p.key, p.commands]),
+    [['keyDown', 'v', ['paste']], ['keyUp', 'v', undefined]]);
+  assert.ok(!calls.some(([name]) => name === 'Input.insertText' || name === 'Input.dispatchMouseEvent'));
 });
 
-test('chrome_paste falls back to browser insertion when the page ignores the paste', async () => {
-  const { controller, calls } = pasteFixture(() => (calls.some(([name]) => name === 'Input.insertText') ? 'tok-secret-123' : ''));
+test('chrome_paste never inserts again after an unconfirmed paste', async () => {
+  const { controller, calls } = pasteFixture(() => '');
   await controller.execute('claim', { tabId: 7 });
   const snapshot = await controller.execute('snapshot', { tabId: 7 });
-  const result = await withClipboard('tok-secret-123', () => controller.execute('paste', { tabId: 7, ref: snapshot.elements[1].ref }));
-  assert.equal(result.inputMode, 'insertText');
-  assert.equal(result.length, 14);
-  assert.ok(!JSON.stringify(result).includes('tok-secret'));
+  await assert.rejects(withClipboard('tok-secret-123', () => controller.execute('paste', { tabId: 7, ref: snapshot.elements[1].ref })), error => {
+    assert.equal(error.failure.actionSent, true);
+    assert.equal(error.failure.retry, 'inspect');
+    assert.doesNotMatch(JSON.stringify(error.failure), /tok-secret/);
+    return true;
+  });
+  assert.equal(calls.filter(([name, p]) => name === 'Input.dispatchKeyEvent' && p.commands).length, 1);
+  assert.ok(!calls.some(([name]) => name === 'Input.insertText'));
+});
+
+test('chrome_paste stops before key dispatch on stolen focus', async () => {
+  const { controller, calls } = pasteFixture(() => '', {
+    'Runtime.callFunctionOn': ({ functionDeclaration }) => ({ result: { value: functionDeclaration.includes('selectNodeContents') ? false : { tag: 'INPUT', type: 'password' } } }),
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const { elements } = await controller.execute('snapshot', { tabId: 7 });
+  await assert.rejects(withClipboard('tok-secret-123', () => controller.execute('paste', { tabId: 7, ref: elements[1].ref })), /STALE_ELEMENT/);
+  assert.ok(!calls.some(([name]) => name.startsWith('Input.')));
+});
+
+test('chrome_paste reports an unknown dispatch without retry or spilling a transport error', async () => {
+  const { controller, calls } = pasteFixture(() => '', {
+    'Input.dispatchKeyEvent': () => { throw new Error('lost reply tok-secret-123'); },
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const { elements } = await controller.execute('snapshot', { tabId: 7 });
+  await assert.rejects(withClipboard('tok-secret-123', () => controller.execute('paste', { tabId: 7, ref: elements[1].ref })), error => {
+    assert.equal(error.failure.actionSent, null);
+    assert.equal(error.failure.retry, 'inspect');
+    assert.doesNotMatch(error.message + JSON.stringify(error.failure), /tok-secret/);
+    return true;
+  });
+  assert.equal(calls.filter(([name, p]) => name === 'Input.dispatchKeyEvent' && p.commands).length, 1);
+  assert.ok(!calls.some(([name]) => name === 'Input.insertText'));
+});
+
+test('paste never attaches a page diff that could echo the clipboard', async () => {
+  const { controller } = pasteFixture(() => 'private-sample');
+  await controller.execute('claim', { tabId: 7 });
+  const { elements } = await controller.execute('snapshot', { tabId: 7 });
+  let reads = 0;
+  controller.observeDiff = async () => { reads++; return { text: 'private-sample' }; };
+  const result = await withClipboard('private-sample', () => controller.execute('paste', { tabId: 7, ref: elements[1].ref, observe: 'diff' }));
+  assert.equal(reads, 0);
+  assert.equal(result.observed.obs, 'unavailable');
+  assert.doesNotMatch(JSON.stringify(result), /private-sample/);
+});
+
+test('unconfirmed batch paste stops before the following Enter key', async () => {
+  const { controller, calls } = pasteFixture(() => 'truncated');
+  await controller.execute('claim', { tabId: 7 });
+  const { elements } = await controller.execute('snapshot', { tabId: 7 });
+  const steps = [{ action: 'paste', args: { ref: elements[1].ref } }, { action: 'key', args: { key: 'Enter' } }];
+  await assert.rejects(withClipboard('truncated-value', () => controller.execute('batch', { tabId: 7, steps })), error => {
+    assert.equal(error.failure.retry, 'inspect');
+    assert.equal(error.failure.actionSent, true);
+    assert.doesNotMatch(error.message, /truncated-value/);
+    return true;
+  });
+  assert.deepEqual(calls.filter(([m]) => m.startsWith('Input.')).map(([, p]) => p.key), ['v', 'v']);
 });
 
 test('chrome_paste refuses an empty clipboard instead of clearing the field', async () => {
@@ -2458,6 +3347,171 @@ test('chrome_paste is a tool with tabId and ref, and rejects the fill-only text 
   assert.throws(() => validateArgs('chrome_paste', { tabId: 7, ref: 't1-e1', text: 'secret' }), /text/);
 });
 
+test('privacy window covers clipboard echoes without changing references or response IDs', async () => {
+  const { controller } = pasteFixture(() => 'private-probe');
+  await controller.execute('claim', { tabId: 7 });
+  const state = controller.attached.get(7);
+  const snap = await controller.execute('snapshot', { tabId: 7, maxElements: 1, baselineId: 'new' });
+  assert.ok(state.snapshot);
+  const ref = snap.elements[0].ref;
+  await withClipboard('private-probe', () => controller.execute('paste', { tabId: 7, ref }));
+  assert.ok(!state.snapshot && !state.axBaseline && state.refs.has(ref));
+  const secret = 'private-probe';
+  const result = controller.redactResult(7, 'batch', { results: [{ action: 'click', ref: secret,
+    expectation: { requestId: secret, url: '/' + secret, body: secret, before: secret, after: secret } }] });
+  assert.equal(result.results[0].ref, secret);
+  const { requestId, ...echo } = result.results[0].expectation;
+  assert.equal(requestId, secret);
+  assert.doesNotMatch(JSON.stringify(echo), /private-probe/);
+  controller.perform = async () => { throw new Error('WAIT_TIMEOUT: ' + secret); };
+  await assert.rejects(controller.execute('wait', { tabId: 7, text: 'x' }), e => !e.message.includes(secret) && e.failure.code === 'WAIT_TIMEOUT');
+});
+
+test('private response, headers, tab titles and dialogs are masked per attachment', async () => {
+  const secret = 'sample-private';
+  const { controller, api, listeners } = fixture({ 'Network.getResponseBody': () => ({ body: 'x'.repeat(19997) + secret }) });
+  await controller.execute('claim', { tabId: 7 });
+  controller.rememberSecret(7, secret);
+  const url = 'https://example.org/' + secret;
+  api.tabs.query = async () => [7, 8].map(id => ({ id, title: secret, url }));
+  const { tabs } = await controller.execute('tabs', {});
+  assert.equal(tabs[0].title, '••••');
+  assert.equal(tabs[1].title, secret);
+  const pending = controller.execute('wait_response', { tabId: 7, status: 200, includeBody: true, timeoutMs: 1000 });
+  await new Promise(resolve => setImmediate(resolve));
+  const emit = (event, params) => listeners.event({ tabId: 7 }, event, { requestId: 'r1', ...params });
+  emit('Network.requestWillBeSent', { request: { url, method: 'GET', headers: { 'x-label': secret } } });
+  emit('Network.responseReceived', { response: { url, status: 200, mimeType: 'text/plain', headers: { 'x-label': secret } } });
+  emit('Network.loadingFinished');
+  const response = await pending;
+  assert.equal(response.text, 'x'.repeat(19997));
+  assert.equal(response.requestId, 'r1');
+  assert.ok(!response.url.includes(secret));
+  emit('Page.javascriptDialogOpening', { type: 'prompt', message: secret, defaultPrompt: secret });
+  const { requests, logs, dialog } = controller.attached.get(7);
+  assert.doesNotMatch(JSON.stringify({ requests, logs, dialog }), /sample-private/);
+  assert.equal(dialog.message, '••••');
+});
+
+test('worker refuses oversized clipboard before input', async () => {
+  const { controller, calls } = pasteFixture(() => '');
+  await controller.execute('claim', { tabId: 7 });
+  const ref = (await controller.execute('snapshot', { tabId: 7 })).elements[1].ref;
+  await assert.rejects(withClipboard('x'.repeat(65537), () => controller.execute('paste', { tabId: 7, ref })), /CLIPBOARD_TOO_LARGE/);
+  assert.ok(!calls.some(([m]) => m.startsWith('Input.')));
+});
+
+test('private values deduplicate, prefer long matches, reject overflow and clear on detach', async () => {
+  const { controller } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const state = controller.attached.get(7);
+  for (const text of ['echo', 'echo', 'echo-long', '42']) controller.rememberSecret(7, text);
+  assert.equal(controller.secretMask(7)('echo-long 42'), '•••• ••');
+  assert.equal(state.secrets.length, 3);
+  for (let i = 0; i < 13; i++) controller.rememberSecret(7, 'sample-' + i);
+  assert.throws(() => controller.rememberSecret(7, 'new-value'), /PRIVATE_INPUT_LIMIT/);
+  assert.equal(controller.secretMask(7)('echo'), '••••');
+  await controller.execute('release', { tabId: 7 });
+  assert.ok(!state.secrets && !state.secretTimer);
+});
+
+test('a cached page stays masked after expiry without changing the re-binding label', async () => {
+  const { controller } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  controller.rememberSecret(7, 'Password');
+  const first = await controller.execute('snapshot', { tabId: 7, maxElements: 1 });
+  const state = controller.attached.get(7);
+  state.secrets[0].expires = Date.now() - 1;
+  const next = await controller.execute('snapshot', { tabId: 7, snapshotId: first.snapshotId, offset: first.nextOffset });
+  assert.equal(next.elements[0].name, '••••');
+  assert.equal(state.refs.get(next.elements[0].ref).name, 'Password');
+});
+
+test('observation only reads frame content when main entries leave room and never issues refs', async () => {
+  const nodes = Array.from({ length: 200 }, (_, i) => ({ role: { value: 'button' }, name: { value: `Item ${i}` }, backendDOMNodeId: i + 1 }));
+  const { controller, calls } = fixture({
+    'Accessibility.getFullAXTree': () => ({ nodes }),
+    'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main' }, childFrames: [{ frame: { id: 'child', url: 'https://example.com/embed' } }] } }),
+    'Page.createIsolatedWorld': () => ({ executionContextId: 7 }),
+    'Runtime.evaluate': frameWorld(['First', 'Second']),
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const signal = new AbortController().signal;
+  await controller.observeDiff(7, signal);
+  assert.ok(!calls.some(([method]) => method === 'Page.createIsolatedWorld'));
+  nodes.pop();
+  const diff = await controller.observeDiff(7, signal);
+  assert.deepEqual(diff.lines, ['+ button "First"', '- button "Item 199"']);
+  assert.equal(controller.attached.get(7).refs.size, 0);
+});
+
+test('snapshot and find expose the same allowed properties, not raw input values', async () => {
+  const nodes = [{ role: { value: 'checkbox' }, backendDOMNodeId: 10, name: { value: 'News' },
+    properties: [{ name: 'checked', value: { value: 'mixed' } }, { name: 'disabled', value: { value: false } },
+      { name: 'value', value: { value: 'private' } }] }];
+  const { controller } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }) });
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  const found = await controller.execute('find', { tabId: 7, name: 'news', maxResults: 1 });
+  for (const result of [snapshot, found]) {
+    assert.equal(result.truncated, false);
+    const [{ ref, ...entry }] = result.elements;
+    assert.ok(controller.attached.get(7).refs.has(ref));
+    assert.deepEqual(entry, { role: 'checkbox', name: 'News', checked: 'mixed', disabled: false });
+  }
+  const empty = await controller.execute('find', { tabId: 7, name: 'missing' });
+  assert.equal(empty.matched, 0);
+  assert.deepEqual(empty.elements, []);
+});
+
+test('observation preserves pagination and find refs but never restores them after navigation', async () => {
+  let navigate = false;
+  const nodes = Array.from({ length: 250 }, (_, i) => ({ role: { value: 'button' }, name: { value: `Item ${i}` }, backendDOMNodeId: i + 1 }));
+  const { controller, listeners } = fixture({ 'Accessibility.getFullAXTree': () => {
+    if (navigate) listeners.event({ tabId: 7 }, 'DOM.documentUpdated', {});
+    return { nodes };
+  } });
+  await controller.execute('claim', { tabId: 7 });
+  const first = await controller.execute('snapshot', { tabId: 7, maxElements: 1 });
+  const found = await controller.execute('find', { tabId: 7, role: 'button', maxResults: 1 });
+  const state = controller.attached.get(7);
+  const signal = new AbortController().signal;
+  assert.equal((await controller.observeDiff(7, signal)).elements, 200);
+  assert.equal(found.elements[0].ref, first.elements[0].ref);
+  assert.equal(state.refs.size, 1);
+  const next = await controller.execute('snapshot', { tabId: 7, snapshotId: first.snapshotId, offset: 1 });
+  assert.equal(next.elements[0].name, 'Item 1');
+  const revision = state.revision;
+  navigate = true;
+  await assert.rejects(controller.observeDiff(7, signal), /PAGE_CHANGED/);
+  assert.equal(state.revision, revision + 1);
+  assert.equal(state.refs.size, 0);
+  assert.equal(state.snapshot, null);
+});
+
+test('find counts all matches, evicts only returned refs and masks secrets in find and diff', async () => {
+  const nodes = Array.from({ length: 10000 }, (_, i) => ({ role: { value: 'button' }, name: { value: `Item ${i}` }, backendDOMNodeId: i + 1 }));
+  const { controller } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }) });
+  await controller.execute('claim', { tabId: 7 });
+  const state = controller.attached.get(7);
+  const old = Array.from({ length: 5000 }, (_, i) => state.refs.issue({ backendNodeId: 20000 + i }, undefined, true));
+  const signal = new AbortController().signal;
+  await controller.observeDiff(7, signal);
+  controller.rememberSecret(7, 'hidden-word');
+  nodes[0].name.value = 'hidden-word';
+  const found = await controller.execute('find', { tabId: 7, role: 'BUTTON', maxResults: 2 });
+  assert.equal(found.matched, 10000);
+  assert.equal(found.truncated, true);
+  assert.deepEqual(found.elements.map(e => e.name), ['••••', 'Item 1']);
+  assert.equal(state.refs.size, 5000);
+  assert.equal(state.refs.has(old[2]), true);
+  assert.equal(state.refs.has(old[1]), false);
+  assert.notEqual(state.refs.issue({ backendNodeId: 20001 }, undefined, true), old[1]);
+  const diff = await controller.observeDiff(7, signal);
+  assert.equal(diff.added, 1);
+  assert.doesNotMatch(JSON.stringify(diff), /hidden-word/);
+});
+
 test('observe diff reports a baseline first and then only what changed', async () => {
   const { controller } = fixture();
   await controller.execute('claim', { tabId: 7 });
@@ -2467,6 +3521,87 @@ test('observe diff reports a baseline first and then only what changed', async (
   assert.equal(first.observed.obs, 'baseline');
   const second = await controller.execute('click', { tabId: 7, ref, mode: 'trusted', observe: 'diff' });
   assert.equal(second.observed.obs, 'unchanged');
+});
+
+test('batch validates all steps before input and cannot switch tabs through arguments', async () => {
+  const { controller, calls } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const key = { action: 'key', args: { key: 'Tab' } };
+  for (const invalid of [
+    { action: 'key', args: { tabId: 8, key: 'Tab' } },
+    { action: 'key', args: { key: 'unknown+Tab' } },
+    { action: 'fill', args: { text: 'missing ref' } },
+    { action: 'assert', args: { text: 'a', selector: 'b' } },
+    { action: 'click', args: { ref: 'r', expect: {} } },
+    { action: 'wait_response', args: {} },
+    { ...key, when: false },
+  ]) {
+    await assert.rejects(controller.execute('batch', { tabId: 7, steps: [key, invalid] }), /step 1|steps\[1\]/);
+    assert.ok(!calls.some(([method]) => method.startsWith('Input.')));
+  }
+});
+
+test('batch holds input lock only for input and stops on partial form results', async () => {
+  const { controller } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  let locked = false;
+  const seen = [];
+  const perform = controller.perform.bind(controller);
+  controller.perform = async (action, ...rest) => {
+    if (action === 'batch') return perform(action, ...rest);
+    seen.push([action, locked]);
+    return { completed: action !== 'fill_many' };
+  };
+  const key = { action: 'key', args: { key: 'Tab' } };
+  const result = await controller.execute('batch', { tabId: 7, steps: [key,
+    { action: 'assert', args: { text: 'ready' } },
+    { action: 'fill_many', args: { fields: [{ ref: 'r', text: 'x' }] } }, key] }, undefined,
+  { async withInput(work) { locked = true; try { return await work(); } finally { locked = false; } } });
+  assert.deepEqual(seen, [['key', true], ['assert', false], ['fill_many', false]]);
+  assert.equal(result.completed, false);
+  assert.equal(result.stoppedAt, 2);
+});
+
+test('batch honors click verification and preserves uncertain prior writes on later failure', async () => {
+  const { controller } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  let clicks = 0;
+  controller.clickWithExpectation = async () => { clicks++; return { expectation: { matched: true } }; };
+  const click = { action: 'click', args: { ref: 'r', expect: { change: { selector: '#result' } } } };
+  await assert.rejects(controller.execute('batch', { tabId: 7, steps: [click, { action: 'fill', args: { ref: 'missing', text: 'x' } }, click] }),
+    error => /step 1/.test(error.message) && error.failure.retry === 'inspect' && error.failure.actionSent !== false);
+  assert.equal(clicks, 1);
+});
+
+test('local plan skips missing conditions and accepts only one exact main-frame target before action', async () => {
+  const button = (id, name) => ({ backendDOMNodeId: id, role: { value: 'button' }, name: { value: name } });
+  const nodes = Array.from({ length: 60 }, (_, i) => button(i + 1, 'Save as'));
+  nodes.push(button(61, 'Save'));
+  const { controller } = fixture({
+    'Runtime.evaluate': p => ({ result: { value: p.expression.includes('location.href') ? 'doc' : !p.expression.includes('missing') } }),
+    'Accessibility.getFullAXTree': () => ({ nodes }),
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const clicked = [];
+  const perform = controller.perform.bind(controller);
+  controller.perform = async (action, args, ...rest) => {
+    if (action !== 'click') return perform(action, args, ...rest);
+    clicked.push(controller.attached.get(7).refs.get(args.ref).backendNodeId);
+    return { tabId: 7 };
+  };
+  const click = { action: 'click', target: { role: 'button', name: 'Save' } };
+  const run = () => controller.execute('batch', { tabId: 7, plan: true, steps: [{ ...click, when: { text: 'missing' } }, click] });
+  const result = await run();
+  assert.equal(result.results[0].skipped, true);
+  assert.deepEqual(clicked, [61]);
+  nodes.push(button(62, 'Save'));
+  await assert.rejects(run(), /PLAN_TARGET/);
+  nodes.pop();
+  nodes[60].frameId = 'child';
+  await assert.rejects(run(), /PLAN_TARGET/);
+  nodes.pop();
+  await assert.rejects(run(), /PLAN_TARGET/);
+  assert.deepEqual(clicked, [61]);
 });
 
 test('batch stops at the step that navigated', async () => {

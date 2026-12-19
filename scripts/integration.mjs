@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { previewInfo } from '../src/preview-info.js';
 // Exercises the whole action chain claim -> fill -> click -> wait -> assert
 // against a real headless Chrome, the real unpacked extension and the fixture
 // server, with no network access.
@@ -263,10 +264,10 @@ try {
   const reportedVersion = await workerEval('chrome.runtime.getManifest().version');
   check(reportedVersion === packageVersion, `the running extension reports version ${reportedVersion}, but package.json says ${packageVersion}`);
 
-  const tabId = await workerEval(`(async () => {
-    const url = ${JSON.stringify(pageUrl)};
+  const readyTab = (targetUrl, active) => workerEval(`(async () => {
+    const url = ${JSON.stringify(targetUrl)};
     const [existing] = await chrome.tabs.query({ url });
-    const tab = existing ?? await chrome.tabs.create({ url, active: true });
+    const tab = existing ?? await chrome.tabs.create({ url, active: ${active} });
     for (let attempt = 0; attempt < 100; attempt += 1) {
       const current = await chrome.tabs.get(tab.id);
       if (current.status === 'complete' && current.url === url) return current.id;
@@ -274,6 +275,7 @@ try {
     }
     throw new Error('the page did not finish loading: ' + url);
   })()`);
+  const tabId = await readyTab(pageUrl, true);
   check(Number.isSafeInteger(tabId), 'the service worker did not return a usable tab id');
 
   // offscreen.html is shipped with the extension and importing it only adds a
@@ -305,7 +307,18 @@ try {
 
   // Drive actions exactly as the bridge does: execute(action, args) validates
   // the same argument schema the chrome_* tools advertise.
-  const action = (name, args) => driverEval(`globalThis.__dshIntegration.execute(${JSON.stringify(name)}, ${JSON.stringify(args)})`);
+  let actionNumber = 0;
+  const action = async (name, args) => {
+    const step = ++actionNumber;
+    const start = performance.now();
+    try {
+      return await driverEval(`globalThis.__dshIntegration.execute(${JSON.stringify(name)}, ${JSON.stringify(args)})`);
+    } catch (error) {
+      throw new Error(`step ${step} chrome_${name} (tab ${args.tabId}): ${error.message}`, { cause: error });
+    } finally {
+      if (process.env.DSH_INTEGRATION_TIMINGS === '1') console.log(JSON.stringify({ step, name, ms: Math.round(performance.now() - start) }));
+    }
+  };
   const pageEval = async expression => {
     const answer = await driverEval(`globalThis.__dshIntegration.command(${tabId}, 'Runtime.evaluate', {
       expression: ${JSON.stringify(expression)},
@@ -324,11 +337,203 @@ try {
   })()`);
 
   await action('claim', { tabId });
+  await action('emulate', { tabId, width: 1200, height: 800, deviceScaleFactor: 2 });
+  try {
+    await pageEval(`(() => {
+      const probe = document.createElement('button');
+      probe.id = 'preview-probe';
+      probe.setAttribute('aria-label', 'Preview probe');
+      probe.style.cssText = 'position:absolute;left:30px;top:1700px;width:300px;height:150px;background:rgb(17,187,51);border:0;margin:0;border-radius:0;z-index:99999';
+      document.body.append(probe);
+      scrollTo({top:1500,behavior:'instant'});
+      return true;
+    })()`);
+    const scroll = await pageEval('scrollY');
+    const probeY = await pageEval(`document.getElementById('preview-probe').getBoundingClientRect().top + scrollY`);
+    check(scroll > 0, 'preview fixture did not scroll');
+    const raw = await action('screenshot', { tabId });
+    const viewport = await action('screenshot', { tabId, preview: true });
+    const ref = (await action('find', { tabId, role: 'button', name: 'Preview probe' })).elements[0]?.ref;
+    check(ref, 'preview target absent');
+    const target = await action('screenshot', { tabId, ref, preview: true, maxWidth: 240 });
+    const info = previewInfo(Buffer.from(target.data, 'base64'), target, 240);
+    const view = previewInfo(Buffer.from(viewport.data, 'base64'), viewport);
+    check(view.pageRect.y === scroll && info.pageRect.y === probeY && info.pixelWidth === 240 && info.pixelHeight === 120 && !info.partial,
+      'unexpected scrolled DPR=2 capture: ' + JSON.stringify({ scroll, info, view }));
+    const pixel = await driverEval(`(async () => {
+      const data = Uint8Array.from(atob(${JSON.stringify(target.data)}), c => c.charCodeAt(0));
+      const image = await createImageBitmap(new Blob([data], {type:'image/png'}));
+      const ctx = new OffscreenCanvas(1,1).getContext('2d');
+      ctx.drawImage(image, -120, -60);
+      image.close();
+      return Array.from(ctx.getImageData(0,0,1,1).data);
+    })()`);
+    check(pixel.join(',') === '17,187,51,255' && await pageEval('scrollY') === scroll, `wrong preview pixel or scroll: ${pixel}`);
+    const stats = [raw, viewport, target].map(({ data }) => {
+      const bytes = Buffer.from(data, 'base64');
+      return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20), png: bytes.length, base64: data.length };
+    });
+    console.log('integration: PNG original, preview, local', JSON.stringify(stats));
+    await pageEval(`(() => {
+      const parent = document.createElement('div');
+      parent.id = 'preview-parent';
+      parent.style.cssText = 'position:fixed;top:40px;left:30px;width:110px;height:75px;overflow:hidden;z-index:99999';
+      parent.innerHTML = '<div id="preview-child" style="height:125px;width:300px;background:blue"></div>';
+      document.body.append(parent);
+      return true;
+    })()`);
+    const local = () => action('screenshot', { tabId, selector: '#preview-child', preview: true });
+    const clipped = await local();
+    const clippedInfo = previewInfo(Buffer.from(clipped.data, 'base64'), clipped);
+    check(clippedInfo.partial && clippedInfo.pixelWidth === 220 && clippedInfo.pixelHeight === 150, 'ancestor clip ignored');
+    await pageEval(`document.getElementById('preview-parent').insertAdjacentHTML('beforeend', '<div style="position:absolute;inset:0;background:red"></div>')`);
+    check(await local().then(() => false, e => /SCREENSHOT_OBSCURED/.test(e.message)), 'obscured element was captured');
+    await pageEval(`document.getElementById('preview-parent').insertAdjacentHTML('beforeend', '<div id="preview-child"></div>')`);
+    check(await local().then(() => false, e => /SCREENSHOT_TARGET/.test(e.message)), 'duplicate selector was captured');
+  } finally {
+    await pageEval(`document.querySelector('#preview-parent')?.remove()`);
+    await pageEval(`document.querySelector('#preview-probe')?.remove(); scrollTo(0,0)`);
+    await action('emulate', { tabId, reset: true });
+  }
+  const agentProbe = await driverEval(`(async () => {
+    const driver = globalThis.__dshIntegration;
+    const state = driver.attached.get(${tabId});
+    const ids = [];
+    for (let i = 0; i < 2; i++) {
+      const signal = AbortSignal.timeout(3000);
+      const agent = await driver.observeDom(${tabId}, state, signal);
+      if (!agent) throw new Error('observer unavailable');
+      try {
+        ids.push(agent.target.uniqueContextId);
+        await driver.command(${tabId}, 'Runtime.evaluate', { expression: 'document.body.toggleAttribute("data-wake-probe")' }, signal);
+        await driver.pauseCondition(state, agent, 0, Date.now() + 1000, signal);
+        if (!agent.generation) throw new Error('missing isolated DOM notification');
+      } finally { await driver.stopObservingDom(${tabId}, state, agent); }
+    }
+    return Boolean(ids[0] && ids[0] === ids[1] && !state.domObserver);
+  })()`);
+  check(agentProbe && await pageEval(`typeof globalThis.__dshChromeDomChanged === 'undefined'`), 'DOM agent was not isolated or reusable');
+  // Never touch the OS clipboard. Real AX resolution and isolated focus,
+  // synthetic clipboard source and an input sink that cannot send a key.
+  await pageEval(`(() => {
+    const field = document.createElement('input'), other = document.createElement('input');
+    field.id = 'paste-probe'; other.id = 'focus-thief';
+    field.setAttribute('aria-label', 'Focus probe');
+    field.value = 'selected sample';
+    field.addEventListener('focus', () => other.focus(), { once: true });
+    document.body.prepend(field, other);
+    return true;
+  })()`);
+  const probeRef = (await action('find', { tabId, role: 'textbox', name: 'Focus probe' })).elements[0]?.ref;
+  check(probeRef, 'missing paste focus probe');
+  const pasteProbe = await driverEval(`(async () => {
+    const { pasteOnce } = await import('./paste-once.js');
+    const driver = globalThis.__dshIntegration;
+    const sink = Object.create(driver);
+    const events = [];
+    let reads = 0;
+    sink.command = (id, method, params, signal) => {
+      if (method === 'Runtime.callFunctionOn' && params.objectId) reads++;
+      if (!method.startsWith('Input.')) return driver.command(id, method, params, signal);
+      events.push(params.commands?.[0] ?? params.type ?? method);
+      return Promise.resolve({});
+    };
+    const run = () => pasteOnce(sink, ${tabId}, ${JSON.stringify(probeRef)}, AbortSignal.timeout(5000), async () => 'different sample');
+    const stolen = await run().then(() => false, e => e.message.startsWith('STALE_ELEMENT'));
+    const before = events.length;
+    const start = performance.now();
+    const failure = await run().then(() => null, e => e.failure);
+    const rejected = failure?.code === 'CLIPBOARD_PASTE_REJECTED' && failure.actionSent === true && failure.retry === 'inspect';
+    return { stolen, before, rejected, events, reads, code: failure?.code, ms: Math.round(performance.now() - start) };
+  })()`);
+  check(pasteProbe.stolen && !pasteProbe.before && pasteProbe.rejected && pasteProbe.reads > 0 && pasteProbe.reads <= 12 && pasteProbe.events.join() === 'paste,keyUp',
+    'paste focus/dispatch regression: ' + JSON.stringify(pasteProbe));
+  console.log(`integration: synthetic paste, stolen focus sent zero keys; one unconfirmed paste, ${pasteProbe.reads} reads in ${pasteProbe.ms}ms`);
+  check(await pageEval(`(() => { const n = document.getElementById('paste-probe'); return n.selectionStart === 0 && n.selectionEnd === n.value.length; })()`), 'paste did not select the field');
+  await pageEval(`(() => {
+    const n = document.getElementById('paste-probe');
+    n.setAttribute('aria-label', 'echo different sample');
+    console.log('echo different sample');
+    return true;
+  })()`);
+  const echoSnapshot = await action('snapshot', { tabId });
+  const echoScrape = await action('scrape', { tabId, fields: ['label: #paste-probe@aria-label'] });
+  const echoLogs = await action('logs', { tabId });
+  for (const output of [echoSnapshot, echoScrape, echoLogs]) {
+    const rendered = JSON.stringify(output);
+    check(rendered.includes('echo ••••') && !rendered.includes('different sample'), 'unconfirmed synthetic input echoed in a page read');
+  }
+  await pageEval(`document.getElementById('paste-probe').remove(); document.getElementById('focus-thief').remove()`);
+  await pageEval(`(() => {
+    const table = document.createElement('table');
+    table.id = 'content-probe';
+    for (let i = 0; i < 601; i++) {
+      const row = table.insertRow();
+      for (const value of [String(i), '', '合计😀', '合计😀']) row.insertCell().textContent = value;
+    }
+    document.body.append(table);
+    return true;
+  })()`);
+  let chunk = await action('content', { tabId, contentId: 'new', selector: '#content-probe', format: 'table', maxChars: 100 });
+  check(chunk.truncated && chunk.contentId, 'missing table cursor');
+  await pageEval(`document.querySelector('#content-probe').remove()`);
+  let tableJson = chunk.content;
+  while (chunk.truncated) {
+    check(chunk.nextOffset === tableJson.length && chunk.nextOffset > chunk.offset, 'invalid table offset');
+    chunk = await action('content', { tabId, contentId: chunk.contentId, offset: chunk.nextOffset, maxChars: 4096 });
+    tableJson += chunk.content;
+  }
+  check(tableJson === JSON.stringify(Array.from({ length: 601 }, (_, i) => [String(i), '', '合计😀', '合计😀'])), 'incomplete table continuation');
   const region = await action('snapshot', { tabId, region: 'section', maxElements: 2 });
   check(region.elements.length === 2 && region.snapshotId, 'the scoped accessibility tree did not return a reusable first page');
   const regionTail = await action('snapshot', { tabId, snapshotId: region.snapshotId, offset: region.nextOffset });
   const regionNames = [...region.elements, ...regionTail.elements].map(item => item.name);
   check(regionNames.includes('普通输入框'), 'the scoped accessibility snapshot missed the plain input');
+  const incremental = baselineId => action('snapshot', { tabId, includeFrames: false, baselineId });
+  const initial = await incremental('new');
+  check(initial.baselineId && initial.elements?.length, 'no baseline for a complete AX read');
+  const stable = await incremental(initial.baselineId);
+  check(stable.delta?.from === initial.baselineId && stable.delta.splices.length === 0, 'unchanged AX rows were not reused');
+  await pageEval(`document.body.insertAdjacentHTML('beforeend', '<button id="delta-fixture">AX delta fixture</button>'); true`);
+  const changed = await incremental(stable.baselineId);
+  const added = changed.delta?.splices.flatMap(edit => edit.insert);
+  check(added?.length === 1 && added[0].name === 'AX delta fixture' && added[0].ref, 'AX delta did not isolate the inserted control');
+  await pageEval(`window.batchClicks = 0; document.querySelector('#delta-fixture').onclick = event => { event.currentTarget.textContent = 'Batch clicks: ' + ++window.batchClicks; }; true`);
+  const counted = { action: 'click', args: { ref: added[0].ref, expect: { change: { selector: '#delta-fixture' } } } };
+  let rejected = false;
+  try { await action('batch', { tabId, steps: [counted, { action: 'key', args: { tabId, key: 'Tab' } }] }); }
+  catch (error) { rejected = error.message.includes('batch step 1'); }
+  check(rejected && await pageEval('window.batchClicks') === 0, 'invalid batch dispatched earlier input');
+  const verified = await action('batch', { tabId, steps: [counted, { action: 'assert', args: { text: 'Batch clicks: 1' } }] });
+  check(verified.completed && verified.results[0].expectation?.matched && await pageEval('window.batchClicks') === 1, 'batch did not verify exactly one click');
+  const resetCount = () => pageEval(`window.batchClicks = 0; document.querySelector('#delta-fixture').textContent = 'Plan counter'; true`);
+  const target = { role: 'button', name: 'Plan counter' };
+  const when = { selector: '#delta-fixture' };
+  const checks = [{ text: 'Batch clicks: 1' }, when];
+  await resetCount();
+  const startSingle = performance.now();
+  await action('assert', { tabId, ...when });
+  const counter = await action('find', { tabId, ...target });
+  check(counter.matched === 1, 'ambiguous fixture counter');
+  await action('click', { tabId, ref: counter.elements[0].ref });
+  for (const condition of checks) await action('assert', { tabId, ...condition });
+  const singleMs = performance.now() - startSingle;
+  check(await pageEval('window.batchClicks') === 1, 'individual calls did not click once');
+  await resetCount();
+  const startPlan = performance.now();
+  const planned = await action('batch', { tabId, plan: true, steps: [
+    { action: 'click', target, when }, { action: 'assert', checks },
+  ] });
+  const planMs = performance.now() - startPlan;
+  check(planned.completed && planned.results[1].checks === 2 && await pageEval('window.batchClicks') === 1, 'plan did not verify exactly one click');
+  console.log(`integration: isolated counter, 5 individual calls ${singleMs.toFixed(1)}ms, 1 plan ${planMs.toFixed(1)}ms; each clicked once`);
+  await resetCount();
+  const sameRead = { action: 'assert', args: when };
+  const stalled = await action('batch', { tabId, plan: true, budget: { noProgress: 2, operations: 4, outputBytes: 4096 },
+    steps: [sameRead, sameRead, { action: 'click', target }] });
+  check(stalled.stopped === 'no-progress' && stalled.steps === 2 && await pageEval('window.batchClicks') === 0,
+    'repeated identical checks must stop the plan before input');
+  await pageEval(`document.querySelector('#delta-fixture').remove(); true`);
   const snapshot = await action('snapshot', { tabId, maxElements: 200 });
   const refFor = name => {
     const found = (snapshot.elements ?? []).find(item => item.name === name && item.ref);
@@ -416,6 +621,21 @@ try {
     `filling a field that cancels typing reported ${JSON.stringify(refused ?? 'success')} instead of INPUT_SYNTHETIC_REJECTED`);
   const lockedValue = await pageEval(`document.querySelector('#locked').value`);
   check(lockedValue === 'fixed', `the locked input changed to ${JSON.stringify(lockedValue)} even though it cancels typing`);
+  await pageEval(`(() => {
+    const n = document.querySelector('#plain'); n.maxLength = 3;
+    n.dataset.inputs = '0'; n.dataset.enters = '0';
+    n.addEventListener('input', () => n.dataset.inputs++);
+    n.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); n.dataset.enters++; } });
+    return true;
+  })()`);
+  const truncated = await action('batch', { tabId, steps: [
+    { action: 'fill', args: { ref: refFor('普通输入框'), text: 'abcdef' } }, { action: 'key', args: { key: 'Enter' } },
+  ] }).then(() => false, e => e.message.includes('INPUT_SYNTHETIC_REJECTED'));
+  check(truncated && await pageEval(`(() => {
+    const n = document.querySelector('#plain'); n.removeAttribute('maxlength');
+    return n.value === 'abc' && n.dataset.inputs === '1' && n.dataset.enters === '0';
+  })()`), 'truncated input replayed or allowed submission');
+  await fill('普通输入框', TEXT.plain);
 
   const rejectedBatch = await action('fill_many', { tabId, mode: 'independent', fields: [
     { ref: refFor('受控输入框'), text: '页面应该拒绝这次写入' },
@@ -439,7 +659,7 @@ try {
   await driverEval(`(async () => {
     for (let attempt = 0; attempt < 100; attempt += 1) {
       const answer = await globalThis.__dshIntegration.command(${JSON.stringify(tabId)}, 'Runtime.evaluate', {
-        expression: "document.querySelector('#inner')?.contentDocument?.readyState === 'complete'",
+        expression: "(doc => doc?.URL === location.origin + '/editors' && doc.readyState === 'complete' && !!doc.querySelector('#plain'))(document.querySelector('#inner')?.contentDocument)",
         returnByValue: true,
       }, new AbortController().signal);
       if (answer?.result?.value) return true;
@@ -447,10 +667,31 @@ try {
     }
     throw new Error('the inner frame did not load');
   })()`);
+  await pageEval(`(() => {
+    const doc = document.querySelector('#inner').contentDocument;
+    doc.body.insertAdjacentHTML('beforeend', '<button id="one">Twin</button><button id="two">Twin</button><input type="password" aria-label="Fixture password" value="frame-test-sentinel">');
+    doc.body.dataset.clicks = '0';
+    for (const button of doc.querySelectorAll('#one,#two')) button.onclick = () => doc.body.dataset.clicks++;
+    return true;
+  })()`);
   const framedSnapshot = await action('snapshot', { tabId, maxElements: 400 });
+  check(!JSON.stringify(framedSnapshot).includes('frame-test-sentinel'), 'subframe snapshot exposed an input value');
+  const twins = framedSnapshot.elements.filter(item => item.frame && item.name === 'Twin' && item.ref);
+  check(twins.length === 2, 'missing duplicate-label controls in subframe');
   const framed = (framedSnapshot.elements ?? []).find(item => item.name === '普通输入框' && item.frame && item.ref);
   check(framed, 'the snapshot did not list the same-site subframe input');
+  await pageEval(`(() => {
+    const n = document.querySelector('#inner').contentDocument.querySelector('#plain');
+    n.dataset.inputs = '0';
+    n.addEventListener('input', () => {
+      n.dataset.inputs++;
+      const text = n.value; n.value = '';
+      setTimeout(() => { n.value = text; }, 45);
+    });
+    return true;
+  })()`);
   await action('fill', { tabId, ref: framed.ref, text: TEXT.frame });
+  check(await pageEval(`document.querySelector('#inner').contentDocument.querySelector('#plain').dataset.inputs`) === '1', 'delayed frame input was replayed');
   const frameValue = await pageEval(`document.querySelector('#inner').contentDocument.querySelector('#plain').value`);
   check(frameValue === TEXT.frame, `the subframe input holds ${JSON.stringify(frameValue)} instead of ${JSON.stringify(TEXT.frame)}`);
 
@@ -469,6 +710,13 @@ try {
   check(frameControlled.rejected === '0',
     `the subframe controlled input reverted ${JSON.stringify(frameControlled.rejected)} non-browser input event(s)`);
 
+  await pageEval(`(() => {
+    const doc = document.querySelector('#inner').contentDocument;
+    doc.querySelector('#one').before(doc.querySelector('#two'));
+    return true;
+  })()`);
+  const stale = await action('click', { tabId, ref: twins[0].ref }).then(() => false, error => /STALE_ELEMENT/.test(error.message));
+  check(stale && await pageEval(`document.querySelector('#inner').contentDocument.body.dataset.clicks`) === '0', 'a reordered subframe button was not safely rejected');
   const before = await pageEval(`document.querySelector('#editors-result').textContent`);
   check(before === '结果：尚未提交', `the result element already changed before the click (${JSON.stringify(before)}), so the wait below would not prove anything`);
 
@@ -518,10 +766,7 @@ try {
   // instance directly; it starts in the product default (foreground).
   const setForegroundMode = value => driverEval(`globalThis.__dshIntegration.foregroundMode = ${value}`);
   await setForegroundMode(false);
-  const backgroundTab = await workerEval(`(async () => {
-    const tab = await chrome.tabs.create({ url: ${JSON.stringify(backgroundUrl)}, active: false });
-    return tab.id;
-  })()`);
+  const backgroundTab = await readyTab(backgroundUrl, false);
   const getActiveTab = () => workerEval(`(async () => {
     const target = await chrome.tabs.get(${tabId});
     return (await chrome.tabs.query({ active: true, windowId: target.windowId }))[0]?.id;
@@ -565,8 +810,48 @@ try {
   const afterTrusted = await inspectBackground();
   check(await getActiveTab() === backgroundTab && afterTrusted.clicks.length === 2 && afterTrusted.clicks[1].trusted,
     'trusted input must activate the target and send exactly one trusted click');
+  // Cross a real document boundary. Reject lookalike destinations on the
+  // new document before allowing one fresh, business-scoped DOM action.
+  await action('navigate', { tabId: backgroundTab, url: `${fixture.origin}/second` });
+  await action('wait', { tabId: backgroundTab, text: '第二页', timeoutMs: 5000 });
+  await action('wait', { tabId: backgroundTab, predicate: `document.readyState === 'complete' && location.pathname === '/second'`, timeoutMs: 5000 });
+  const onDestination = async expression => (await action('evaluate', { tabId: backgroundTab, expression })).value;
+  await onDestination(`document.body.innerHTML = '<section id="record" data-order="42"><button type="button">Continue order</button></section>';
+    window.resumeClicks = 0; document.querySelector('button').onclick = () => ++window.resumeClicks; true`);
+  const resume = { origin: fixture.origin, path: '/second', marker: '#record', attribute: 'data-order', value: '42' };
+  const continueOrder = overrides => action('batch', { tabId: backgroundTab, plan: true, resume: { ...resume, ...overrides },
+    steps: [{ action: 'click', target: { role: 'button', name: 'Continue order' } }] });
+  await onDestination(`document.body.insertAdjacentHTML('beforeend', '<section data-order="42"></section>'); true`);
+  for (const bad of [{ origin: 'https://example.org' }, { path: '/wrong' }, { marker: '#missing' }, { marker: 'section' }, { value: '43' }]) {
+    let refused = false;
+    try { await continueOrder(bad); } catch (error) { refused = error.message.includes('RESUME_MISMATCH'); if (!refused) throw error; }
+    check(refused && await onDestination('window.resumeClicks') === 0, 'wrong destination received input');
+  }
+  const resumed = await continueOrder({});
+  check(resumed.completed && resumed.results[0].verified && await onDestination('window.resumeClicks') === 1, 'resume must dispatch exactly once');
   await action('release', { tabId: backgroundTab });
   await setForegroundMode(true);
+
+  const zone = () => pageEval('Intl.DateTimeFormat().resolvedOptions().timeZone');
+  const originalZone = await zone();
+  const overrideZone = originalZone === 'Asia/Tokyo' ? 'Europe/Paris' : 'Asia/Tokyo';
+  try {
+    await action('emulate', { tabId, timezone: overrideZone });
+    check(await zone() === overrideZone, 'the timezone override did not reach Chrome');
+  } catch (error) {
+    if (!/EMULATION_FAILED: .*Timezone override is only available to trusted clients/.test(error.message)) throw error;
+    check(await zone() === originalZone, 'a denied timezone override changed the page');
+    console.log('integration: Chrome denied the timezone override; original zone verified');
+  } finally {
+    await action('emulate', { tabId, reset: true });
+  }
+  check(await zone() === originalZone, 'timezone reset did not restore the default');
+  try {
+    await action('emulate', { tabId, width: 640, height: 480, deviceScaleFactor: 2 });
+    check(await pageEval('innerWidth === 640 && devicePixelRatio === 2'), 'viewport emulation failed after timezone probe');
+  } finally {
+    await action('emulate', { tabId, reset: true });
+  }
 
   // A plain click that opens a tab must say so, and a jpeg screenshot must come
   // back as jpeg and actually be scaled down.

@@ -78,7 +78,87 @@ DSH_CHROME_USE_PORT=18793 DSH_CHROME_USE_NAME=Codex dsh
 
 端口 18792 留给 `scripts/fixture.mjs` 测试页，固定端口不会选它，`DSH_CHROME_USE_PORT=18792` 会被拒绝。
 
+`chrome_snapshot` 和 `chrome_find` 默认把较长的元素列表显示成 JSON 表格。`columns` 是列名，`common` 是每行共有的字段，`rows` 按页面顺序保留所有行。`null` 表示该行缺少这一列，末尾的 `attributes` 对象只在有额外属性时出现。操作时直接复制完整的 `ref`。工具返回和保存的结构化数据不变。如果脚本依赖原来的展示格式，启动宿主前设置 `DSH_CHROME_USE_AX_RENDER=json`。
+
 需要收窄权限时，用 `DSH_CHROME_USE_ALLOWED_ACTIONS` 限定这个部署能用的工具，逗号分隔短名，例如 `DSH_CHROME_USE_ALLOWED_ACTIONS=snapshot,tabs,click`。设置后没列出的工具会返回 `ACTION_NOT_ALLOWED`（fail-closed，写错名字等于禁用）；`chrome_setup`、`chrome_status`、`chrome_pair`、`chrome_doctor`、`chrome_report` 这几个诊断工具始终可用。不设置则全部可用。`chrome_status` 和 `chrome_doctor` 会显示实际允许的清单。
+
+增量快照需要显式开启。首次调用 `chrome_snapshot` 传 `baselineId: "new"`，保留完整元素和返回的 `baselineId`。只有手上仍有这些行时，才按原范围传回最新编号。收到 `elements` 就全量替换；收到 `delta` 先核对 `from`，把表格展开成对象数组，按顺序执行 `rows.splice(at, remove, ...insert)`，再核对行数 `count`。其他元数据以新回复为准。编号不匹配、缺行或丢失回复时重新传 `"new"`。每个标签页只保留一份基线，最长 60 秒；旧扩展、超限或页面不完整时可能只返回全量。增量只比较本次可见的行，不代表整页未变。续页用 `snapshotId`，不要同时传 `baselineId`。
+
+### 按需加载工具（可选）
+
+默认静态注册全部工具。支持按 Agent 查询工具清单的 DSH 原生工具宿主可设置 `DSH_CHROME_USE_TOOL_MODE=tiered`。首次提供 18 个常用工具和 `chrome_load_tools`。加载器的 `tools` 枚举列出其余可选短名。例如，传 `{"tools":["batch","fill_many","select"]}`，从**下一步**开始按原名调用。加载本身不操作浏览器，也不会绕过部署白名单或宿主限制。不同 Agent 互不影响，重新创建 Agent 后需要重新加载。
+
+加载额外工具需要一次调用。经常使用全部工具、宿主清单固定或不支持动态声明时，保留默认模式。缺少 `tools.include` 时自动使用静态注册；取消环境变量也能恢复静态模式。不需要升级扩展。
+
+### 填写后核对完整值
+
+`chrome_fill` 和逐项填写直接聚焦字段，不再先点击坐标。输入一次后只重复读取，清空也会检查。字段截断、格式转换或延迟过长都可能导致核对失败。请先检查页面，不要直接重放或继续提交。核对只代表读取时的值，不能保证网站稍后不会撤销修改。
+
+请先更新扩展。新宿主会拒绝把 `fill`、`fill_many` 或包含它们的批次交给不支持 `verified-fill-v1` 的旧扩展。独立批量模式仍使用原生设置器，遇到需要键盘输入的字段时会在写入前转为逐项填写。
+
+### 粘贴只发送一次
+
+新宿主要求扩展支持 `paste-once-v1`。旧扩展可能自动二次写入，因此宿主会在发送前拒绝粘贴和含粘贴的整批操作。请先更新扩展。
+
+剪贴板文本最多 65,536 个 UTF-16 代码单元，超过上限不输入。扩展在同一标签页短暂遮盖粘贴值和密码字段的原文回显，登记后旧分页和增量基线失效。保护期、容量和例外见[隐私说明](PRIVACY.md)。这不保护截图或任意脚本读取。
+
+`chrome_paste` 在主文档中直接聚焦、全选并检查目标，再发送一次粘贴快捷键。不会先点击坐标，也不会因回读不符再插入一次。输入框不接受程序聚焦、编辑器规范化空白或延迟更新时，可能无法确认结果。收到 `CLIPBOARD_PASTE_REJECTED` 或 `CLIPBOARD_PASTE_UNKNOWN` 后，请在浏览器中检查，不要重放粘贴或整批操作。
+
+焦点检查和按键不是原子操作。执行期间不要切换焦点或更换剪贴板内容。粘贴回复不附带页面差异，即使设置了 `observe: "diff"`。页面本身仍可能显示或提交内容，避免随后把敏感页面截图或读回对话。
+
+### 需要看布局时再截图
+
+读文字用 `chrome_content`，定位控件用 `chrome_snapshot` 或 `chrome_find`。需要检查颜色、布局或图形时，先给 `chrome_screenshot` 传 `{"tabId":7,"preview":true,"selector":"#chart"}`。可用主文档 `ref` 代替唯一选择器；两者都省略则截当前视口。预览不会滚动。目标不在屏幕内时，先确认是否需要滚动。预览要求支持该能力的扩展、可用的隔离环境和未捏合缩放的视口。
+
+预览是 PNG，长边最多 1280 像素，总计最多 72 万像素。`maxWidth` 可进一步限制输出像素宽度。`pageRect` 是截图当时的文档 CSS 坐标，`pixelWidth`、`pixelHeight` 是图片实际像素。不要把图片坐标直接用于点击。`partial` 为真表示只截了目标的一部分。遮挡检查只采样几个点，截图仍可能包含其他内容和敏感信息。默认只保存到本机；`inline:true` 还会把图片发给支持图片的模型。
+
+需要原始细节时省略 `preview` 和 `maxWidth`。整页、JPEG 和 `quality` 只走原有截图路径，原有元素截图可能滚动页面。预览失败不会自动改截整页或原图。
+
+### 续读长文和表格
+
+只需要一段时，给 `chrome_content` 传 `selector` 和 `maxChars`。要完整核对，第一次传 `{"tabId":7,"selector":"article","format":"text","contentId":"new","maxChars":20000}`。若 `truncated` 为真，下一次只传同一 `tabId`、返回的 `contentId`、`offset`（用上次的 `nextOffset`）和可选的 `maxChars`。按顺序拼接 `content`，不要加分隔符。检查编号一致、偏移连续，最后长度应等于 `chars`（UTF-16 单元）。普通读取若 `truncated` 为真但没有编号，须从头开启续读。
+
+提取单张表用 `{"tabId":7,"selector":"#orders","format":"table","contentId":"new"}`。拼完再解析 JSON。每行是单元格文本数组，保留空值和重复值，不展开跨行跨列的合并单元格。只读当前 DOM，不包含虚拟列表未加载的行。`json` 是分组提纲，Markdown 是近似排版，都不代表所有页面数据。
+
+首次提取最多 100 万 UTF-16 单元，扩展每个标签页只保留一份，合计最多 400 万。60 秒内续读同一份脱敏文本，不跟随后续 DOM 修改。导航、释放、记住新秘密或替换读取会使旧编号失效。遇到 `CONTENT_EXPIRED` 丢弃旧片段重读，`CONTENT_LIMIT` 则缩小范围，`CONTENT_BUSY` 等缓存释放。旧扩展只支持普通读取。页面内容不可信，脱敏不能识别所有敏感数据。
+
+### 在一个标签页内执行计划
+
+`chrome_batch` 默认按原顺序执行。传 `plan: true` 后，可以在执行时查找主文档内角色和名称完全匹配的唯一控件，并行验证结果。例如：
+
+```json
+{
+  "tabId": 7,
+  "plan": true,
+  "steps": [
+    { "action": "click", "when": { "selector": "#ready" }, "target": { "role": "button", "name": "保存" } },
+    { "action": "assert", "checks": [{ "text": "已保存" }, { "selector": "#receipt" }] }
+  ]
+}
+```
+
+`when` 不匹配时只跳过当前步骤，结果标记 `skipped: true`，后面的断言仍会执行。`checks` 同时检查 1–4 个条件，不等待页面变化；需要等待时先加 `wait`。条件只能选 `text`、`selector`、`urlContains` 之一。`target` 代替 `click`、`fill` 或 `select` 的 `args.ref`，不选第一个相似项。白名单须允许对应动作、条件用的 `assert` 和定位用的 `find`。
+
+最多 12 次逻辑操作，条件、定位、每条并行检查各算一次，底层安全复核不计。计划禁止 `predicate` 和 `stopOnNav: false`。旧扩展不支持计划时不会收到任何步骤。导航、对话框、部分填写或验证失败时检查停止位置和当前页面，**不要整批重试**。已发生的输入不会回滚。
+
+需要更严格的限制时，在同一次计划调用中传 `"budget": {"operations": 8, "timeoutMs": 5000, "outputBytes": 8192, "noProgress": 3}`。各项可单独指定：
+
+- 操作数（1–12）超限时整批不执行。时间（100–12000 毫秒）含扩展里的输入排队，不含宿主等待和取消后的清理。超时报 `PLAN_TIMEOUT`，输入可能已经发出。
+- 结果按 UTF-8 字节计算（512–1048576），预留 128 字节给状态字段。放不下时停止后续步骤，返回 `output-budget`、已处理步数和省略数量，不返回部分正文。错误和协议外层不计入。
+- 连续相同的断言、等待结果或相同条件跳过达到阈值（2–12）时，停止剩余步骤并返回 `no-progress`。不比较执行耗时，不推断重复按键的意图。不会跨调用累积。
+
+**跳转后继续：**先检查上一批的结果，确认下一次点击尚未执行。等新页面加载完成后，在新计划里只传这一次点击，不要传原计划或旧 `ref`。例如：
+
+```json
+{
+  "tabId": 7,
+  "plan": true,
+  "resume": {"origin": "https://example.org", "path": "/orders", "marker": "#order", "attribute": "data-order", "value": "42"},
+  "steps": [{"action": "click", "target": {"role": "button", "name": "查看详情"}}]
+}
+```
+
+来源和路径必须精确匹配，查询参数与片段不参与比较。业务编号取自唯一容器的 `data-*` 属性，不能只依赖网址。仅支持主文档内可见、中心无遮挡、纯文字的 `<button type="button">`。核验、查找、点击共计 3 次逻辑操作。隔离脚本在点击前同步复核，失败不改用鼠标。`verified` 表示目标通过核验并已调用 DOM 点击，不代表业务已成功；请单独验证结果。这不是跨请求去重，结果不确定时不要再次提交。
 
 默认端口的 `port.json` 只由默认（DSH）bridge 写。同时运行多个 Harness 时，每个都用 `DSH_CHROME_USE_PORT` 指定一个自己的端口，并一直用同一个值；这样三份配对互不干扰，也不会因为启动顺序变化而失效。
 
@@ -239,7 +319,19 @@ To pair a second Harness, paste its new `pairingCode` into the extension popup; 
 
 Port 18792 is reserved for the `scripts/fixture.mjs` test page; the fixed port never uses it and `DSH_CHROME_USE_PORT=18792` is rejected.
 
+`chrome_snapshot` and `chrome_find` can display longer lists as a JSON table. `columns` names the cells, `common` applies to every row, and `rows` preserves order and duplicates. A null cell means absent; the trailing `attributes` object appears only when needed. Copy the complete `ref` directly. Structured and persisted results are unchanged. Set `DSH_CHROME_USE_AX_RENDER=json` before starting the host for the original text format.
+
+Opt in with `baselineId: "new"` on `chrome_snapshot`. Pass the latest returned ID with the same scope only while you have its rows. Replace rows on `elements`; for `delta`, verify `from`, expand table rows to objects, apply each `rows.splice(at, remove, ...insert)` in order and verify `count`. Replace all metadata. Restart with `"new"` after a lost reply or mismatch. One baseline per tab lasts up to 60 seconds. Older workers, incomplete or oversized reads may only return full results. Changes cover the returned window, not the entire page. Use `snapshotId` alone for pagination.
+
+`chrome_batch` with `plan: true` runs on one document. `when` skips only its step on a miss. `target: {role, name}` replaces `args.ref` for click, fill or select and requires one exact main-frame match. For an assert step use `checks` instead of args to run 1–4 immediate checks in parallel, each with one of `text`, `selector`, `urlContains`. Use a separate wait for delayed changes. Each condition, lookup and parallel check counts toward the 12-operation limit. Allow implicit assert/find in restricted deployments. No predicates, navigation continuation or legacy downgrade. Inspect skipped steps, partial input and verification failures; never replay an uncertain batch. There is no rollback.
+
 Only the default (DSH) bridge writes the default port's `port.json`. When several harnesses run at once, give each one its own `DSH_CHROME_USE_PORT` and keep that value: the pairings then stay independent and cannot be invalidated by startup order.
+
+Prefer content and snapshots for text and controls. For layout checks, use `chrome_screenshot` with `preview:true` and optionally a visible main-document ref or unique selector. It captures a PNG without scrolling (up to 1280 pixels per edge and 720,000 pixels total). `pageRect` uses document CSS coordinates, not input coordinates. `partial` flags clipping; sampled visibility checks cannot exclude all overlays. Omit preview for full detail, full-page or JPEG capture. Only use `inline:true` if sending the image to the model is appropriate.
+
+For a frozen `chrome_content` read, pass `contentId: "new"` and optionally a selector. For a table, select one HTML table and set `format: "table"`. Continue with only `tabId`, returned `contentId`, `offset: nextOffset` and optional `maxChars`. Concatenate without separators before parsing JSON. Only loaded DOM rows are included; spans are not expanded. On expiry discard all chunks and restart. Limit: one million UTF-16 units per extraction, 60 seconds, one per tab. Older extensions support only ordinary reads.
+
+Optional native DSH hosts with per-Agent registry queries can set `DSH_CHROME_USE_TOOL_MODE=tiered`. Use `chrome_load_tools` with short names from its enum; the original tools become available on the next step subject to host restrictions. Loading costs a call and does not execute a browser action. Leave unset for static registration, especially on fixed-list hosts. Missing `tools.include` also falls back to static registration.
 
 To narrow the surface, set `DSH_CHROME_USE_ALLOWED_ACTIONS` to a comma-separated list of short tool names, for example `DSH_CHROME_USE_ALLOWED_ACTIONS=snapshot,tabs,click`. Tools outside the list fail with `ACTION_NOT_ALLOWED` (fail-closed: a typo disables the tool); the diagnostics `chrome_setup`, `chrome_status`, `chrome_pair`, `chrome_doctor` and `chrome_report` always stay available. Unset means every tool is available. `chrome_status` and `chrome_doctor` report the effective list.
 
