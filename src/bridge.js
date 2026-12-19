@@ -3,7 +3,7 @@ import { randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto
 import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
-import { PORT, MAX_MESSAGE, DEADLINE_MS, PARALLEL_TABS, HANDOFF_WAIT, MESSAGE_UNREAD_MAX, CAPABILITIES, READY_ACK, AX_DELTA, BATCH_PREFLIGHT, LOCAL_PLAN, PLAN_BUDGET } from '../extension/protocol.js';
+import { PORT, MAX_MESSAGE, DEADLINE_MS, PARALLEL_TABS, HANDOFF_WAIT, MESSAGE_UNREAD_MAX, CAPABILITIES, READY_ACK, AX_DELTA, BATCH_PREFLIGHT, LOCAL_PLAN, PLAN_BUDGET, VERIFIED_RESUME } from '../extension/protocol.js';
 import { classifyPairingCode, generatePairingCode, normalizePairingCode } from '../extension/pairing-code.js';
 import { portStateDir, preferencePath, readPreferredPort, writePreferredPort } from './port-selector.js';
 import { DEFAULT_HOST, normalizeServerHost } from '../extension/host.js';
@@ -508,6 +508,9 @@ export class Bridge {
       if (this.pending.size >= MAX_PENDING) throw new Error('BROWSER_BUSY: connection command limit reached; nothing was sent');
       if (action === 'batch' && args.plan && !peer.features?.includes(LOCAL_PLAN)) {
         throw new Error('ACTION_NOT_ALLOWED: extension does not support local plans; no steps sent');
+      }
+      if (action === 'batch' && args.resume && !peer.features?.includes(VERIFIED_RESUME)) {
+        throw new Error('ACTION_NOT_ALLOWED: extension does not support verified resume; no steps sent');
       }
       if (action === 'batch' && args.budget && !peer.features?.includes(PLAN_BUDGET)) {
         throw new Error('ACTION_NOT_ALLOWED: extension does not support plan budgets; no steps sent');

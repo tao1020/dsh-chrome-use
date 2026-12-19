@@ -654,6 +654,25 @@ try {
   const afterTrusted = await inspectBackground();
   check(await getActiveTab() === backgroundTab && afterTrusted.clicks.length === 2 && afterTrusted.clicks[1].trusted,
     'trusted input must activate the target and send exactly one trusted click');
+  // Cross a real document boundary. Reject lookalike destinations on the
+  // new document before allowing one fresh, business-scoped DOM action.
+  await action('navigate', { tabId: backgroundTab, url: `${fixture.origin}/second` });
+  await action('wait', { tabId: backgroundTab, text: '第二页', timeoutMs: 5000 });
+  await action('wait', { tabId: backgroundTab, predicate: `document.readyState === 'complete' && location.pathname === '/second'`, timeoutMs: 5000 });
+  const onDestination = async expression => (await action('evaluate', { tabId: backgroundTab, expression })).value;
+  await onDestination(`document.body.innerHTML = '<section id="record" data-order="42"><button type="button">Continue order</button></section>';
+    window.resumeClicks = 0; document.querySelector('button').onclick = () => ++window.resumeClicks; true`);
+  const resume = { origin: fixture.origin, path: '/second', marker: '#record', attribute: 'data-order', value: '42' };
+  const continueOrder = overrides => action('batch', { tabId: backgroundTab, plan: true, resume: { ...resume, ...overrides },
+    steps: [{ action: 'click', target: { role: 'button', name: 'Continue order' } }] });
+  await onDestination(`document.body.insertAdjacentHTML('beforeend', '<section data-order="42"></section>'); true`);
+  for (const bad of [{ origin: 'https://example.org' }, { path: '/wrong' }, { marker: '#missing' }, { marker: 'section' }, { value: '43' }]) {
+    let refused = false;
+    try { await continueOrder(bad); } catch (error) { refused = error.message.includes('RESUME_MISMATCH'); if (!refused) throw error; }
+    check(refused && await onDestination('window.resumeClicks') === 0, 'wrong destination received input');
+  }
+  const resumed = await continueOrder({});
+  check(resumed.completed && resumed.results[0].verified && await onDestination('window.resumeClicks') === 1, 'resume must dispatch exactly once');
   await action('release', { tabId: backgroundTab });
   await setForegroundMode(true);
 

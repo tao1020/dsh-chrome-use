@@ -109,6 +109,19 @@ DSH_CHROME_USE_PORT=18793 DSH_CHROME_USE_NAME=Codex dsh
 - 结果按 UTF-8 字节计算（512–1048576），预留 128 字节给状态字段。放不下时停止后续步骤，返回 `output-budget`、已处理步数和省略数量，不返回部分正文。错误和协议外层不计入。
 - 连续相同的断言、等待结果或相同条件跳过达到阈值（2–12）时，停止剩余步骤并返回 `no-progress`。不比较执行耗时，不推断重复按键的意图。不会跨调用累积。
 
+**跳转后继续：**先检查上一批的结果，确认下一次点击尚未执行。等新页面加载完成后，在新计划里只传这一次点击，不要传原计划或旧 `ref`。例如：
+
+```json
+{
+  "tabId": 7,
+  "plan": true,
+  "resume": {"origin": "https://example.org", "path": "/orders", "marker": "#order", "attribute": "data-order", "value": "42"},
+  "steps": [{"action": "click", "target": {"role": "button", "name": "查看详情"}}]
+}
+```
+
+来源和路径必须精确匹配，查询参数与片段不参与比较。业务编号取自唯一容器的 `data-*` 属性，不能只依赖网址。仅支持主文档内可见、中心无遮挡、纯文字的 `<button type="button">`。核验、查找、点击共计 3 次逻辑操作。隔离脚本在点击前同步复核，失败不改用鼠标。`verified` 表示目标通过核验并已调用 DOM 点击，不代表业务已成功；请单独验证结果。这不是跨请求去重，结果不确定时不要再次提交。
+
 默认端口的 `port.json` 只由默认（DSH）bridge 写。同时运行多个 Harness 时，每个都用 `DSH_CHROME_USE_PORT` 指定一个自己的端口，并一直用同一个值；这样三份配对互不干扰，也不会因为启动顺序变化而失效。
 
 多个 Harness 可以同时操作不同的标签页，同一个标签页仍只归一个 Harness。另一个 Harness 抢先占用时返回 `TAB_OWNED_BY_ANOTHER_HARNESS`，不会排队等待。原来的单 Harness 安装不需要改配置。

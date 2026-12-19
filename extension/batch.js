@@ -1,9 +1,10 @@
 import { failureFromError, INPUT_ACTIONS, needsInputLock } from './failures.js';
 import { planBudget } from './plan-budget.js';
+import { resumeClick } from './verified-resume.js';
 
 // Steps arrive prevalidated by the shared wire contract. Never carry a lock
 // across steps: a wait must not block input in other tabs.
-export async function runBatch(driver, { tabId, steps, stopOnNav = true, plan = false, budget }, signal, options) {
+export async function runBatch(driver, { tabId, steps, stopOnNav = true, plan = false, budget, resume }, signal, options) {
   const results = [];
   const limits = budget && planBudget(budget);
   const state = driver.attached.get(tabId);
@@ -74,6 +75,7 @@ export async function runBatch(driver, { tabId, steps, stopOnNav = true, plan = 
           if (state.dialog) return { dialog: state.dialog };
         }
         possibleInput ||= INPUT_ACTIONS.has(action) || Boolean(input.predicate);
+        if (resume) return resumeClick(driver, tabId, state, input.ref, resume, signal, check);
         // Click and ordered forms acquire their own lock lazily, potentially
         // after a queue delay. Recheck the lease and protections inside it.
         const stepOptions = plan ? { ...options, strictCheck: true } : options;

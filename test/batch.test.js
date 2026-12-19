@@ -8,6 +8,50 @@ const click = { action: 'click', target, when: { text: 'Ready' } };
 const group = { action: 'assert', checks: [{ selector: '#done' }, { text: 'Saved' }] };
 const plan = (steps, extra, allowed) => validateArgs('chrome_batch', { tabId: 7, plan: true, steps, ...extra }, allowed);
 
+test('verified resume requires a fresh exact button, business scope and all implicit permissions', () => {
+  const resume = { origin: 'https://example.org', path: '/orders', marker: '#order', attribute: 'data-id', value: '17' };
+  const step = { action: 'click', target };
+  const valid = plan([step], { resume });
+  assert.deepEqual(validateArgs('chrome_batch', valid), valid);
+  assert.throws(() => plan([step], { resume }, new Set(['click', 'find'])), /ACTION_NOT_ALLOWED/);
+  assert.throws(() => plan([step], { resume, budget: { operations: 2 } }), /exceeds/);
+  for (const steps of [[step, step], [{ action: 'click', args: { ref: 'old' } }], [click],
+    [{ ...step, args: { mode: 'trusted' } }], [{ action: 'key', args: { key: 'Tab' } }]]) {
+    assert.throws(() => plan(steps, { resume }), /INVALID_ARGUMENT/);
+  }
+  for (const bad of [{ origin: 'https://example.org.evil/' }, { origin: 'file://' }, { origin: 'https://me@example.org' },
+    { path: '//evil.org' }, { path: '/a/../b' }, { path: '/x?z' }, { attribute: 'value' }, { value: ' ' }]) {
+    assert.throws(() => plan([step], { resume: { ...resume, ...bad } }), /INVALID_ARGUMENT/);
+  }
+});
+
+for (const replace of [false, true]) {
+  test(`verified resume never retries after ${replace ? 'context replacement' : 'lost click response'}`, async () => {
+    const resume = { origin: 'https://example.org', path: '/orders', marker: '#order', attribute: 'data-id', value: '17' };
+    const state = { mainFrameId: 'main', domContext: 7, domWorld: { id: 7, uniqueId: 'old' },
+      refs: new Map([['new', { backendNodeId: 33, axFrame: 'main', name: 'Save' }]]) };
+    const calls = [];
+    const driver = { attached: new Map([[7, state]]), documentToken: async () => 'A', guard: async () => {},
+      async perform(action) { assert.equal(action, 'find'); return { matched: 1, elements: [{ ...target, ref: 'new' }] }; },
+      watchOpenedTab: (_, run) => run(), dispatchWithDialog: (_, run) => run(),
+      async command(tabId, method, args) {
+        calls.push(method);
+        if (method === 'DOM.resolveNode') {
+          if (replace) state.domWorld = { id: 7, uniqueId: 'replacement' };
+          return { object: { objectId: 'object' } };
+        }
+        if (method === 'Runtime.callFunctionOn') {
+          assert.equal(args.uniqueContextId, 'old');
+          throw new Error('BROWSER_DISCONNECTED: lost response');
+        }
+      } };
+    const input = plan([{ action: 'click', target }], { resume });
+    await assert.rejects(runBatch(driver, input, new AbortController().signal, {}), error =>
+      error.failure.code === (replace ? 'PAGE_CHANGED' : 'BROWSER_DISCONNECTED') && error.failure.retry === 'inspect' && error.failure.actionSent !== false);
+    assert.deepEqual(calls, ['DOM.resolveNode', ...(replace ? [] : ['Runtime.callFunctionOn']), 'Runtime.releaseObject']);
+  });
+}
+
 test('plan budget rejects overcommit before any steps including implicit operations', () => {
   assert.throws(() => plan([click], { budget: { operations: 2 } }), /exceeds 2/);
   assert.throws(() => plan([click], { budget: {}, plan: false }), /requires plan/);

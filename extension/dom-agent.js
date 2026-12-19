@@ -51,6 +51,16 @@ export function agentEvent(state, method, params) {
   }
 }
 
+export async function isolatedMainWorld(state, command, signal) {
+  const { mainFrameId, domEpoch } = state;
+  if (!mainFrameId || state.detached || state.domClosing) return null;
+  const cached = state.domWorld && state.domWorld.id === state.domContext;
+  const id = cached ? state.domContext : (await command('Page.createIsolatedWorld', { frameId: mainFrameId, worldName: WORLD }, signal)).executionContextId;
+  if (!Number.isInteger(id) || state.detached || state.domClosing || mainFrameId !== state.mainFrameId || domEpoch !== state.domEpoch) return null;
+  state.domContext = id;
+  return state.domWorld?.id === id ? { uniqueContextId: state.domWorld.uniqueId } : { contextId: id };
+}
+
 export async function observe(state, command, signal) {
   if (!state?.mainFrameId || state.detached || state.domClosing || state.domObserver) return null;
   const { mainFrameId, domEpoch } = state;
@@ -58,16 +68,14 @@ export async function observe(state, command, signal) {
   let observer;
   try {
     // Never cache a numeric ID alone: Chrome can reuse it across processes.
-    const cached = state.domWorld && state.domWorld.id === state.domContext;
-    const contextId = cached ? state.domContext : (await command('Page.createIsolatedWorld', { frameId: mainFrameId, worldName: WORLD }, signal)).executionContextId;
-    if (!valid() || !Number.isInteger(contextId) || state.domObserver) return null;
-    state.domContext = contextId;
+    const target = await isolatedMainWorld(state, command, signal);
+    if (!valid() || !target || state.domObserver) return null;
+    const contextId = state.domContext;
     if (!state.domBindingInstalled) {
       await command('Runtime.addBinding', { name: BINDING, executionContextName: WORLD }, signal);
       state.domBindingInstalled = true;
       if (!valid() || state.domObserver) return null;
     }
-    const target = state.domWorld?.id === contextId ? { uniqueContextId: state.domWorld.uniqueId } : { contextId };
     observer = { contextId, target, generation: 0, token: crypto.randomUUID() };
     state.domObserver = observer;
     const result = await command('Runtime.evaluate', {

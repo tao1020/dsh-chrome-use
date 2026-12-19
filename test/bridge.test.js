@@ -79,6 +79,8 @@ test('a plan-only worker cannot silently ignore a budget', async t => {
   const args = { tabId: 7, plan: true, steps: [{ action: 'key', args: { key: 'Tab' } }] };
   await bridge.call('batch', args, 'a');
   await assert.rejects(bridge.call('batch', { ...args, budget: { operations: 2 } }, 'a'), /plan budgets/);
+  await assert.rejects(bridge.call('batch', { ...args, resume: { origin: 'https://example.org', path: '/', marker: '#record', attribute: 'data-id', value: '42' },
+    steps: [{ action: 'click', target: { role: 'button', name: 'Continue' } }] }, 'a'), /verified resume/);
   assert.deepEqual(sent.map(item => item.action), ['claim', 'batch']);
 });
 
