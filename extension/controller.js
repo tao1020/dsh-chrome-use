@@ -1215,16 +1215,20 @@ export class BrowserController {
       let best = null, area = Infinity;
       const root = document.body;
       if (!root) return null;
-      for (const el of root.querySelectorAll('*')) {
-        if (!(el.innerText || '').includes(text)) continue;
-        const r = el.getBoundingClientRect();
-        if (r.width < 1 || r.height < 1 || r.width * r.height >= area) continue;
-        best = el;
-        area = r.width * r.height;
+      const roots = [root];
+      for (let i = 0; i < roots.length; i++) {
+        for (const el of roots[i].querySelectorAll('*')) {
+          if (el.shadowRoot) roots.push(el.shadowRoot);
+          if (!(el.innerText || '').includes(text)) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width < 1 || r.height < 1 || r.width * r.height >= area) continue;
+          best = el;
+          area = r.width * r.height;
+        }
       }
       return best;
     })(${JSON.stringify(args.toText)})`;
-    const dstExpr = args.toRef ? `document.querySelector(${JSON.stringify(dstSelector)})` : textFinder;
+    const dstExpr = args.toRef ? `queryDeep(document, ${JSON.stringify(dstSelector)})` : textFinder;
     const objectIds = [];
     try {
       const fromObject = await this.element(tabId, args.fromRef, signal);
@@ -1252,7 +1256,8 @@ export class BrowserController {
         });
       }
       const planExpression = `(() => {
-        const src = document.querySelector(${JSON.stringify(srcSelector)});
+        ${DEEP_SELECTOR_HELPER}
+        const src = queryDeep(document, ${JSON.stringify(srcSelector)});
         if (!src) return { error: 'DRAG_SOURCE_GONE: take a fresh snapshot' };
         const dst = ${dstExpr};
         if (${hasDst} && !dst) return { error: 'DRAG_TARGET_NOT_FOUND: scroll the target into view and retry' };
@@ -1273,9 +1278,10 @@ export class BrowserController {
       if (!plan.aIn || !plan.bIn) throw new Error('DRAG_OUT_OF_VIEW: scroll so both endpoints are visible, then take a fresh snapshot');
       if (plan.native) {
         const nativeExpression = `(() => {
-          const node = document.querySelector(${JSON.stringify(srcSelector)});
+          ${DEEP_SELECTOR_HELPER}
+          const node = queryDeep(document, ${JSON.stringify(srcSelector)});
           const src = (node && node.closest('[draggable="true"]')) || node;
-          const dst = document.querySelector(${JSON.stringify(dstSelector)});
+          const dst = queryDeep(document, ${JSON.stringify(dstSelector)});
           if (!src) return { error: 'DRAG_SOURCE_GONE' };
           const target = dst || document.elementFromPoint(${plan.b.x}, ${plan.b.y});
           if (!target) return { error: 'DRAG_TARGET_NOT_FOUND' };
@@ -1311,7 +1317,7 @@ export class BrowserController {
     } finally {
       for (const objectId of objectIds) await this.command(tabId, 'Runtime.releaseObject', { objectId }, AbortSignal.timeout(1000)).catch(() => {});
       await this.command(tabId, 'Runtime.evaluate', {
-        expression: `document.querySelectorAll('[data-dsh-drag-src="${marker}"],[data-dsh-drag-dst="${marker}"]').forEach(el => { el.removeAttribute('data-dsh-drag-src'); el.removeAttribute('data-dsh-drag-dst'); })`,
+        expression: `(() => { ${DEEP_SELECTOR_HELPER} queryDeepAll(document, '[data-dsh-drag-src="${marker}"],[data-dsh-drag-dst="${marker}"]').forEach(el => { el.removeAttribute('data-dsh-drag-src'); el.removeAttribute('data-dsh-drag-dst'); }); })()`,
         returnByValue: true,
       }, AbortSignal.timeout(1000)).catch(() => {});
     }

@@ -457,6 +457,47 @@ test('drag with toText pins the target so a page rewrite cannot break the drop',
   assert.doesNotMatch(dropExpression, /innerText/);
 });
 
+test('drag resolves refs and markers inside open shadow roots', async () => {
+  const plan = { a: { x: 1, y: 2 }, b: { x: 3, y: 4 }, native: true, aIn: true, bIn: true };
+  const expressions = [];
+  const { controller } = fixture({
+    'Runtime.evaluate': params => {
+      expressions.push(params.expression);
+      if (params.expression.includes('aIn')) return { result: { value: plan } };
+      if (params.expression.includes('DragEvent')) return { result: { value: { accepted: true } } };
+      return { result: { value: true } };
+    },
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  await controller.execute('drag', { tabId: 7, fromRef: snapshot.elements[0].ref, toRef: snapshot.elements[1].ref });
+  const planExpression = expressions.find(text => text.includes('aIn'));
+  assert.match(planExpression, /queryDeep\(document, "\[data-dsh-drag-src=/);
+  assert.match(planExpression, /queryDeep\(document, "\[data-dsh-drag-dst=/);
+  const dropExpression = expressions.find(text => text.includes('DragEvent'));
+  assert.match(dropExpression, /queryDeep\(document, "\[data-dsh-drag-src=/);
+  assert.match(dropExpression, /queryDeep\(document, "\[data-dsh-drag-dst=/);
+  const cleanupExpression = expressions.find(text => text.includes('removeAttribute'));
+  assert.match(cleanupExpression, /queryDeepAll\(document, /);
+});
+
+test('drag toText also searches open shadow roots for the drop target', async () => {
+  const plan = { a: { x: 1, y: 2 }, b: { x: 3, y: 4 }, native: false, aIn: true, bIn: true };
+  const expressions = [];
+  const { controller } = fixture({
+    'Runtime.evaluate': params => {
+      expressions.push(params.expression);
+      if (params.expression.includes('aIn')) return { result: { value: plan } };
+      return { result: { value: true } };
+    },
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  await controller.execute('drag', { tabId: 7, fromRef: snapshot.elements[0].ref, toText: 'Drop here' });
+  const planExpression = expressions.find(text => text.includes('aIn'));
+  assert.match(planExpression, /shadowRoot/);
+});
+
 test('networkIdle forgets requests that belong to the previous document', async () => {
   const { controller, listeners } = fixture();
   await controller.execute('claim', { tabId: 7 });
