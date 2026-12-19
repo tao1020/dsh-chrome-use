@@ -78,6 +78,8 @@ DSH_CHROME_USE_PORT=18793 DSH_CHROME_USE_NAME=Codex dsh
 
 端口 18792 留给 `scripts/fixture.mjs` 测试页，固定端口不会选它，`DSH_CHROME_USE_PORT=18792` 会被拒绝。
 
+`chrome_snapshot` 和 `chrome_find` 默认把较长的元素列表显示成 JSON 表格。`columns` 是列名，`common` 是每行共有的字段，`rows` 按页面顺序保留所有行。`null` 表示该行缺少这一列，末尾的 `attributes` 对象只在有额外属性时出现。操作时直接复制完整的 `ref`。工具返回和保存的结构化数据不变。如果脚本依赖原来的展示格式，启动宿主前设置 `DSH_CHROME_USE_AX_RENDER=json`。
+
 需要收窄权限时，用 `DSH_CHROME_USE_ALLOWED_ACTIONS` 限定这个部署能用的工具，逗号分隔短名，例如 `DSH_CHROME_USE_ALLOWED_ACTIONS=snapshot,tabs,click`。设置后没列出的工具会返回 `ACTION_NOT_ALLOWED`（fail-closed，写错名字等于禁用）；`chrome_setup`、`chrome_status`、`chrome_pair`、`chrome_doctor`、`chrome_report` 这几个诊断工具始终可用。不设置则全部可用。`chrome_status` 和 `chrome_doctor` 会显示实际允许的清单。
 
 默认端口的 `port.json` 只由默认（DSH）bridge 写。同时运行多个 Harness 时，每个都用 `DSH_CHROME_USE_PORT` 指定一个自己的端口，并一直用同一个值；这样三份配对互不干扰，也不会因为启动顺序变化而失效。
@@ -238,6 +240,8 @@ When the desktop app is started from the GUI it may not see shell environment va
 To pair a second Harness, paste its new `pairingCode` into the extension popup; the code already carries the actual port. The extension stores a separate token for each port, up to 10 of them; a Harness keeps its port, so the token keeps working and only an explicit port change or a new pairing needs a fresh code. The old numeric compatibility code still only works on port 18791.
 
 Port 18792 is reserved for the `scripts/fixture.mjs` test page; the fixed port never uses it and `DSH_CHROME_USE_PORT=18792` is rejected.
+
+`chrome_snapshot` and `chrome_find` can display longer lists as a JSON table. `columns` names the cells, `common` applies to every row, and `rows` preserves order and duplicates. A null cell means absent; the trailing `attributes` object appears only when needed. Copy the complete `ref` directly. Structured and persisted results are unchanged. Set `DSH_CHROME_USE_AX_RENDER=json` before starting the host for the original text format.
 
 Only the default (DSH) bridge writes the default port's `port.json`. When several harnesses run at once, give each one its own `DSH_CHROME_USE_PORT` and keep that value: the pairings then stay independent and cannot be invalidated by startup order.
 
