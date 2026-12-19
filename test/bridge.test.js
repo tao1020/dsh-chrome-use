@@ -130,6 +130,60 @@ test('encoded and legacy forms share the five-attempt budget', async t => {
   assert.match(correct.response.error, /AUTH_FAILED/);
 });
 
+test('negotiated ready acknowledgement gates status and commands on this socket only', async t => {
+  const bridge = await fixture(t);
+  const flags = ['ready-ack', PARALLEL_TABS, 'future-feature'];
+  const { ws, response } = await socket(bridge, { type: 'pair', code: bridge.pair().code, features: flags });
+  assert.equal(bridge.status().connected, false);
+  assert.deepEqual(response.features.sort(), [PARALLEL_TABS, 'ready-ack'].sort());
+  let commands = 0;
+  respond(ws, () => { commands++; return { tabs: [] }; });
+  await assert.rejects(bridge.call('tabs', {}, 'chat'), /BROWSER_NOT_CONNECTED/);
+  assert.equal(bridge.pending.size, 0);
+  const old = bridge.peer;
+  ws.send(JSON.stringify({ type: 'ready-ack' }));
+  await until(() => bridge.status().connected);
+  assert.deepEqual(await bridge.call('tabs', {}, 'chat'), { tabs: [] });
+  assert.equal(commands, 1);
+  ws.close();
+  await until(() => !bridge.peer);
+  const next = await socket(bridge, { type: 'auth', token: response.token, features: flags });
+  old.emit('message', Buffer.from(JSON.stringify({ type: 'ready-ack' })), false);
+  assert.equal(bridge.status().connected, false);
+  next.ws.send(JSON.stringify({ type: 'ready-ack' }));
+  await until(() => bridge.status().connected);
+  bridge.claims.set(9, 'new-owner');
+  old.emit('message', Buffer.from(JSON.stringify({ type: 'detached', tabId: 9 })), false);
+  assert.equal(bridge.claims.get(9), 'new-owner');
+});
+
+test('negotiated ready timeout releases the peer reservation without dispatch', async t => {
+  const bridge = await fixture(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { ws, response } = await socket(bridge, { type: 'pair', code: bridge.pair().code, features: ['ready-ack'] });
+  const closed = once(ws, 'close', { signal: AbortSignal.timeout(2000) });
+  t.mock.timers.tick(5000);
+  t.mock.timers.reset();
+  assert.equal((await closed)[0], 1008);
+  await until(() => !bridge.peer);
+  assert.equal(bridge.pending.size, 0);
+  const next = await socket(bridge, { type: 'auth', token: response.token });
+  assert.equal(next.response.type, 'ready');
+  assert.equal(bridge.status().connected, true);
+});
+
+test('a non-ack message cannot complete the negotiated handshake; old peers need no ack', async t => {
+  const bridge = await fixture(t);
+  const { ws, response } = await socket(bridge, { type: 'pair', code: bridge.pair().code, features: ['ready-ack'] });
+  const error = once(ws, 'message', { signal: AbortSignal.timeout(1500) });
+  ws.send(JSON.stringify({ type: 'result', id: 'early', result: {} }));
+  assert.match(JSON.parse((await error)[0]).error, /READY_ACK_REQUIRED/);
+  await until(() => !bridge.peer);
+  const legacy = await socket(bridge, { type: 'auth', token: response.token, features: [PARALLEL_TABS] });
+  assert.equal(legacy.response.features, undefined);
+  assert.equal(bridge.status().connected, true);
+});
+
 test('the configured harness name travels in the ready message and is cleaned', async t => {
   const bridge = await fixture(t, { name: ' Codex\u001b ' });
   const { ws, response } = await pair(bridge);

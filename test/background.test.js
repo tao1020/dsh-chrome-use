@@ -272,6 +272,24 @@ test('a saved pair waits for Connect, then reconnects without a code and restore
   assert.equal((await message('status')).connected, true);
 });
 
+test('an unchanged reconnect skips storage mutations but a renamed peer persists', async t => {
+  const { api, message, setReadyName, stored, socketFor } = await fixture(t, {
+    connections: [{ port: 18791, token: 'a'.repeat(64), host: '127.0.0.1' }], enabled: true,
+  });
+  socketFor(18791).close();
+  const { set, remove } = api.storage.local;
+  const writes = [];
+  api.storage.local.set = async values => { writes.push(Object.keys(values)); await set(values); };
+  api.storage.local.remove = async key => { writes.push([key]); await remove(key); };
+  assert.equal((await message('connect', { port: 18791 })).connected, true);
+  assert.deepEqual(writes, []);
+  socketFor(18791).close();
+  setReadyName(18791, 'Renamed');
+  assert.equal((await message('connect', { port: 18791 })).connected, true);
+  assert.deepEqual(writes, [['connections', 'enabled']]);
+  assert.equal(stored.connections[0].name, 'Renamed');
+});
+
 test('a bridge name is saved and shown in status, and survives a reconnect without one', async t => {
   const { message, setReadyName, stored, socketFor, settled } = await fixture(t, {
     connections: [{ port: 18791, token: 'a'.repeat(64) }],
@@ -673,6 +691,97 @@ test('a stale socket cannot delete or command a newer connection on the same por
   old.onmessage?.({ data: JSON.stringify({ type: 'command', id: 'stale', action: 'tabs', args: {}, deadline: Date.now() + 5000 }) });
   assert.equal((await message('status')).connected, true);
   assert.equal(socketFor(18791).sent.some(item => item.id === 'stale'), false);
+});
+
+async function pendingHandshake(t) {
+  const f = await fixture(t, { enabled: false });
+  f.holdReady(18793);
+  const connecting = f.message('connect', { port: 18793, code: '12345678' });
+  await until(() => f.socketFor(18793)?.pendingReady);
+  const socket = f.socketFor(18793);
+  const receive = message => socket.onmessage({ data: JSON.stringify(message) });
+  const ready = features => receive({ type: 'ready', protocol: 1, token: 'a'.repeat(64), features });
+  return { ...f, socket, receive, ready, connecting };
+}
+
+test('failed initial cursor write cannot leave a saved connection or send ready-ack', async t => {
+  const { api, socket, ready, connecting, stored, message, setAutoReady, releaseReady } = await pendingHandshake(t);
+  stored.agentSeq = 14;
+  const set = api.storage.local.set;
+  api.storage.local.set = async patch => {
+    if (patch.agentCursors) throw new Error('storage unavailable');
+    await set(patch);
+  };
+  await ready(['ready-ack']);
+  assert.equal((await connecting).ok, false);
+  assert.ok(!stored.connections?.length);
+  assert.ok(!socket.sent.some(item => item.type === 'ready-ack'));
+  api.storage.local.set = set;
+  setAutoReady(true);
+  releaseReady(18793);
+  assert.equal((await message('connect', { port: 18793 })).ok, false);
+  stored.agentSeq = 18;
+  assert.equal((await message('connect', { port: 18793, code: '12345678' })).ok, true);
+  assert.equal(stored.agentCursors['18793'], 18);
+});
+
+test('negotiated ready acknowledgement follows persistence', async t => {
+  const { socket, ready, connecting, stored } = await pendingHandshake(t);
+  const ack = () => socket.sent.filter(item => item.type === 'ready-ack');
+  const pending = ready(['ready-ack']);
+  assert.equal(ack().length, 0);
+  await pending;
+  assert.equal((await connecting).ok, true);
+  assert.equal(stored.connections[0].port, 18793);
+  assert.deepEqual(ack(), [{ type: 'ready-ack' }]);
+});
+
+test('legacy early commands run once after ready, excluding cancellation and expiry', async t => {
+  const { socket, ready, connecting, receive, commandOn, api, settled } = await pendingHandshake(t);
+  const attached = [];
+  api.debugger.attach = async target => { attached.push(target.tabId); };
+  const pending = ready();
+  const first = commandOn(18793, 'first', 'claim', { tabId: 7 });
+  const cancel = commandOn(18793, 'cancel', 'claim', { tabId: 8 });
+  const expired = receive({ type: 'command', id: 'expired', action: 'claim', args: { tabId: 9 }, deadline: Date.now() - 1 });
+  const cancellation = receive({ type: 'cancel', id: 'cancel' });
+  assert.deepEqual(attached, []);
+  await Promise.all([pending, first, cancel, expired, cancellation]);
+  await settled();
+  assert.equal((await connecting).ok, true);
+  assert.deepEqual(attached, [7]);
+  assert.equal(resultOf(socket, 'first').result.tabId, 7);
+  assert.match(resultOf(socket, 'cancel').error, /CANCELED/);
+  assert.match(resultOf(socket, 'expired').error, /TIMEOUT/);
+  assert.ok(!socket.sent.some(item => item.type === 'ready-ack'));
+});
+
+for (const scenario of ['duplicate id', 'overflow', 'command before negotiated ack']) {
+  test(`early ${scenario} fails closed without executing a queued command`, async t => {
+    const { socket, ready, connecting, commandOn, api } = await pendingHandshake(t);
+    let attached = 0;
+    api.debugger.attach = async () => { attached++; };
+    const pending = ready(scenario === 'command before negotiated ack' ? ['ready-ack'] : undefined);
+    const count = scenario === 'overflow' ? 33 : scenario === 'duplicate id' ? 2 : 1;
+    const commands = Array.from({ length: count }, (_, i) =>
+      commandOn(18793, scenario === 'duplicate id' ? 'same' : String(i), 'claim', { tabId: i + 1 }));
+    await Promise.all([pending, ...commands]);
+    assert.equal((await connecting).ok, false);
+    assert.equal(socket.readyState, 3);
+    assert.equal(attached, 0);
+  });
+}
+
+test('closing during ready discards early commands without touching the tab', async t => {
+  const { socket, ready, connecting, commandOn, api } = await pendingHandshake(t);
+  let queries = 0;
+  api.tabs.query = async () => { queries++; return []; };
+  const pending = ready();
+  const command = commandOn(18793, 'first', 'tabs');
+  socket.close();
+  await Promise.all([pending, command]);
+  assert.equal((await connecting).ok, false);
+  assert.equal(queries, 0);
 });
 
 test('a late ready after disconnect does not persist a new connection', async t => {

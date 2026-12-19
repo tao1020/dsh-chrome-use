@@ -1,7 +1,7 @@
 import { BrowserController } from './controller.js';
 import { createIdleTabs, IDLE_ALARM, IDLE_CHECK_MINUTES, IDLE_CLOSE_SECONDS, MAX_IDLE_CLOSE_SECONDS, IDLE_SETTING, IDLE_TIMEOUT_SETTING } from './idle-tabs.js';
 import { TabLeases } from './leases.js';
-import { PORT, MAX_MESSAGE, CAPABILITIES, MESSAGE_UNREAD_MAX, validateArgs } from './protocol.js';
+import { PORT, MAX_MESSAGE, CAPABILITIES, MESSAGE_UNREAD_MAX, READY_ACK, validateArgs } from './protocol.js';
 import { classifyPairingCode } from './pairing-code.js';
 import { DEFAULT_HOST, bridgeUrl, normalizeServerHost } from './host.js';
 import { classifyFailure, needsInputLock } from './failures.js';
@@ -221,9 +221,9 @@ async function migrateLegacy() {
   await mutateStorage(async () => {
     const stored = await readStored();
     const connections = validConnections(stored.connections);
-    if (!connections.length && isToken(stored.token)) connections.push({ port: PORT, token: stored.token });
-    if (connections.length) await chrome.storage.local.set({ connections });
-    await chrome.storage.local.remove('token');
+    if (!connections.length && isToken(stored.token)) connections.push({ port: PORT, token: stored.token, host: DEFAULT_HOST });
+    if (connections.length && JSON.stringify(connections) !== JSON.stringify(stored.connections)) await chrome.storage.local.set({ connections });
+    if (stored.token !== undefined) await chrome.storage.local.remove('token');
   });
 }
 migration = migrateLegacy().catch(error => { lastError = String(error.message); });
@@ -270,12 +270,25 @@ async function saveToken(client, port, token, name, host = DEFAULT_HOST) {
     client.persist.wasSaved = Boolean(existing) && existing.host === host;
     if (!isCurrent(client)) return false;
     const keptName = cleanName(name) ?? existing?.name;
+    // Re-authentication is the common path after a worker restart. Check the
+    // latest state inside the storage queue instead of rewriting every port.
+    if (client.persist.wasSaved && stored.enabled === true && stored.token === undefined
+      && existing.token === token && existing.name === keptName) return true;
     const next = connections.filter(item => item.port !== port)
       .concat({ port, token, host, ...(keptName ? { name: keptName } : {}) })
       .sort((a, b) => a.port - b.port);
-    await chrome.storage.local.set({ connections: next, enabled: true });
-    await chrome.storage.local.remove('token');
+    const patch = { connections: next, enabled: true };
+    if (!client.persist.wasSaved) {
+      // Publish the pairing and its initial cursor in one write. Otherwise
+      // a restart between writes would expose history to a new connection.
+      const inbox = await chrome.storage.local.get(MESSAGE_STORAGE_KEYS);
+      if (!isCurrent(client) || client.socket.readyState !== WebSocket.OPEN) return false;
+      patch.agentCursors = validMessageCursors(inbox.agentCursors);
+      patch.agentCursors[String(port)] = messageSeq(inbox, pruneMessages(validMessages(inbox.agentMessages), Date.now()));
+    }
+    await chrome.storage.local.set(patch);
     client.persist.wrote = true;
+    if (stored.token !== undefined) await chrome.storage.local.remove('token');
     return true;
   });
 }
@@ -569,6 +582,12 @@ async function startClient(client, { code, restoreEpoch, host: requestedHost } =
       };
       timer = setTimeout(() => fail(new Error(`Connection to ${host}:${port} timed out. Check that a Harness bridge is listening there.`)), 6000);
       client.abortStart = () => fail(new Error(`COMMAND_CANCELED: connection to port ${port} was canceled`));
+      // Old hosts can dispatch immediately after ready. Hold only that socket's
+      // in-flight arrivals, never requeue commands after disconnect or timeout.
+      let initializing = false;
+      let acknowledge = false;
+      const early = new Map();
+      let earlySize = 0;
       socket.onopen = () => {
         if (!isCurrent(client, socket)) return;
         socket.send(JSON.stringify({ ...(code ? { type: 'pair', code } : { type: 'auth', token: saved.token }), version: chrome.runtime.getManifest().version, features: CAPABILITIES }));
@@ -579,16 +598,17 @@ async function startClient(client, { code, restoreEpoch, host: requestedHost } =
           if (typeof event.data !== 'string' || event.data.length > MAX_MESSAGE) throw new Error('Invalid bridge message');
           const message = JSON.parse(event.data);
           if (message.type === 'ready') {
+            if (initializing || done) throw new Error('Unexpected duplicate ready');
             if (message.protocol !== 1 || !isToken(message.token)) throw new Error('Unsupported bridge protocol');
+            initializing = true;
+            acknowledge = Array.isArray(message.features) && message.features.includes(READY_ACK);
             const name = cleanName(message.name);
             const persisted = await saveToken(client, port, message.token, name, host);
-            if (!persisted || !isCurrent(client, socket)) {
+            if (!persisted || done || !isCurrent(client, socket) || socket.readyState !== WebSocket.OPEN) {
               fail(new Error(`COMMAND_CANCELED: connection to port ${port} was canceled`));
               return;
             }
-            // A first pairing starts at the current message head; a reconnect
-            // keeps its saved cursor so messages that arrived offline are read.
-            if (client.persist.wasSaved === false) await initMessageCursor(client, port);
+            if (acknowledge) socket.send(JSON.stringify({ type: READY_ACK }));
             client.connected = true;
             client.persist.committed = true;
             client.version = chrome.runtime.getManifest().version;
@@ -603,9 +623,26 @@ async function startClient(client, { code, restoreEpoch, host: requestedHost } =
             client.lastError = String(message.error).slice(0, 2000);
             lastError = client.lastError;
             fail(new Error(client.lastError));
-          } else if (message.type === 'command' && client.connected) {
+          } else if (message.type === 'command') {
+            if (!client.connected) {
+              if (!initializing || done || acknowledge) throw new Error('Unexpected command before ready');
+              if (early.has(message.id)) throw new Error('DUPLICATE_COMMAND_ID');
+              if (early.size >= 32 || earlySize + event.data.length > MAX_MESSAGE) throw new Error('Too many commands before ready');
+              earlySize += event.data.length;
+              early.set(message.id, false);
+              try { await client.ready; } catch { return; } // Failed connection; nothing was dispatched.
+              const canceled = early.get(message.id);
+              early.delete(message.id);
+              if (!isCurrent(client, socket) || !client.connected || socket.readyState !== WebSocket.OPEN) return;
+              if (canceled || message.deadline <= Date.now()) {
+                const code = canceled ? 'COMMAND_CANCELED' : 'BROWSER_TIMEOUT';
+                sendResult(client, message, failResult(message.action, message, `${code}: command not dispatched during connection setup`));
+                return;
+              }
+            }
             await handleCommand(client, message);
           } else if (message.type === 'cancel') {
+            if (early.has(message.id)) early.set(message.id, true);
             if (typeof message.id === 'string') client.tasks.get(message.id)?.cancellation.abort();
           }
         } catch (error) {
@@ -756,19 +793,6 @@ async function readAgentMessages(client, message, args) {
     return { messages: page, cursor: nextCursor, unread: unreadAfter };
   });
   sendResult(client, message, { result: outcome });
-}
-
-async function initMessageCursor(client, port) {
-  await mutateStorage(async () => {
-    if (!isCurrent(client)) return;
-    const stored = await chrome.storage.local.get(MESSAGE_STORAGE_KEYS);
-    const messages = pruneMessages(validMessages(stored.agentMessages), Date.now());
-    const cursors = validMessageCursors(stored.agentCursors);
-    // A fresh pairing starts at the current head instead of replaying history;
-    // a reconnect keeps its saved cursor so offline messages still arrive.
-    cursors[String(port)] = messageSeq(stored, messages);
-    await chrome.storage.local.set({ agentCursors: cursors });
-  });
 }
 
 async function settleFailedLease(client, tabId, action, canceled = false) {

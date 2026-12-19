@@ -3,7 +3,7 @@ import { randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto
 import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
-import { PORT, MAX_MESSAGE, DEADLINE_MS, PARALLEL_TABS, HANDOFF_WAIT, MESSAGE_UNREAD_MAX, CAPABILITIES } from '../extension/protocol.js';
+import { PORT, MAX_MESSAGE, DEADLINE_MS, PARALLEL_TABS, HANDOFF_WAIT, MESSAGE_UNREAD_MAX, CAPABILITIES, READY_ACK } from '../extension/protocol.js';
 import { classifyPairingCode, generatePairingCode, normalizePairingCode } from '../extension/pairing-code.js';
 import { portStateDir, preferencePath, readPreferredPort, writePreferredPort } from './port-selector.js';
 import { DEFAULT_HOST, normalizeServerHost } from '../extension/host.js';
@@ -191,7 +191,7 @@ export class Bridge {
 
   status() {
     return {
-      connected: this.peer?.readyState === WebSocket.OPEN,
+      connected: this.peer?.authenticated === true && this.peer.readyState === WebSocket.OPEN,
       port: this.port,
       bindHost: this.bindHost,
       extensionVersion: this.peer?.extensionVersion ?? null,
@@ -240,10 +240,18 @@ export class Bridge {
       }
     });
     client.on('message', async (bytes, binary) => {
+      if (this.closed || client.readyState !== WebSocket.OPEN || (client.authenticating && this.peer !== client)) return;
       try {
         if (binary) throw new Error('INVALID_MESSAGE');
         const message = JSON.parse(bytes.toString());
         if (!message || typeof message !== 'object' || Array.isArray(message)) throw new Error('INVALID_MESSAGE');
+        if (client.awaitingReady) {
+          if (message.type !== READY_ACK) throw new Error('READY_ACK_REQUIRED');
+          client.awaitingReady = false;
+          client.authenticated = true;
+          clearTimeout(timer);
+          return;
+        }
         if (!client.authenticated) {
           if (client.authenticating) throw new Error('AUTH_IN_PROGRESS');
           client.authenticating = true;
@@ -285,13 +293,16 @@ export class Bridge {
           }
           if (client.readyState !== WebSocket.OPEN || this.closed) throw new Error('BROWSER_DISCONNECTED');
           this.identity = identity;
-          client.authenticated = true;
           client.extensionVersion = typeof message.version === 'string' && /^\d+(\.\d+){0,3}$/.test(message.version) ? message.version : null;
           client.features = Array.isArray(message.features) ? message.features.filter(feature => typeof feature === 'string' && feature.length <= 60).slice(0, 40) : [];
           client.parallel = client.features.includes(PARALLEL_TABS);
           this.lastError = undefined;
-          clearTimeout(timer);
-          client.send(JSON.stringify({ type: 'ready', token: identity.token, protocol: 1, ...(this.name ? { name: this.name } : {}) }));
+          client.awaitingReady = client.features.includes(READY_ACK);
+          client.authenticated = !client.awaitingReady;
+          if (client.authenticated) clearTimeout(timer);
+          const ready = { type: 'ready', token: identity.token, protocol: 1, ...(this.name ? { name: this.name } : {}) };
+          if (client.awaitingReady) ready.features = CAPABILITIES.filter(feature => client.features.includes(feature));
+          client.send(JSON.stringify(ready));
           return;
         }
         if (message.type === 'inbox') {
@@ -546,7 +557,7 @@ export class Bridge {
       return result;
     } catch (error) {
       // The extension lost its debugger session; free the claim so the next chat can attach.
-      if (action === 'release' && /^TAB_NOT_ATTACHED/.test(error.message)) this.releaseClaim(args.tabId, owner);
+      if (this.peer === peer && action === 'release' && /^TAB_NOT_ATTACHED/.test(error.message)) this.releaseClaim(args.tabId, owner);
       throw error;
     } finally {
       clearTimeout(timer);
@@ -555,13 +566,13 @@ export class Bridge {
       if (id && !cleaningUp) this.pending.delete(id);
       if (!cleaningUp && tabId !== undefined && this.busyTabs.get(tabId) === id) this.busyTabs.delete(tabId);
       // Failed claims release their reservation, but canceled work retains its busy lock.
-      if (action === 'claim' && reserved && !acquired) this.releaseClaim(tabId, owner);
-      if (closing) {
+      if (this.peer === peer && action === 'claim' && reserved && !acquired) this.releaseClaim(tabId, owner);
+      if (this.peer === peer && closing) {
         this.closingTabs.delete(tabId);
         this.claims.delete(tabId);
         this.rejectWaiters(tabId, new Error('TAB_CLOSED: the tab was closed; claim another tab'));
       }
-      if (tabId !== undefined) this.wake(tabId);
+      if (this.peer === peer && tabId !== undefined) this.wake(tabId);
     }
   }
 
