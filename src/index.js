@@ -1,4 +1,5 @@
 import { registerSettings } from './settings.js';
+import { registerCatalog } from './tool-catalog.js';
 import { renderAx } from '../extension/ax-render.js';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, sep } from 'node:path';
@@ -176,8 +177,7 @@ export async function apply(ctx) {
   // Register the bundled usage guide as a runtime skill. Compositions without
   // the skill service still get the tools, so this stays optional.
   ctx.inject(['skills'], (scope) => registerChromeUseSkill(scope));
-  for (const definition of TOOLS) {
-    ctx.tools.register({
+  const definitions = TOOLS.map(definition => ({
       ...definition,
       parameters: harnessParameters(definition.parameters),
       output: {
@@ -265,6 +265,7 @@ export async function apply(ctx) {
         const [image] = await attachments.saveImages([{ data: bytes, mediaType: mimeType, name: `screenshot.${extension}` }]);
         return { ...saved, width: image.width, height: image.height, image, note: `${kind} screenshot returned to the model and saved locally. Files remain until you remove them.` };
       }, definition.name, allowed),
-    });
-  }
+    }));
+  registerCatalog(ctx.tools, definitions, process.env.DSH_CHROME_USE_TOOL_MODE,
+    action => !allowed || ALWAYS_ALLOWED.has(action) || allowed.has(action));
 }
