@@ -152,10 +152,10 @@ async function fixture(t, initial = {}) {
       if (autoReady && !heldReady.has(this.port)) queueMicrotask(reply);
       else this.pendingReady = reply;
     }
-    close() {
+    close(code = 1000) {
       if (this.readyState === 3) return;
       this.readyState = 3;
-      this.onclose?.();
+      this.onclose?.({ code });
     }
   };
   // Separate module instances model a newly started extension worker. No browser or network is used.
@@ -675,6 +675,183 @@ test('the same command id and cancel id on two connections stay isolated', async
   await first;
   const aResult = resultOf(socketFor(18791), 'same');
   assert.equal(aResult.result?.pressed, 'Enter', JSON.stringify(aResult));
+});
+
+test('network loss reauthenticates only the lost port after cleanup, without replay or inherited claims', async t => {
+  const { api, socketFor, commandOn, socketCount, settled, listeners } = await twoHarnesses(t);
+  await commandOn(18791, 'old', 'claim', { tabId: 7 });
+  const detach = Promise.withResolvers();
+  api.debugger.detach = () => detach.promise;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const old = socketFor(18791);
+  old.close(1006);
+  await settled();
+  t.mock.timers.tick(500);
+  await settled();
+  assert.equal(socketCount(18791), 1);
+  detach.resolve();
+  await settled();
+  t.mock.timers.tick(500);
+  await settled();
+  assert.equal(socketCount(18791), 2);
+  const next = socketFor(18791);
+  assert.deepEqual(next.sent.map(item => item.type), ['auth']);
+  assert.equal(next.sent[0].token === 'a'.repeat(64), true);
+  await commandOn(18791, 'new', 'key', { tabId: 7, key: 'Enter' });
+  assert.match(resultOf(next, 'new').error, /TAB_NOT_LEASED/);
+  old.onclose({ code: 1006 });
+  listeners.alarm({ name: 'reconnect' });
+  await settled();
+  t.mock.timers.tick(10000);
+  await settled();
+  assert.equal(socketCount(18791), 2);
+  assert.equal(socketCount(18793), 1);
+});
+
+test('network retries back off, stop after three attempts and leave the alarm available', async t => {
+  const { socketFor, socketCount, heldReady, settled, listeners, alarms } = await twoHarnesses(t);
+  heldReady.add(18791);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const [index, delay] of [250, 1000, 4000].entries()) {
+    socketFor(18791).close(1006);
+    await settled();
+    t.mock.timers.tick(delay - 1);
+    await settled();
+    assert.equal(socketCount(18791), index + 1);
+    t.mock.timers.tick(251);
+    await settled();
+    assert.equal(socketCount(18791), index + 2);
+  }
+  socketFor(18791).close(1006);
+  await settled();
+  t.mock.timers.tick(30000);
+  await settled();
+  assert.equal(socketCount(18791), 4);
+  assert.ok(alarms.has('reconnect'));
+  heldReady.delete(18791);
+  listeners.alarm({ name: 'reconnect' });
+  await settled();
+  assert.equal(socketCount(18791), 5);
+});
+
+for (const action of ['disconnect', 'forget', 'disable', 'policy', 'authentication failure']) {
+  test(`fast reconnect cannot override ${action}`, async t => {
+    const { socketFor, socketCount, settled, message, stored, heldReady } = await twoHarnesses(t);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    socketFor(18791).close(action === 'policy' ? 1008 : 1006);
+    await settled();
+    if (action === 'disable') stored.enabled = false;
+    if (action === 'disconnect' || action === 'forget') await message(action, { port: 18791 });
+    if (action === 'authentication failure') {
+      heldReady.add(18791);
+      t.mock.timers.tick(500);
+      await settled();
+      await socketFor(18791).onmessage({ data: JSON.stringify({ type: 'error', error: 'AUTH_FAILED' }) });
+    }
+    t.mock.timers.tick(15000);
+    await settled();
+    assert.equal(socketCount(18791), action === 'authentication failure' ? 2 : 1);
+    assert.equal(socketCount(18793), 1);
+  });
+}
+
+test('disconnect while retiring a host prevents the replacement dial', async t => {
+  const { api, message, commandOn, socketCount, stored } = await twoHarnesses(t);
+  await commandOn(18791, 'claim', 'claim', { tabId: 7 });
+  const detach = Promise.withResolvers();
+  let retiring = false;
+  api.debugger.detach = () => { retiring = true; return detach.promise; };
+  const switching = message('connect', { port: 18791, code: '12345678', host: '127.0.0.2' });
+  await until(() => retiring);
+  await message('disconnect');
+  detach.resolve();
+  assert.match((await switching).error, /COMMAND_CANCELED/);
+  assert.equal(socketCount(18791), 1);
+  assert.equal(stored.enabled, false);
+});
+
+test('recovery after an interrupted open never creates the tab twice', async t => {
+  const { api, socketFor, socketCount, commandOn, settled } = await twoHarnesses(t);
+  let created = 0;
+  const create = api.tabs.create;
+  api.tabs.create = options => { created++; return create(options); };
+  const group = Promise.withResolvers();
+  let grouping = false;
+  api.tabs.group = () => { grouping = true; return group.promise; };
+  const opening = commandOn(18791, 'open', 'open', { url: 'https://example.com/', group: 'fixture' });
+  await until(() => grouping);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  socketFor(18791).close(1006);
+  group.resolve(77);
+  await opening;
+  await settled();
+  t.mock.timers.tick(500);
+  await settled();
+  assert.equal(socketCount(18791), 2);
+  assert.equal(created, 1);
+  assert.deepEqual(socketFor(18791).sent.map(item => item.type), ['auth']);
+});
+
+test('a manual pairing replaces an automatic dial rather than accepting its old identity', async t => {
+  const { socketFor, socketCount, settled, message, heldReady } = await twoHarnesses(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  heldReady.add(18791);
+  socketFor(18791).close(1006);
+  await settled();
+  t.mock.timers.tick(500);
+  await settled();
+  const automatic = socketFor(18791);
+  assert.equal(automatic.sent[0].type, 'auth');
+  heldReady.delete(18791);
+  const result = await message('connect', { port: 18791, code: '12345678' });
+  assert.equal(result.ok, true);
+  assert.equal(automatic.readyState, 3);
+  assert.equal(socketCount(18791), 3);
+  assert.equal(socketFor(18791).sent[0].type, 'pair');
+  assert.equal(socketFor(18791).sent[0].code, '12345678');
+});
+
+test('a stalled cleanup bounds manual waits and does not block another port on the next alarm', async t => {
+  const { api, socketFor, socketCount, commandOn, message, listeners, settled } = await twoHarnesses(t);
+  await commandOn(18791, 'old', 'claim', { tabId: 7 });
+  const detach = Promise.withResolvers();
+  api.debugger.detach = () => detach.promise;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    await socketFor(18791).onmessage({ data: 'not JSON' });
+    await settled();
+    listeners.alarm({ name: 'reconnect' });
+    await settled();
+    const manual = message('connect', { port: 18791 });
+    await settled();
+    socketFor(18793).close();
+    await settled();
+    listeners.alarm({ name: 'reconnect' });
+    await settled();
+    assert.equal(socketCount(18793), 2);
+    assert.equal(socketCount(18791), 1);
+    t.mock.timers.tick(6000);
+    assert.match((await manual).error, /BROWSER_CLEANUP_PENDING/);
+    const retry = message('connect', { port: 18791 });
+    await message('disconnect');
+    assert.match((await retry).error, /COMMAND_CANCELED/);
+  } finally { detach.resolve(); await settled(); }
+  t.mock.timers.tick(10000);
+  await settled();
+  assert.equal(socketCount(18791), 1);
+});
+
+test('short-lived connections do not reset the retry budget', async t => {
+  const { socketFor, socketCount, settled } = await twoHarnesses(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const delay of [500, 1250, 4250, 10000]) {
+    socketFor(18791).close(1012);
+    await settled();
+    t.mock.timers.tick(delay);
+    await settled();
+  }
+  assert.equal(socketCount(18791), 4);
+  assert.equal(socketFor(18791), undefined);
 });
 
 test('a stale socket cannot delete or command a newer connection on the same port', async t => {

@@ -1,6 +1,7 @@
 import { BrowserController } from './controller.js';
 import { createIdleTabs, IDLE_ALARM, IDLE_CHECK_MINUTES, IDLE_CLOSE_SECONDS, MAX_IDLE_CLOSE_SECONDS, IDLE_SETTING, IDLE_TIMEOUT_SETTING } from './idle-tabs.js';
 import { TabLeases } from './leases.js';
+import { Reconnects } from './reconnect.js';
 import { PORT, MAX_MESSAGE, CAPABILITIES, MESSAGE_UNREAD_MAX, READY_ACK, validateArgs } from './protocol.js';
 import { classifyPairingCode } from './pairing-code.js';
 import { DEFAULT_HOST, bridgeUrl, normalizeServerHost } from './host.js';
@@ -21,6 +22,7 @@ const MESSAGE_RATE_PER_MINUTE = 20;
 const MESSAGE_TARGET_ERROR = 'MESSAGE_TARGET: to must be a port between 1024 and 65535';
 const MESSAGE_STORAGE_KEYS = ['agentMessages', 'agentSeq', 'agentCursors'];
 const clients = new Map();
+const reconnects = new Reconnects();
 const portErrors = new Map();
 const leases = new TabLeases();
 const busyTabs = new Map();
@@ -449,9 +451,9 @@ async function drainClient(client, { closeOpened = false } = {}) {
   client.drain = (async () => {
     // Block commands as soon as cleanup starts, before the first await.
     for (const tabId of leases.ownedBy(client)) leases.beginClose(tabId, client);
-    const forceClose = closeOpened ? await forceCloseBeforeUnload() : false;
     const tasks = [...client.tasks.values()];
     for (const task of tasks) task.cancellation.abort();
+    const forceClose = closeOpened ? await forceCloseBeforeUnload() : false;
     await Promise.allSettled(tasks.map(task => task.done));
     // Tasks may have released a lease, or a canceled open may have reserved a
     // new one. Re-enumerate; never trust the pre-abort snapshot.
@@ -539,17 +541,16 @@ async function storedHost() {
   }
 }
 
-async function startClient(client, { code, restoreEpoch, host: requestedHost } = {}) {
+async function startClient(client, { code, restoreEpoch, host: requestedHost, attempt = 0 } = {}) {
   const port = client.port;
-  const storedConnections = (await savedConnections()).connections;
-  const known = storedConnections.find(item => item.port === port);
+  if (reconnects.draining(port)) await reconnects.wait(client);
+  const { connections, enabled } = await savedConnections();
+  if (restoreEpoch !== undefined && !enabled) throw new Error(`COMMAND_CANCELED: automatic connection to port ${port} was disabled`);
+  const known = connections.find(item => item.port === port);
   // Prefer the address this port was paired with. A token is only ever sent to
   // the machine that issued it.
   const host = requestedHost ? normalizeServerHost(requestedHost) : known?.host ?? await storedHost();
   const staleRestore = () => restoreEpoch !== undefined && restoreEpoch !== lifecycleEpoch;
-  if (staleRestore()) throw new Error(`COMMAND_CANCELED: restore for port ${port} was canceled`);
-  if (!code && forgottenPorts.has(port)) throw new Error(`COMMAND_CANCELED: port ${port} was forgotten`);
-  const connections = storedConnections;
   if (staleRestore() || client.revoked) throw new Error(`COMMAND_CANCELED: connection to port ${port} was canceled`);
   if (!code && forgottenPorts.has(port)) throw new Error(`COMMAND_CANCELED: port ${port} was forgotten`);
   const saved = known;
@@ -569,6 +570,8 @@ async function startClient(client, { code, restoreEpoch, host: requestedHost } =
     client.host = host;
     return await new Promise((resolve, reject) => {
       let done = false;
+      let failed = false;
+      let connectedAt;
       let timer;
       const finish = (settle, value) => {
         if (done) return;
@@ -577,6 +580,7 @@ async function startClient(client, { code, restoreEpoch, host: requestedHost } =
         settle(value);
       };
       const fail = error => {
+        failed = true;
         finish(reject, error instanceof Error ? error : new Error(String(error)));
         try { socket.close(); } catch {}
       };
@@ -610,6 +614,7 @@ async function startClient(client, { code, restoreEpoch, host: requestedHost } =
             }
             if (acknowledge) socket.send(JSON.stringify({ type: READY_ACK }));
             client.connected = true;
+            connectedAt = performance.now();
             client.persist.committed = true;
             client.version = chrome.runtime.getManifest().version;
             client.name = name ?? client.name ?? null;
@@ -652,15 +657,26 @@ async function startClient(client, { code, restoreEpoch, host: requestedHost } =
         }
       };
       socket.onerror = () => { client.lastError = `Cannot reach a Harness bridge on port ${port}.`; };
-      socket.onclose = () => {
+      socket.onclose = event => {
         if (clients.get(port) !== client || client.socket !== socket) {
           finish(reject, new Error(client.lastError || `Connection to port ${port} closed. Reconnect to continue.`));
           return;
         }
+        const trackCleanup = client.connected || attempt > 0;
         client.connected = false;
         clients.delete(port);
         updateBadge();
-        drainClient(client, { closeOpened: true }).catch(error => { lastError = String(error.message); });
+        const cleanup = drainClient(client, { closeOpened: true });
+        cleanup.catch(error => { lastError = String(error.message); });
+        if (trackCleanup) {
+          // A flapping host must not earn three more attempts on each brief
+          // handshake. A stable connection gets a fresh budget on its next loss.
+          const previous = connectedAt !== undefined && performance.now() - connectedAt >= 30000 ? 0 : attempt;
+          reconnects.lost(port, failed ? undefined : event?.code, previous, cleanup, next => {
+            if (clients.has(port) || forgottenPorts.has(port)) return;
+            connectPort(port, { restoreEpoch: lifecycleEpoch, host, attempt: next }).catch(() => {}); // connectPort records port errors.
+          });
+        }
         finish(reject, new Error(client.lastError || `Connection to port ${port} closed. Reconnect to continue.`));
       };
     });
@@ -682,6 +698,7 @@ function beginIntent(port) {
 }
 
 function connectPort(port, options = {}) {
+  reconnects.cancel(port);
   if (options.code) {
     forgottenPorts.delete(port);
     beginIntent(port);
@@ -691,11 +708,22 @@ function connectPort(port, options = {}) {
     // Same host: keep the live socket. A different host needs a new dial, and the
     // old token must not be replayed to the new machine.
     if (!options.host || options.host === existing.host) return Promise.resolve(existing);
-    return retireClient(existing).catch(() => {}).then(() => connectPort(port, options));
+    const epoch = lifecycleEpoch;
+    const intent = portIntents.get(port);
+    return retireClient(existing).then(() => {
+      if (epoch !== lifecycleEpoch || intent !== portIntents.get(port) || clients.has(port)) {
+        throw new Error('COMMAND_CANCELED: connection changed while switching hosts');
+      }
+      return connectPort(port, options);
+    });
   }
-  if (existing?.ready) return existing.ready;
+  // An explicit change of address or pairing code cannot reuse an automatic
+  // dial: it would silently authenticate the previously saved machine.
+  const replaceRestore = existing?.automatic && options.restoreEpoch === undefined && (options.code || options.host);
+  if (existing?.ready && !replaceRestore) return existing.ready;
   if (existing) retireClient(existing).catch(() => {});
   const client = createClient(port);
+  client.automatic = options.restoreEpoch !== undefined;
   clients.set(port, client);
   const start = startClient(client, options);
   const ready = start.finally(() => {
@@ -703,7 +731,7 @@ function connectPort(port, options = {}) {
     if (!client.connected && !client.revoked && clients.get(port) === client) clients.delete(port);
   });
   client.ready = ready;
-  ready.catch(error => { if (!/^COMMAND_CANCELED/.test(error.message)) portErrors.set(port, String(error.message).slice(0, 2000)); });
+  ready.catch(error => { if (!client.revoked && !/^COMMAND_CANCELED/.test(error.message)) portErrors.set(port, String(error.message).slice(0, 2000)); });
   return ready;
 }
 
@@ -1066,6 +1094,7 @@ async function handleCommand(client, message) {
 
 async function disconnectAll() {
   lifecycleEpoch++;
+  reconnects.clear();
   portErrors.clear();
   const current = [...clients.values()];
   const oldClients = new Set(current);
@@ -1105,6 +1134,7 @@ async function forgetConnection(port) {
   // before the first await. A concurrent explicit pairing must not receive the
   // soon-to-retire client.
   lifecycleEpoch++;
+  reconnects.cancel(port);
   forgottenPorts.add(port);
   const intent = beginIntent(port);
   portErrors.delete(port);
@@ -1143,7 +1173,7 @@ async function restoreConnections() {
     // after disconnect or forget.
     await Promise.allSettled(connections.slice(0, MAX_CONNECTIONS).map(({ port }) => {
       if (epoch !== lifecycleEpoch) return null;
-      if (clients.get(port)?.connected) return null;
+      if (clients.get(port)?.connected || reconnects.draining(port)) return null;
       return connectPort(port, { restoreEpoch: epoch }).catch(error => { lastError = String(error.message).slice(0, 2000); });
     }));
     if (epoch !== lifecycleEpoch) { updateBadge(); return; }

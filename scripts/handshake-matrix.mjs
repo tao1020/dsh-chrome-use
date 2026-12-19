@@ -75,6 +75,31 @@ async function run(host, worker) {
     assert.deepEqual((await bridge.call('tabs', {}, 'fixture')).tabs, []);
     assert.equal(commands, 2);
     assert.equal(bridge.pending.size, 0);
+    if (worker === 'current') {
+      // Drop the transport after Chrome has received a command but before
+      // its response. A fresh socket must never resubmit that command.
+      const reply = Promise.withResolvers();
+      let queries = 0;
+      chrome.tabs.query = () => { queries++; return reply.promise; };
+      const old = bridge.peer;
+      const interrupted = assert.rejects(bridge.call('tabs', {}, 'fixture'), /BROWSER_DISCONNECTED.*unknown/);
+      await until(() => queries === 1);
+      const start = performance.now();
+      old.terminate();
+      await interrupted;
+      reply.resolve([]);
+      await until(() => bridge.peer !== old && bridge.status().connected);
+      const recovered = Math.round(performance.now() - start);
+      assert.equal(queries, 1);
+      assert.equal(commands, 3);
+      assert.equal(bridge.pending.size, 0);
+      assert.deepEqual((await bridge.call('tabs', {}, 'fixture')).tabs, []);
+      assert.equal(commands, 4);
+      assert.equal(queries, 2);
+      console.log(`host=${host} transport recovery=${recovered}ms, no replay`);
+    }
+    assert.equal((await message({ action: 'disconnect' })).ok, true);
+    await until(() => !bridge.peer);
     console.log(`host=${host} worker=${worker} ack=${negotiated} pair + reauth ok`);
   } finally {
     gate.resolve();
