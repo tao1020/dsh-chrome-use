@@ -863,6 +863,21 @@ test('wait requires exactly one condition and returns as soon as it is visible',
   assert.ok(result.waitedMs >= 0);
 });
 
+for (const timeoutMs of [999, 1000]) test(`selector throttle uses the requested ${timeoutMs}ms even across a clock tick`, async t => {
+  const { controller } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  let now = 10000;
+  // Two consecutive clock reads need not be in the same millisecond.
+  t.mock.method(Date, 'now', () => now++);
+  const scans = [];
+  controller.condition = async (id, args, signal, cdp, objectId, deep) => { scans.push(deep); return false; };
+  controller.pauseCondition = async () => { now += 50; };
+  await assert.rejects(controller.execute('wait', { tabId: 7, selector: '#missing', timeoutMs }), /WAIT_TIMEOUT/);
+  assert.equal(scans[0], true);
+  assert.equal(scans[1], timeoutMs < 1000);
+  assert.equal(scans.at(-1), true);
+});
+
 test('wait deep-scans shadow roots on a bounded rhythm while it keeps polling', async () => {
   const { controller, api, listeners } = fixture();
   await controller.execute('claim', { tabId: 7 });
