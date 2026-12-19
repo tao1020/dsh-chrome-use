@@ -195,7 +195,7 @@ async function checkRelease(current, fetcher = fetch, t = releaseText) {
   } finally { clearTimeout(timer); }
 }
 
-const packageVersion = "0.29.6";
+const packageVersion = "0.30.0";
 // Wrapped by scripts/build-client.mjs for the Harness browser module loader.
 const React = require('react');
 const { createElement: h, useState, useEffect, useRef } = React;

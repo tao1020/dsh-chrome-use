@@ -515,7 +515,13 @@ try {
   const added = changed.delta?.splices.flatMap(edit => edit.insert);
   check(added?.length === 1 && added[0].name === 'AX delta fixture' && added[0].ref, 'AX delta did not isolate the inserted control');
   await pageEval(`window.batchClicks = 0; document.querySelector('#delta-fixture').onclick = event => { event.currentTarget.textContent = 'Batch clicks: ' + ++window.batchClicks; }; true`);
-  const counted = { action: 'click', args: { ref: added[0].ref, expect: { change: { selector: '#delta-fixture' } } } };
+  const { renderOutput } = await import('../src/index.js');
+  const full = await action('snapshot', { tabId, includeFrames: false });
+  const table = JSON.parse(renderOutput('chrome_snapshot', full, 'compact')[0].text.split('\n')[1]).elements;
+  const row = table.rows.find(cells => cells[table.columns.indexOf('name')] === 'AX delta fixture');
+  const restoredRef = table.refPrefix + row[table.columns.indexOf('refSuffix')];
+  check(restoredRef === added[0].ref, 'snapshot table did not restore the exact incremental ref');
+  const counted = { action: 'click', args: { ref: restoredRef, expect: { change: { selector: '#delta-fixture' } } } };
   let rejected = false;
   try { await action('batch', { tabId, steps: [counted, { action: 'key', args: { tabId, key: 'Tab' } }] }); }
   catch (error) { rejected = error.message.includes('batch step 1'); }

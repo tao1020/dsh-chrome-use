@@ -78,7 +78,9 @@ DSH_CHROME_USE_PORT=18793 DSH_CHROME_USE_NAME=Codex dsh
 
 端口 18792 留给 `scripts/fixture.mjs` 测试页，固定端口不会选它，`DSH_CHROME_USE_PORT=18792` 会被拒绝。
 
-`chrome_snapshot` 和 `chrome_find` 默认把较长的元素列表显示成 JSON 表格。`columns` 是列名，`common` 是每行共有的字段，`rows` 按页面顺序保留所有行。`null` 表示该行缺少这一列，末尾的 `attributes` 对象只在有额外属性时出现。操作时直接复制完整的 `ref`。工具返回和保存的结构化数据不变。如果脚本依赖原来的展示格式，启动宿主前设置 `DSH_CHROME_USE_AX_RENDER=json`。
+`chrome_snapshot` 和 `chrome_find` 默认把较长的元素列表显示成 JSON 表格。`columns` 是列名，`common` 是每行共有的字段，`rows` 按页面顺序保留所有行。`null` 表示该行缺少这一列，末尾的 `attributes` 对象只在有额外属性时出现。
+
+有 `ref` 列时直接复制完整引用。快照中至少 8 个引用共享同一前缀时，把本表的 `refPrefix` 和该行的 `refSuffix` 直接拼接成 `ref`，中间不加空格。不要用行号代替后缀。后缀为 `null` 时不能操作。先还原引用，再应用增量。`chrome_find`、增量插入行和保存的结构化数据仍使用完整引用。需要原始 JSON 时，启动宿主前设置 `DSH_CHROME_USE_AX_RENDER=json`。
 
 需要收窄权限时，用 `DSH_CHROME_USE_ALLOWED_ACTIONS` 限定这个部署能用的工具，逗号分隔短名，例如 `DSH_CHROME_USE_ALLOWED_ACTIONS=snapshot,tabs,click`。设置后没列出的工具会返回 `ACTION_NOT_ALLOWED`（fail-closed，写错名字等于禁用）；`chrome_setup`、`chrome_status`、`chrome_pair`、`chrome_doctor`、`chrome_report` 这几个诊断工具始终可用。不设置则全部可用。`chrome_status` 和 `chrome_doctor` 会显示实际允许的清单。
 
@@ -319,7 +321,9 @@ To pair a second Harness, paste its new `pairingCode` into the extension popup; 
 
 Port 18792 is reserved for the `scripts/fixture.mjs` test page; the fixed port never uses it and `DSH_CHROME_USE_PORT=18792` is rejected.
 
-`chrome_snapshot` and `chrome_find` can display longer lists as a JSON table. `columns` names the cells, `common` applies to every row, and `rows` preserves order and duplicates. A null cell means absent; the trailing `attributes` object appears only when needed. Copy the complete `ref` directly. Structured and persisted results are unchanged. Set `DSH_CHROME_USE_AX_RENDER=json` before starting the host for the original text format.
+`chrome_snapshot` and `chrome_find` can display longer lists as a JSON table. `columns` names the cells, `common` applies to every row, and `rows` preserves order and duplicates. A null cell means absent; the trailing `attributes` object appears only when needed.
+
+Copy a `ref` directly. When a snapshot shares `refPrefix` across at least eight handles, concatenate that table's prefix and the row's `refSuffix` without spaces before acting or applying deltas. Never substitute a row number. A null suffix means no target. `chrome_find`, delta inserts and persisted results keep full handles. Set `DSH_CHROME_USE_AX_RENDER=json` before starting the host for the original text format.
 
 Opt in with `baselineId: "new"` on `chrome_snapshot`. Pass the latest returned ID with the same scope only while you have its rows. Replace rows on `elements`; for `delta`, verify `from`, expand table rows to objects, apply each `rows.splice(at, remove, ...insert)` in order and verify `count`. Replace all metadata. Restart with `"new"` after a lost reply or mismatch. One baseline per tab lasts up to 60 seconds. Older workers, incomplete or oversized reads may only return full results. Changes cover the returned window, not the entire page. Use `snapshotId` alone for pagination.
 
