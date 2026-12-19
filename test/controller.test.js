@@ -3267,6 +3267,56 @@ test('observe diff reports a baseline first and then only what changed', async (
   assert.equal(second.observed.obs, 'unchanged');
 });
 
+test('batch validates all steps before input and cannot switch tabs through arguments', async () => {
+  const { controller, calls } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const key = { action: 'key', args: { key: 'Tab' } };
+  for (const invalid of [
+    { action: 'key', args: { tabId: 8, key: 'Tab' } },
+    { action: 'key', args: { key: 'unknown+Tab' } },
+    { action: 'fill', args: { text: 'missing ref' } },
+    { action: 'assert', args: { text: 'a', selector: 'b' } },
+    { action: 'click', args: { ref: 'r', expect: {} } },
+    { action: 'wait_response', args: {} },
+    { ...key, when: false },
+  ]) {
+    await assert.rejects(controller.execute('batch', { tabId: 7, steps: [key, invalid] }), /step 1|steps\[1\]/);
+    assert.ok(!calls.some(([method]) => method.startsWith('Input.')));
+  }
+});
+
+test('batch holds input lock only for input and stops on partial form results', async () => {
+  const { controller } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  let locked = false;
+  const seen = [];
+  const perform = controller.perform.bind(controller);
+  controller.perform = async (action, ...rest) => {
+    if (action === 'batch') return perform(action, ...rest);
+    seen.push([action, locked]);
+    return { completed: action !== 'fill_many' };
+  };
+  const key = { action: 'key', args: { key: 'Tab' } };
+  const result = await controller.execute('batch', { tabId: 7, steps: [key,
+    { action: 'assert', args: { text: 'ready' } },
+    { action: 'fill_many', args: { fields: [{ ref: 'r', text: 'x' }] } }, key] }, undefined,
+  { async withInput(work) { locked = true; try { return await work(); } finally { locked = false; } } });
+  assert.deepEqual(seen, [['key', true], ['assert', false], ['fill_many', false]]);
+  assert.equal(result.completed, false);
+  assert.equal(result.stoppedAt, 2);
+});
+
+test('batch honors click verification and preserves uncertain prior writes on later failure', async () => {
+  const { controller } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  let clicks = 0;
+  controller.clickWithExpectation = async () => { clicks++; return { expectation: { matched: true } }; };
+  const click = { action: 'click', args: { ref: 'r', expect: { change: { selector: '#result' } } } };
+  await assert.rejects(controller.execute('batch', { tabId: 7, steps: [click, { action: 'fill', args: { ref: 'missing', text: 'x' } }, click] }),
+    error => /step 1/.test(error.message) && error.failure.retry === 'inspect' && error.failure.actionSent !== false);
+  assert.equal(clicks, 1);
+});
+
 test('batch stops at the step that navigated', async () => {
   let token = 'A';
   const { controller } = fixture({

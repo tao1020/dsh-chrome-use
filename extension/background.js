@@ -1036,6 +1036,9 @@ async function handleCommand(client, message) {
   };
   const options = {
     stats,
+    checkLease() {
+      if (leases.owner(tabId) !== client || busyTabs.get(tabId) !== task || client.tasks.get(id) !== task) throw new Error('TAB_NOT_LEASED: ownership changed during batch');
+    },
     async withInput(work) {
       if (releaseInput) return work();
       await beginInput();

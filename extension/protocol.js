@@ -10,6 +10,7 @@ export const PARALLEL_TABS = 'parallel-tabs';
 // until the extension has committed its connection and initial cursor.
 export const READY_ACK = 'ready-ack';
 export const AX_DELTA = 'ax-delta-v1';
+export const BATCH_PREFLIGHT = 'batch-preflight-v1';
 // The extension honours a handoff command's own deadline <PRIVYX_PERSON_533EC90E570AC78E> its timeoutSec
 // instead of the generic command deadline; older extensions cut handoff off at DEADLINE_MS.
 export const HANDOFF_WAIT = 'handoff-wait';
@@ -20,7 +21,7 @@ export const CAPABILITIES = [
   PARALLEL_TABS, 'snapshot-region', 'ref-healing', 'network-filters', 'network-mock', 'storage-inspection',
   'subframe-access', 'capability-report', 'background-click', 'fill-many', 'click-expectation',
   'snapshot-cursor', 'command-timings', 'clipboard-paste', 'observe-diff', 'action-batch',
-  'handoff', 'protected-sites', 'emergency-pause', HANDOFF_WAIT, READY_ACK, AX_DELTA,
+  'handoff', 'protected-sites', 'emergency-pause', HANDOFF_WAIT, READY_ACK, AX_DELTA, BATCH_PREFLIGHT,
 ];
 // The extension caps how many unread cross-Harness messages one Harness may
 // hold and report. The bridge validates inbox pushes against the same bound.
@@ -198,7 +199,30 @@ function validateValue(key, value, schema) {
   }
 }
 
-export function validateArgs(name, args) {
+function prepareStep(step, index, tabId, allowed) {
+  const { action, args = {} } = step;
+  // The outer schema already restricts action to a non-recursive enum.
+  if (allowed && !allowed.has(action)) throw new Error(`ACTION_NOT_ALLOWED: batch step ${index} chrome_${action} is disabled`);
+  try {
+    if (Object.keys(step).some(key => key !== 'action' && key !== 'args') || 'tabId' in args) throw new Error('unexpected step field or nested tabId');
+    const checked = validateArgs(`chrome_${action}`, { ...args, tabId });
+    delete checked.tabId;
+    if (action === 'hover' && !checked.ref && !checked.selector && (checked.x === undefined || checked.y === undefined)) throw new Error('missing hover target');
+    if (action === 'scroll_to' && Boolean(checked.ref) === Boolean(checked.selector)) throw new Error('give exactly one scroll target');
+    if (action === 'wait' || action === 'assert') {
+      const conditions = [checked.selector, checked.ref, checked.text, checked.urlContains, checked.predicate, checked.networkIdle];
+      if (conditions.filter(Boolean).length !== 1 || conditions.slice(0, 5).includes('') || (checked.changed && (checked.gone || !(checked.selector || checked.ref)))) throw new Error('invalid wait condition');
+    }
+    if (checked.expect && (checked.chooser || Boolean(checked.expect.response) === Boolean(checked.expect.change))) throw new Error('invalid click expectation');
+    const response = action === 'wait_response' ? checked : checked.expect?.response;
+    if (response && !response.urlContains && !response.method && response.status === undefined) throw new Error('missing response filter');
+    return { action, args: checked };
+  } catch (error) {
+    throw new Error(`INVALID_ARGUMENT: batch step ${index} (${action}): ${error.message}`);
+  }
+}
+
+export function validateArgs(name, args, allowed) {
   const spec = TOOLS.find(t => t.name === name);
   if (!spec) throw new Error('UNKNOWN_TOOL');
   if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('INVALID_ARGUMENTS: expected an object');
@@ -215,5 +239,6 @@ export function validateArgs(name, args) {
     const url = new URL(normalized.url);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('INVALID_URL: only HTTP(S) URLs without embedded credentials are supported');
   }
+  if (name === 'chrome_batch') normalized.steps = normalized.steps.map((step, index) => prepareStep(step, index, normalized.tabId, allowed));
   return normalized;
 }

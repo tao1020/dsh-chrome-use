@@ -185,7 +185,7 @@ export async function apply(ctx) {
         render: (_args, value) => renderOutput(definition.name, value),
       },
       execute: wrapExecute(async (raw, exec) => {
-        const args = validateArgs(definition.name, raw);
+        const args = validateArgs(definition.name, raw, allowed);
         exec.signal.throwIfAborted();
         if (definition.name === 'chrome_keep_awake') {
           if (args.off) {

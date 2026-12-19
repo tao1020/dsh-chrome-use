@@ -71,6 +71,19 @@ for (const supported of [false, true]) {
   });
 }
 
+test('legacy workers never receive a batch that depends on nested verification', async t => {
+  const bridge = await fixture(t);
+  const { ws } = await pair(bridge);
+  const { sent } = hold(ws, () => false);
+  await bridge.call('claim', { tabId: 7 }, 'a');
+  for (const step of [{ action: 'click', args: { ref: 'a', expect: { change: { selector: '#x' } } } },
+    { action: 'fill_many', args: { fields: [{ ref: 'a', text: 'x' }] } }]) {
+    await assert.rejects(bridge.call('batch', { tabId: 7, steps: [step] }, 'a'), /ACTION_NOT_ALLOWED/);
+  }
+  await bridge.call('batch', { tabId: 7, steps: [{ action: 'assert', args: { text: 'ok' } }] }, 'a');
+  assert.deepEqual(sent.map(item => item.action), ['claim', 'batch']);
+});
+
 test('browser command metrics reach only the calling chat through the local report', async t => {
   const bridge = await fixture(t);
   const { ws } = await pair(bridge);

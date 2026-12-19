@@ -11,6 +11,7 @@ import { discardAttachment, navigationEvent, networkIdle, pauseNetwork, waitForT
 import { agentEvent, observe, releaseAgent, stop } from './dom-agent.js';
 import { CHALLENGE_FN, DEEP_SELECTOR_HELPER, MARKDOWN_FN, TEXT_EXPRESSION } from './page-content.js';
 import { CDP_INPUT_METHOD, failureFromError, failureSummary } from './failures.js';
+import { runBatch } from './batch.js';
 import { fillIndependentFields } from './form-batch.js';
 import { readClipboardText } from './tab-reference.js';
 import { t } from './i18n.js';
@@ -2083,33 +2084,6 @@ export class BrowserController {
     };
   }
 
-  async batch(tabId, args, signal, options) {
-    const steps = args.steps ?? [];
-    const stopOnNav = args.stopOnNav !== false;
-    const results = [];
-    let token = stopOnNav ? await this.documentToken(tabId, signal) : undefined;
-    for (let index = 0; index < steps.length; index += 1) {
-      signal.throwIfAborted();
-      const step = steps[index];
-      if (stopOnNav) {
-        const current = await this.documentToken(tabId, signal);
-        if (token !== undefined && current !== undefined && current !== token) {
-          return { tabId, completed: false, stopped: 'navigated', stoppedAt: index, steps: results.length, results };
-        }
-      }
-      try {
-        await this.guard(tabId, step.action, signal);
-        const result = await this.perform(step.action, { tabId, ...(step.args ?? {}) }, signal, options);
-        results.push({ action: step.action, ...result });
-        if (result?.dialog) return { tabId, completed: false, stopped: 'dialog', stoppedAt: index, steps: results.length, results };
-      } catch (error) {
-        error.message = `batch step ${index} (${step.action}) failed: ${error.message}`;
-        throw error;
-      }
-    }
-    return { tabId, completed: true, steps: results.length, results };
-  }
-
   async handoff(tabId, args, signal) {
     const state = this.attached.get(tabId);
     if (!state) throw new Error('TAB_NOT_ATTACHED: claim the tab again');
@@ -2511,7 +2485,14 @@ export class BrowserController {
       }
       return { tabId, url: clip(tab.url, 4096), title: clip(tab.title, 300), matched, elements, truncated: matched > max };
     }
-    if (action === 'batch') return this.batch(tabId, args, signal, options);
+    if (action === 'batch') {
+      for (const [index, step] of args.steps.entries()) {
+        if (step.action !== 'key') continue;
+        try { keyDescriptor(step.args.key); }
+        catch { throw new Error(`INVALID_KEY: batch step ${index} has an invalid key`); }
+      }
+      return runBatch(this, args, signal, options);
+    }
     if (action === 'handoff') return this.handoff(tabId, args, signal);
     if (action === 'protect') return this.protect(tabId, args, signal);
     if (action === 'paste') {

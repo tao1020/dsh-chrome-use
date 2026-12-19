@@ -368,6 +368,14 @@ try {
   const changed = await incremental(stable.baselineId);
   const added = changed.delta?.splices.flatMap(edit => edit.insert);
   check(added?.length === 1 && added[0].name === 'AX delta fixture' && added[0].ref, 'AX delta did not isolate the inserted control');
+  await pageEval(`window.batchClicks = 0; document.querySelector('#delta-fixture').onclick = event => { event.currentTarget.textContent = 'Batch clicks: ' + ++window.batchClicks; }; true`);
+  const counted = { action: 'click', args: { ref: added[0].ref, expect: { change: { selector: '#delta-fixture' } } } };
+  let rejected = false;
+  try { await action('batch', { tabId, steps: [counted, { action: 'key', args: { tabId, key: 'Tab' } }] }); }
+  catch (error) { rejected = error.message.includes('batch step 1'); }
+  check(rejected && await pageEval('window.batchClicks') === 0, 'invalid batch dispatched earlier input');
+  const verified = await action('batch', { tabId, steps: [counted, { action: 'assert', args: { text: 'Batch clicks: 1' } }] });
+  check(verified.completed && verified.results[0].expectation?.matched && await pageEval('window.batchClicks') === 1, 'batch did not verify exactly one click');
   await pageEval(`document.querySelector('#delta-fixture').remove(); true`);
   const snapshot = await action('snapshot', { tabId, maxElements: 200 });
   const refFor = name => {
