@@ -177,7 +177,7 @@ test('emulation applies viewport, media, network, CPU, timezone and locale', asy
   assert.equal(network[1].latency, 400);
   assert.equal(network[1].offline, false);
   assert.ok(calls.some(([method, params]) => method === 'Emulation.setCPUThrottlingRate' && params.rate === 4));
-  assert.ok(calls.some(([method, params]) => method === 'Emulation.setTimezoneOverride' && params.timezone === 'Asia/Tokyo'));
+  assert.ok(calls.some(([method, params]) => method === 'Emulation.setTimezoneOverride' && params.timezoneId === 'Asia/Tokyo'));
   assert.ok(calls.some(([method, params]) => method === 'Emulation.setLocaleOverride' && params.locale === 'ja-JP'));
 });
 test('emulation accumulates per tab, is reported by doctor and cleared on release', async () => {
@@ -197,15 +197,28 @@ test('emulation accumulates per tab, is reported by doctor and cleared on releas
 test('emulation reset clears every override', async () => {
   const { controller, calls } = fixture();
   await controller.execute('claim', { tabId: 7 });
-  await controller.execute('emulate', { tabId: 7, width: 390, height: 844, network: 'offline' });
+  await controller.execute('emulate', { tabId: 7, width: 390, height: 844, network: 'offline', timezone: 'Asia/Tokyo' });
   const result = await controller.execute('emulate', { tabId: 7, reset: true });
   assert.equal(result.cleared, true);
   assert.equal(controller.attached.get(7).emulation, null);
+  assert.deepEqual(calls.filter(([method]) => method === 'Emulation.setTimezoneOverride').at(-1)[1], { timezoneId: '' });
   assert.ok(calls.some(([method]) => method === 'Emulation.clearDeviceMetricsOverride'));
   const network = calls.filter(([method]) => method === 'Network.emulateNetworkConditions').at(-1);
   assert.equal(network[1].offline, false);
   assert.equal(network[1].downloadThroughput, -1);
 });
+test('restricted timezone and locale methods cannot block viewport changes or reset', async () => {
+  const denied = () => { throw new Error('only available to trusted clients'); };
+  const { controller, calls } = fixture({ 'Emulation.setTimezoneOverride': denied, 'Emulation.setLocaleOverride': denied });
+  await controller.execute('claim', { tabId: 7 });
+  await controller.execute('emulate', { tabId: 7, width: 640, height: 480 });
+  await controller.execute('emulate', { tabId: 7, reset: true });
+  assert.ok(!calls.some(([method]) => /set(Timezone|Locale)Override/.test(method)));
+  await assert.rejects(controller.execute('emulate', { tabId: 7, timezone: 'Asia/Tokyo' }), /EMULATION_FAILED: .*trusted clients/);
+  assert.equal(controller.attached.get(7).emulation, null);
+  await controller.execute('emulate', { tabId: 7, reset: true });
+});
+
 test('emulation rejects a half viewport and a viewport-less first call', async () => {
   const { controller } = fixture();
   await controller.execute('claim', { tabId: 7 });

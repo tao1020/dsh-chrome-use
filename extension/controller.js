@@ -1387,15 +1387,18 @@ export class BrowserController {
 
   // Reset every CDP override this tab may carry. Release uses best effort: a
   // dead debugger session must not block detaching or hang the caller.
-  async clearEmulation(tabId, signal, bestEffort = false) {
+  async clearEmulation(tabId, signal, bestEffort = false, attempted) {
+    const applied = this.attached.get(tabId)?.emulation;
     const methods = [
       ['Emulation.clearDeviceMetricsOverride', {}],
       ['Emulation.setEmulatedMedia', { features: [] }],
       ['Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }],
       ['Emulation.setCPUThrottlingRate', { rate: 1 }],
-      ['Emulation.setTimezoneOverride', { timezone: '' }],
-      ['Emulation.setLocaleOverride', { locale: '' }],
     ];
+    // Some Chrome builds deny even an empty timezone override to extensions.
+    // Never touch these settings for unrelated viewport or media requests.
+    if (applied?.timezone || attempted?.timezone) methods.push(['Emulation.setTimezoneOverride', { timezoneId: '' }]);
+    if (applied?.locale || attempted?.locale) methods.push(['Emulation.setLocaleOverride', { locale: '' }]);
     const calls = methods.map(([method, params]) => this.command(tabId, method, params, signal));
     if (bestEffort) await Promise.allSettled(calls);
     else await Promise.all(calls);
@@ -1446,11 +1449,11 @@ export class BrowserController {
       await cdp('Emulation.setEmulatedMedia', { features: mediaFeatures(next) });
       await cdp('Network.emulateNetworkConditions', networkConditions(next.network));
       await cdp('Emulation.setCPUThrottlingRate', { rate: next.cpuThrottlingRate });
-      await cdp('Emulation.setTimezoneOverride', { timezone: next.timezone ?? '' });
-      await cdp('Emulation.setLocaleOverride', { locale: next.locale ?? '' });
+      if (args.timezone !== undefined) await cdp('Emulation.setTimezoneOverride', { timezoneId: next.timezone ?? '' });
+      if (args.locale !== undefined) await cdp('Emulation.setLocaleOverride', { locale: next.locale ?? '' });
     } catch (error) {
       // A half-applied set is worse than none: clear what was applied, even on cancel.
-      await this.clearEmulation(tabId, AbortSignal.timeout(1500), true);
+      await this.clearEmulation(tabId, AbortSignal.timeout(1500), true, next);
       state.emulation = null;
       if (signal.aborted) throw error;
       throw new Error(`EMULATION_FAILED: ${clip(error.message ?? error, 300)}`);

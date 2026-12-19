@@ -696,6 +696,27 @@ try {
   await action('release', { tabId: backgroundTab });
   await setForegroundMode(true);
 
+  const zone = () => pageEval('Intl.DateTimeFormat().resolvedOptions().timeZone');
+  const originalZone = await zone();
+  const overrideZone = originalZone === 'Asia/Tokyo' ? 'Europe/Paris' : 'Asia/Tokyo';
+  try {
+    await action('emulate', { tabId, timezone: overrideZone });
+    check(await zone() === overrideZone, 'the timezone override did not reach Chrome');
+  } catch (error) {
+    if (!/EMULATION_FAILED: .*Timezone override is only available to trusted clients/.test(error.message)) throw error;
+    check(await zone() === originalZone, 'a denied timezone override changed the page');
+    console.log('integration: Chrome denied the timezone override; original zone verified');
+  } finally {
+    await action('emulate', { tabId, reset: true });
+  }
+  check(await zone() === originalZone, 'timezone reset did not restore the default');
+  try {
+    await action('emulate', { tabId, width: 640, height: 480, deviceScaleFactor: 2 });
+    check(await pageEval('innerWidth === 640 && devicePixelRatio === 2'), 'viewport emulation failed after timezone probe');
+  } finally {
+    await action('emulate', { tabId, reset: true });
+  }
+
   // A plain click that opens a tab must say so, and a jpeg screenshot must come
   // back as jpeg and actually be scaled down.
   await pageEval(`(() => {
