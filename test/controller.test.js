@@ -2039,6 +2039,8 @@ test('snapshot pages through the accessibility tree', async () => {
   assert.deepEqual(first.elements.map(entry => entry.name), ['One', 'Two']);
   assert.equal(first.truncated, true);
   assert.equal(first.nextOffset, 2);
+  assert.match(first.snapshotId, /^[A-Za-z0-9_-]{22}$/);
+  assert.equal(first.elements[0].ref, `${first.snapshotId}-0`);
   const second = await controller.execute('snapshot', { tabId: 7, maxElements: 2, offset: first.nextOffset, snapshotId: first.snapshotId });
   assert.deepEqual(second.elements.map(entry => entry.name), ['Three']);
   assert.equal(second.truncated, false);
@@ -2456,6 +2458,102 @@ test('chrome_paste is a tool with tabId and ref, and rejects the fill-only text 
   assert.deepEqual(Object.keys(tool.parameters.properties), ['tabId', 'ref', 'observe']);
   validateArgs('chrome_paste', { tabId: 7, ref: 't1-e1' });
   assert.throws(() => validateArgs('chrome_paste', { tabId: 7, ref: 't1-e1', text: 'secret' }), /text/);
+});
+
+test('a cached page stays masked after expiry without changing the re-binding label', async () => {
+  const { controller } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  controller.rememberSecret(7, 'Password');
+  const first = await controller.execute('snapshot', { tabId: 7, maxElements: 1 });
+  const state = controller.attached.get(7);
+  state.secrets[0].expires = Date.now() - 1;
+  const next = await controller.execute('snapshot', { tabId: 7, snapshotId: first.snapshotId, offset: first.nextOffset });
+  assert.equal(next.elements[0].name, '••••');
+  assert.equal(state.refs.get(next.elements[0].ref).name, 'Password');
+});
+
+test('observation only reads frame content when main entries leave room and never issues refs', async () => {
+  const nodes = Array.from({ length: 200 }, (_, i) => ({ role: { value: 'button' }, name: { value: `Item ${i}` }, backendDOMNodeId: i + 1 }));
+  const { controller, calls } = fixture({
+    'Accessibility.getFullAXTree': () => ({ nodes }),
+    'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main' }, childFrames: [{ frame: { id: 'child', url: 'https://example.com/embed' } }] } }),
+    'Page.createIsolatedWorld': () => ({ executionContextId: 7 }),
+    'Runtime.evaluate': frameWorld(['First', 'Second']),
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const signal = new AbortController().signal;
+  await controller.observeDiff(7, signal);
+  assert.ok(!calls.some(([method]) => method === 'Page.createIsolatedWorld'));
+  nodes.pop();
+  const diff = await controller.observeDiff(7, signal);
+  assert.deepEqual(diff.lines, ['+ button "First"', '- button "Item 199"']);
+  assert.equal(controller.attached.get(7).refs.size, 0);
+});
+
+test('snapshot and find expose the same allowed properties, not raw input values', async () => {
+  const nodes = [{ role: { value: 'checkbox' }, backendDOMNodeId: 10, name: { value: 'News' },
+    properties: [{ name: 'checked', value: { value: 'mixed' } }, { name: 'disabled', value: { value: false } },
+      { name: 'value', value: { value: 'private' } }] }];
+  const { controller } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }) });
+  await controller.execute('claim', { tabId: 7 });
+  const snapshot = await controller.execute('snapshot', { tabId: 7 });
+  const found = await controller.execute('find', { tabId: 7, name: 'news', maxResults: 1 });
+  for (const result of [snapshot, found]) {
+    assert.equal(result.truncated, false);
+    const [{ ref, ...entry }] = result.elements;
+    assert.ok(controller.attached.get(7).refs.has(ref));
+    assert.deepEqual(entry, { role: 'checkbox', name: 'News', checked: 'mixed', disabled: false });
+  }
+  const empty = await controller.execute('find', { tabId: 7, name: 'missing' });
+  assert.equal(empty.matched, 0);
+  assert.deepEqual(empty.elements, []);
+});
+
+test('observation preserves pagination and find refs but never restores them after navigation', async () => {
+  let navigate = false;
+  const nodes = Array.from({ length: 250 }, (_, i) => ({ role: { value: 'button' }, name: { value: `Item ${i}` }, backendDOMNodeId: i + 1 }));
+  const { controller, listeners } = fixture({ 'Accessibility.getFullAXTree': () => {
+    if (navigate) listeners.event({ tabId: 7 }, 'DOM.documentUpdated', {});
+    return { nodes };
+  } });
+  await controller.execute('claim', { tabId: 7 });
+  const first = await controller.execute('snapshot', { tabId: 7, maxElements: 1 });
+  const found = await controller.execute('find', { tabId: 7, role: 'button', maxResults: 1 });
+  const state = controller.attached.get(7);
+  const signal = new AbortController().signal;
+  assert.equal((await controller.observeDiff(7, signal)).elements, 200);
+  assert.deepEqual(state.findRefs, [found.elements[0].ref]);
+  const next = await controller.execute('snapshot', { tabId: 7, snapshotId: first.snapshotId, offset: 1 });
+  assert.equal(next.elements[0].name, 'Item 1');
+  const revision = state.revision;
+  navigate = true;
+  await assert.rejects(controller.observeDiff(7, signal), /PAGE_CHANGED/);
+  assert.equal(state.revision, revision + 1);
+  assert.equal(state.refs.size, 0);
+  assert.equal(state.snapshot, null);
+});
+
+test('find counts all matches, evicts only returned refs and masks secrets in find and diff', async () => {
+  const nodes = Array.from({ length: 10000 }, (_, i) => ({ role: { value: 'button' }, name: { value: `Item ${i}` }, backendDOMNodeId: i + 1 }));
+  const { controller } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }) });
+  await controller.execute('claim', { tabId: 7 });
+  const state = controller.attached.get(7);
+  state.findRefs = Array.from({ length: 5000 }, (_, i) => `old-${i}`);
+  for (const ref of state.findRefs) state.refs.set(ref, {});
+  const signal = new AbortController().signal;
+  await controller.observeDiff(7, signal);
+  controller.rememberSecret(7, 'hidden-word');
+  nodes[0].name.value = 'hidden-word';
+  const found = await controller.execute('find', { tabId: 7, role: 'BUTTON', maxResults: 2 });
+  assert.equal(found.matched, 10000);
+  assert.equal(found.truncated, true);
+  assert.deepEqual(found.elements.map(e => e.name), ['••••', 'Item 1']);
+  assert.equal(state.refs.size, 5000);
+  assert.equal(state.findRefs[0], 'old-2');
+  assert.equal(state.refs.has('old-1'), false);
+  const diff = await controller.observeDiff(7, signal);
+  assert.equal(diff.added, 1);
+  assert.doesNotMatch(JSON.stringify(diff), /hidden-word/);
 });
 
 test('observe diff reports a baseline first and then only what changed', async () => {

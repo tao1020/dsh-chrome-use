@@ -263,10 +263,10 @@ try {
   const reportedVersion = await workerEval('chrome.runtime.getManifest().version');
   check(reportedVersion === packageVersion, `the running extension reports version ${reportedVersion}, but package.json says ${packageVersion}`);
 
-  const tabId = await workerEval(`(async () => {
-    const url = ${JSON.stringify(pageUrl)};
+  const readyTab = (targetUrl, active) => workerEval(`(async () => {
+    const url = ${JSON.stringify(targetUrl)};
     const [existing] = await chrome.tabs.query({ url });
-    const tab = existing ?? await chrome.tabs.create({ url, active: true });
+    const tab = existing ?? await chrome.tabs.create({ url, active: ${active} });
     for (let attempt = 0; attempt < 100; attempt += 1) {
       const current = await chrome.tabs.get(tab.id);
       if (current.status === 'complete' && current.url === url) return current.id;
@@ -274,6 +274,7 @@ try {
     }
     throw new Error('the page did not finish loading: ' + url);
   })()`);
+  const tabId = await readyTab(pageUrl, true);
   check(Number.isSafeInteger(tabId), 'the service worker did not return a usable tab id');
 
   // offscreen.html is shipped with the extension and importing it only adds a
@@ -305,7 +306,18 @@ try {
 
   // Drive actions exactly as the bridge does: execute(action, args) validates
   // the same argument schema the chrome_* tools advertise.
-  const action = (name, args) => driverEval(`globalThis.__dshIntegration.execute(${JSON.stringify(name)}, ${JSON.stringify(args)})`);
+  let actionNumber = 0;
+  const action = async (name, args) => {
+    const step = ++actionNumber;
+    const start = performance.now();
+    try {
+      return await driverEval(`globalThis.__dshIntegration.execute(${JSON.stringify(name)}, ${JSON.stringify(args)})`);
+    } catch (error) {
+      throw new Error(`step ${step} chrome_${name} (tab ${args.tabId}): ${error.message}`, { cause: error });
+    } finally {
+      if (process.env.DSH_INTEGRATION_TIMINGS === '1') console.log(JSON.stringify({ step, name, ms: Math.round(performance.now() - start) }));
+    }
+  };
   const pageEval = async expression => {
     const answer = await driverEval(`globalThis.__dshIntegration.command(${tabId}, 'Runtime.evaluate', {
       expression: ${JSON.stringify(expression)},
@@ -439,7 +451,7 @@ try {
   await driverEval(`(async () => {
     for (let attempt = 0; attempt < 100; attempt += 1) {
       const answer = await globalThis.__dshIntegration.command(${JSON.stringify(tabId)}, 'Runtime.evaluate', {
-        expression: "document.querySelector('#inner')?.contentDocument?.readyState === 'complete'",
+        expression: "(doc => doc?.URL === location.origin + '/editors' && doc.readyState === 'complete' && !!doc.querySelector('#plain'))(document.querySelector('#inner')?.contentDocument)",
         returnByValue: true,
       }, new AbortController().signal);
       if (answer?.result?.value) return true;
@@ -518,10 +530,7 @@ try {
   // instance directly; it starts in the product default (foreground).
   const setForegroundMode = value => driverEval(`globalThis.__dshIntegration.foregroundMode = ${value}`);
   await setForegroundMode(false);
-  const backgroundTab = await workerEval(`(async () => {
-    const tab = await chrome.tabs.create({ url: ${JSON.stringify(backgroundUrl)}, active: false });
-    return tab.id;
-  })()`);
+  const backgroundTab = await readyTab(backgroundUrl, false);
   const getActiveTab = () => workerEval(`(async () => {
     const target = await chrome.tabs.get(${tabId});
     return (await chrome.tabs.query({ active: true, windowId: target.windowId }))[0]?.id;

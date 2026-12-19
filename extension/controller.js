@@ -365,6 +365,44 @@ const PROTECTION_MS = 15 * 60 * 1000;
 const SECRET_MS = 15000;
 const OBSERVED_ACTIONS = new Set(['click', 'fill', 'fill_many', 'select', 'key', 'paste', 'upload', 'drag', 'scroll', 'scroll_to', 'evaluate']);
 
+// Opaque 128-bit identifiers repeat on every row. Use unpadded base64url
+// instead of UUID text, without reducing the random space or keeping counters.
+function snapshotKey() {
+  return btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))))
+    .replaceAll('+', '-').replaceAll('/', '_').slice(0, 22);
+}
+
+function listedNode(node) {
+  return !node.ignored && !['none', 'generic', 'InlineTextBox', 'StaticText'].includes(node.role?.value);
+}
+
+// Keep full labels for unique re-binding, but never retain input values or
+// the rest of the CDP tree for pagination.
+function axRecord(node, scrub) {
+  const record = { frameId: node.frameId, backendNodeId: node.backendDOMNodeId, role: node.role?.value, name: node.name?.value };
+  // A paged snapshot outlives the secret window. Never use the masked
+  // display string for re-binding: it could match a different control.
+  if (scrub) {
+    const displayName = scrub(record.name);
+    if (displayName !== record.name) record.displayName = displayName;
+  }
+  for (const p of node.properties ?? []) {
+    if (['checked', 'disabled', 'expanded', 'selected', 'required'].includes(p.name)) record[p.name] = p.value.value;
+  }
+  return record;
+}
+
+function axEntry(state, record, ref) {
+  const { frameId, backendNodeId, role, name, displayName, ...properties } = record;
+  const entry = { role: clip(role, 80), name: clip(displayName ?? name, 1000) };
+  if (ref && backendNodeId) {
+    if (!state.refs.has(ref)) state.refs.set(ref, { backendNodeId, role: String(role ?? ''), name: String(name ?? '') });
+    entry.ref = ref;
+  }
+  if (frameId && state.mainFrameId && frameId !== state.mainFrameId) entry.frame = true;
+  return Object.assign(entry, properties);
+}
+
 export class BrowserController {
   constructor(api, detached = () => {}) {
     this.api = api;
@@ -1986,11 +2024,22 @@ export class BrowserController {
     state.secrets.push({ value: text, expires: now + SECRET_MS });
   }
 
+  secretMask(tabId) {
+    const stored = this.attached.get(tabId)?.secrets;
+    if (!stored?.length) return null;
+    const now = Date.now();
+    const secrets = stored.filter(item => item.expires > now);
+    if (!secrets.length) return null;
+    return value => typeof value === 'string'
+      ? secrets.reduce((text, item) => text.replaceAll(item.value, '••••'), value) : value;
+  }
+
   // Mask anything remembered as secret in the outputs that carry page text.
   redactResult(tabId, action, result) {
     if (!result || typeof result !== 'object') return result;
-    const scrub = value => this.redact(tabId, value);
-    if (action === 'snapshot') {
+    const scrub = this.secretMask(tabId);
+    if (!scrub) return result;
+    if (action === 'snapshot' || action === 'find') {
       const elements = Array.isArray(result.elements)
         ? result.elements.map(entry => (entry && typeof entry === 'object'
           ? { ...entry, name: scrub(entry.name), value: scrub(entry.value) }
@@ -2008,15 +2057,6 @@ export class BrowserController {
       if (typeof result.body === 'string') return { ...result, body: scrub(result.body) };
     }
     return result;
-  }
-
-  redact(tabId, output) {
-    if (typeof output !== 'string' || !output) return output;
-    const state = this.attached.get(tabId);
-    const now = Date.now();
-    const secrets = (state?.secrets ?? []).filter(item => item.expires > now);
-    if (!secrets.length) return output;
-    return secrets.reduce((text, item) => text.split(item.value).join('••••'), output);
   }
 
   async documentToken(tabId, signal) {
@@ -2062,23 +2102,14 @@ export class BrowserController {
   async observeDiff(tabId, signal) {
     const state = this.attached.get(tabId);
     if (!state) return { obs: 'unavailable' };
-    // The observation is an internal read: keep the caller's refs and revision
-    // valid, or the very ref it just clicked would turn stale.
-    const savedRefs = new Map(state.refs);
-    const savedRevision = state.revision;
-    const savedSnapshotId = state.snapshotId;
-    let snapshot;
-    try {
-      snapshot = await this.perform('snapshot', { tabId, maxElements: 200 }, signal);
-    } finally {
-      state.refs = savedRefs;
-      state.revision = savedRevision;
-      state.snapshotId = savedSnapshotId;
-    }
+    // Never restore state across an await: a navigation may have invalidated it.
+    const snapshot = await this.perform('snapshot', { tabId, maxElements: 200 }, signal, { observation: true });
+    const mask = elements => this.redactResult(tabId, 'snapshot', { elements }).elements;
     const before = state.obsBaseline;
-    state.obsBaseline = snapshot.elements;
-    if (!before) return { obs: 'baseline', elements: snapshot.elements.length, note: 'First observation: this is the baseline; later actions report what changed.' };
-    const diff = this.diffEntries(before, snapshot.elements);
+    const after = mask(snapshot.elements);
+    state.obsBaseline = after;
+    if (!before) return { obs: 'baseline', elements: after.length, note: 'First observation: this is the baseline; later actions report what changed.' };
+    const diff = this.diffEntries(mask(before), after);
     const shown = diff.lines.slice(0, 60);
     return {
       obs: diff.lines.length ? 'changed' : 'unchanged',
@@ -2187,22 +2218,6 @@ export class BrowserController {
     signal.throwIfAborted();
     const tabId = args.tabId;
     const cdp = (method, params = {}) => this.command(tabId, method, params, signal);
-    const bindRef = (state, node, prefix, index) => {
-      if (!node.backendDOMNodeId) return undefined;
-      const ref = `${prefix}-${index}`;
-      // Role and name let a later command rebind the ref when a re-render
-      // replaces the node without navigating.
-      if (!state.refs.has(ref)) state.refs.set(ref, { backendNodeId: node.backendDOMNodeId, role: String(node.role?.value ?? ''), name: String(node.name?.value ?? '') });
-      return ref;
-    };
-    const axEntry = (node, ref) => {
-      const entry = { role: clip(node.role?.value, 80), name: clip(node.name?.value, 1000) };
-      if (ref) entry.ref = ref;
-      // Input values are intentionally omitted; names and roles suffice for targeting.
-      const properties = (node.properties ?? []).filter(p => ['checked', 'disabled', 'expanded', 'selected', 'required'].includes(p.name));
-      for (const p of properties) entry[p.name] = p.value.value;
-      return entry;
-    };
     if (action === 'tabs') {
       const tabs = await bounded(this.api.tabs.query({}), signal, 'tabs.query');
       return { tabs: tabs.filter(tab => /^https?:\/\//.test(tab.url ?? '')).map(tab => ({ tabId: tab.id, windowId: tab.windowId ?? null, title: clip(tab.title, 300), url: clip(tab.url, 4096), attached: this.attached.has(tab.id) })) };
@@ -2360,14 +2375,14 @@ export class BrowserController {
     if (action === 'fill_many') return this.fillMany(tabId, args, signal, options);
     if (action === 'snapshot') {
       const state = this.attached.get(tabId);
-      const tab = await bounded(this.api.tabs.get(tabId), signal, 'tabs.get');
-      const page = { tabId, url: clip(tab.url, 4096), title: clip(tab.title, 300) };
+      const observation = options.observation === true;
+      const page = { tabId, url: clip(tabInfo.url, 4096), title: clip(tabInfo.title, 300) };
       if (args.snapshotId && args.format && args.format !== 'ax') throw new Error('SNAPSHOT_SCOPE: snapshotId requires an AX snapshot');
       if ((args.format === 'text' || args.format === 'markdown') && args.offset !== undefined) {
         throw new Error('SNAPSHOT_SCOPE: offset only applies to the AX snapshot; text and markdown always start at the top of the page');
       }
-      const challenge = args.snapshotId ? state.challenge : await this.challenge(tabId, signal);
-      state.challenge = challenge;
+      const challenge = args.snapshotId || observation ? state.challenge : await this.challenge(tabId, signal);
+      if (!observation) state.challenge = challenge;
       if (args.format === 'text' || args.format === 'markdown') {
         const revision = state.revision;
         const result = await cdp('Runtime.evaluate', { expression: args.format === 'text' ? TEXT_EXPRESSION : `(${MARKDOWN_FN})(document.body, 100000, true)`, returnByValue: true });
@@ -2391,9 +2406,11 @@ export class BrowserController {
           throw new Error('SNAPSHOT_SCOPE: set region and includeFrames on the first page only');
         }
       } else {
-        state.refs.clear();
-        state.findRefs = [];
-        state.snapshot = null;
+        if (!observation) {
+          state.refs.clear();
+          state.findRefs = [];
+          state.snapshot = null;
+        }
         const includeFrames = !args.region && args.includeFrames !== false;
         let region;
         if (args.region) {
@@ -2405,22 +2422,24 @@ export class BrowserController {
           region === undefined ? cdp('Accessibility.getFullAXTree') : cdp('Accessibility.queryAXTree', { backendNodeId: region }),
           includeFrames ? this.frameTree(tabId, signal).catch(error => {
             signal.throwIfAborted();
-            if (state.revision !== revision) throw error;
+            if (state.revision !== revision) throw new Error('PAGE_CHANGED: take a fresh snapshot', { cause: error });
             skippedFrames++;
             return [];
           }) : [],
         ]);
+        if (state.revision !== revision || state.frameRevision !== frameRevision) throw new Error('PAGE_CHANGED: take a fresh snapshot');
         const { nodes } = tree;
-        const pool = nodes.filter(node => !node.ignored && !['none', 'generic', 'InlineTextBox', 'StaticText'].includes(node.role?.value)
-          && (region === undefined || node.backendDOMNodeId !== region)
-          && (includeFrames || !node.frameId || !state.mainFrameId || node.frameId === state.mainFrameId))
-          .map(node => ({
-            frameId: node.frameId, backendDOMNodeId: node.backendDOMNodeId, role: { value: node.role?.value }, name: { value: node.name?.value },
-            properties: (node.properties ?? []).filter(property => ['checked', 'disabled', 'expanded', 'selected', 'required'].includes(property.name)),
-          }));
+        const pool = [];
+        const scrub = this.secretMask(tabId);
+        for (const node of nodes) {
+          if (!listedNode(node) || (region !== undefined && node.backendDOMNodeId === region)) continue;
+          if (!includeFrames && node.frameId && state.mainFrameId && node.frameId !== state.mainFrameId) continue;
+          pool.push(axRecord(node, scrub));
+          if (observation && pool.length === limit) break;
+        }
         const frameTotals = [];
         let total = pool.length;
-        const counts = await this.readSnapshotFrames(frames, frame => this.frameCount(tabId, frame, signal), signal);
+        const counts = observation && total === limit ? [] : await this.readSnapshotFrames(frames, frame => this.frameCount(tabId, frame, signal), signal);
         for (const [index, count] of counts.entries()) {
           if (count.status === 'rejected') skippedFrames++;
           else if (count.value > 0) {
@@ -2429,7 +2448,7 @@ export class BrowserController {
           }
         }
         if (state.revision !== revision) throw new Error('PAGE_CHANGED: take a fresh snapshot');
-        snapshot = { id: crypto.randomUUID(), expiresAt: Date.now() + 60000, pool, frameTotals, total, skippedFrames, region: args.region };
+        snapshot = { id: observation ? undefined : snapshotKey(), expiresAt: Date.now() + 60000, pool, frameTotals, total, skippedFrames, region: args.region };
       }
       const { id: prefix, pool, frameTotals, total } = snapshot;
       let { skippedFrames } = snapshot;
@@ -2444,10 +2463,7 @@ export class BrowserController {
       if (state.revision !== revision || state.frameRevision !== frameRevision || (args.snapshotId && snapshot !== state.snapshot)) throw new Error('PAGE_CHANGED: take a fresh snapshot');
       const entries = [];
       for (let index = offset; index < Math.min(end, pool.length); index += 1) {
-        const node = pool[index];
-        const entry = axEntry(node, bindRef(state, node, prefix, index));
-        if (node.frameId && state.mainFrameId && node.frameId !== state.mainFrameId) entry.frame = true;
-        entries.push(entry);
+        entries.push(axEntry(state, pool[index], observation ? undefined : `${prefix}-${index}`));
       }
       for (const [position, row] of frameRows.entries()) {
         if (row.status === 'rejected' || !row.value.contextId) {
@@ -2456,6 +2472,10 @@ export class BrowserController {
         }
         const { frame, start } = framePages[position];
         for (const item of row.value.items) {
+          if (observation) {
+            entries.push({ role: item.role, name: item.name });
+            continue;
+          }
           const index = start + item.index;
           const ref = `${prefix}-${index}`;
           const prior = state.refs.get(ref);
@@ -2463,6 +2483,7 @@ export class BrowserController {
           entries.push({ ref, role: prior?.role ?? item.role, name: prior?.name ?? item.name, frame: true, frameUrl: clip(frame.url, 300) });
         }
       }
+      if (observation) return { elements: entries };
       const truncated = total > offset + limit;
       if (!args.snapshotId && truncated) state.snapshot = snapshot;
       const healed = state.healed ?? 0;
@@ -2477,22 +2498,28 @@ export class BrowserController {
       if (state.revision !== revision) throw new Error('PAGE_CHANGED: take a fresh snapshot');
       const name = args.name?.toLowerCase();
       const role = args.role?.toLowerCase();
-      const matched = nodes.filter(node => !node.ignored && node.backendDOMNodeId && !['none', 'generic', 'InlineTextBox', 'StaticText'].includes(node.role?.value))
-        .filter(node => (!role || String(node.role?.value ?? '').toLowerCase() === role) && (!name || String(node.name?.value ?? '').toLowerCase().includes(name)));
       const max = args.maxResults ?? 20;
+      let matched = 0;
+      const hits = [];
+      for (const node of nodes) {
+        if (!listedNode(node) || !node.backendDOMNodeId) continue;
+        if (role && String(node.role?.value ?? '').toLowerCase() !== role) continue;
+        if (name && !String(node.name?.value ?? '').toLowerCase().includes(name)) continue;
+        matched++;
+        if (hits.length < max) hits.push(node);
+      }
       // Find adds refs without clearing the map, so a long session must not grow it forever.
       state.findRefs ??= [];
-      for (const ref of state.findRefs.splice(0, Math.max(0, state.findRefs.length + Math.min(max, matched.length) - 5000))) state.refs.delete(ref);
+      for (const ref of state.findRefs.splice(0, Math.max(0, state.findRefs.length + hits.length - 5000))) state.refs.delete(ref);
       const prefix = crypto.randomUUID().slice(0, 8);
-      const elements = matched.slice(0, max).map((node, index) => {
-        const ref = bindRef(state, node, prefix, index);
+      const elements = hits.map((node, index) => {
+        const ref = `${prefix}-${index}`;
         state.findRefs.push(ref);
-        const entry = axEntry(node, ref);
-        if (node.frameId && state.mainFrameId && node.frameId !== state.mainFrameId) entry.frame = true;
-        return entry;
+        return axEntry(state, axRecord(node), ref);
       });
       const tab = await bounded(this.api.tabs.get(tabId), signal, 'tabs.get');
-      return { tabId, url: clip(tab.url, 4096), title: clip(tab.title, 300), matched: matched.length, elements, truncated: matched.length > max };
+      if (state.revision !== revision) throw new Error('PAGE_CHANGED: take a fresh snapshot');
+      return { tabId, url: clip(tab.url, 4096), title: clip(tab.title, 300), matched, elements, truncated: matched > max };
     }
     if (action === 'batch') return this.batch(tabId, args, signal, options);
     if (action === 'handoff') return this.handoff(tabId, args, signal);
