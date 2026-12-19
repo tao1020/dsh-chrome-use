@@ -1,5 +1,6 @@
 import { registerSettings } from './settings.js';
 import { registerCatalog } from './tool-catalog.js';
+import { previewInfo } from './preview-info.js';
 import { renderAx } from '../extension/ax-render.js';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, sep } from 'node:path';
@@ -247,6 +248,7 @@ export async function apply(ctx) {
         const bytes = Buffer.from(data, 'base64');
         const signature = format === 'jpeg' ? [0xff, 0xd8, 0xff] : [137,80,78,71,13,10,26,10];
         if (bytes.toString('base64') !== data || !bytes.subarray(0, signature.length).equals(Buffer.from(signature))) throw new Error('INVALID_SCREENSHOT');
+        const preview = args.preview ? previewInfo(bytes, result, args.maxWidth) : {};
         exec.signal.throwIfAborted();
         const directory = join(stateDir, 'screenshots');
         await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -255,7 +257,7 @@ export async function apply(ctx) {
         const path = join(directory, `${randomUUID()}.${extension}`);
         await writeFile(path, bytes, { mode: 0o600, flag: 'wx' });
         const kind = args.fullPage ? 'full page' : args.ref || args.selector ? 'element' : 'viewport';
-        const saved = { path, mimeType, bytes: bytes.length, kind, note: `${kind} screenshot saved locally. Files remain until you remove them.` };
+        const saved = { path, mimeType, bytes: bytes.length, kind, ...preview, note: `${kind} screenshot saved locally. Files remain until you remove them.` };
         if (!args.inline) return saved;
         let attachments;
         try { attachments = ctx.get?.('attachments'); } catch { attachments = undefined; }

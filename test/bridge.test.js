@@ -71,6 +71,16 @@ for (const supported of [false, true]) {
   });
 }
 
+test('legacy workers never receive a preview request as a full-resolution capture', async t => {
+  const bridge = await fixture(t);
+  const { ws } = await pair(bridge);
+  const { sent } = hold(ws, () => false);
+  await bridge.call('claim', { tabId: 7 }, 'a');
+  await bridge.call('screenshot', { tabId: 7 }, 'a');
+  await assert.rejects(bridge.call('screenshot', { tabId: 7, preview: true }, 'a'), /ACTION_NOT_ALLOWED/);
+  assert.deepEqual(sent.map(item => item.action), ['claim', 'screenshot']);
+});
+
 test('content continuations never silently restart on a legacy peer', async t => {
   const bridge = await fixture(t);
   const { ws } = await pair(bridge);

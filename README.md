@@ -90,6 +90,14 @@ DSH_CHROME_USE_PORT=18793 DSH_CHROME_USE_NAME=Codex dsh
 
 加载额外工具需要一次调用。经常使用全部工具、宿主清单固定或不支持动态声明时，保留默认模式。缺少 `tools.include` 时自动使用静态注册；取消环境变量也能恢复静态模式。不需要升级扩展。
 
+### 需要看布局时再截图
+
+读文字用 `chrome_content`，定位控件用 `chrome_snapshot` 或 `chrome_find`。需要检查颜色、布局或图形时，先给 `chrome_screenshot` 传 `{"tabId":7,"preview":true,"selector":"#chart"}`。可用主文档 `ref` 代替唯一选择器；两者都省略则截当前视口。预览不会滚动。目标不在屏幕内时，先确认是否需要滚动。预览要求支持该能力的扩展、可用的隔离环境和未捏合缩放的视口。
+
+预览是 PNG，长边最多 1280 像素，总计最多 72 万像素。`maxWidth` 可进一步限制输出像素宽度。`pageRect` 是截图当时的文档 CSS 坐标，`pixelWidth`、`pixelHeight` 是图片实际像素。不要把图片坐标直接用于点击。`partial` 为真表示只截了目标的一部分。遮挡检查只采样几个点，截图仍可能包含其他内容和敏感信息。默认只保存到本机；`inline:true` 还会把图片发给支持图片的模型。
+
+需要原始细节时省略 `preview` 和 `maxWidth`。整页、JPEG 和 `quality` 只走原有截图路径，原有元素截图可能滚动页面。预览失败不会自动改截整页或原图。
+
 ### 续读长文和表格
 
 只需要一段时，给 `chrome_content` 传 `selector` 和 `maxChars`。要完整核对，第一次传 `{"tabId":7,"selector":"article","format":"text","contentId":"new","maxChars":20000}`。若 `truncated` 为真，下一次只传同一 `tabId`、返回的 `contentId`、`offset`（用上次的 `nextOffset`）和可选的 `maxChars`。按顺序拼接 `content`，不要加分隔符。检查编号一致、偏移连续，最后长度应等于 `chars`（UTF-16 单元）。普通读取若 `truncated` 为真但没有编号，须从头开启续读。
@@ -302,6 +310,8 @@ Opt in with `baselineId: "new"` on `chrome_snapshot`. Pass the latest returned I
 `chrome_batch` with `plan: true` runs on one document. `when` skips only its step on a miss. `target: {role, name}` replaces `args.ref` for click, fill or select and requires one exact main-frame match. For an assert step use `checks` instead of args to run 1–4 immediate checks in parallel, each with one of `text`, `selector`, `urlContains`. Use a separate wait for delayed changes. Each condition, lookup and parallel check counts toward the 12-operation limit. Allow implicit assert/find in restricted deployments. No predicates, navigation continuation or legacy downgrade. Inspect skipped steps, partial input and verification failures; never replay an uncertain batch. There is no rollback.
 
 Only the default (DSH) bridge writes the default port's `port.json`. When several harnesses run at once, give each one its own `DSH_CHROME_USE_PORT` and keep that value: the pairings then stay independent and cannot be invalidated by startup order.
+
+Prefer content and snapshots for text and controls. For layout checks, use `chrome_screenshot` with `preview:true` and optionally a visible main-document ref or unique selector. It captures a PNG without scrolling (up to 1280 pixels per edge and 720,000 pixels total). `pageRect` uses document CSS coordinates, not input coordinates. `partial` flags clipping; sampled visibility checks cannot exclude all overlays. Omit preview for full detail, full-page or JPEG capture. Only use `inline:true` if sending the image to the model is appropriate.
 
 For a frozen `chrome_content` read, pass `contentId: "new"` and optionally a selector. For a table, select one HTML table and set `format: "table"`. Continue with only `tabId`, returned `contentId`, `offset: nextOffset` and optional `maxChars`. Concatenate without separators before parsing JSON. Only loaded DOM rows are included; spans are not expanded. On expiry discard all chunks and restart. Limit: one million UTF-16 units per extraction, 60 seconds, one per tab. Older extensions support only ordinary reads.
 

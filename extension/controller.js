@@ -5,6 +5,7 @@ import { PageRefs, resetReferences } from './page-refs.js';
 import { clearSnapshot, pagination } from './snapshot-cache.js';
 import { clearBaseline, projectSnapshot } from './ax-delta.js';
 import { clearContent, readContent } from './content-pages.js';
+import { capturePreview } from './visual-preview.js';
 import { FRAME_COUNT, frameCollect, frameLookup } from './frame-targets.js';
 export { frameCollect };
 import { assertCurrentRef, originallyUnique, RebindCandidates } from './reference-safety.js';
@@ -1645,7 +1646,8 @@ export class BrowserController {
 
   async execute(action, raw, signal = new AbortController().signal, options = {}) {
     const tabId = Number.isSafeInteger(raw?.tabId) ? raw.tabId : undefined;
-    const source = action === 'content' || (action === 'snapshot' && raw?.baselineId) ? this.attached.get(tabId) : undefined;
+    const source = action === 'content' || (action === 'snapshot' && raw?.baselineId) || (action === 'screenshot' && raw?.preview)
+      ? this.attached.get(tabId) : undefined;
     const { revision, frameRevision, urlRevision, secrets } = source ?? {};
     const waitStarted = options.stats && ['wait', 'assert', 'wait_response'].includes(action) ? performance.now() : undefined;
     try {
@@ -2960,6 +2962,7 @@ export class BrowserController {
     if (action === 'screenshot') {
       if (args.fullPage && (args.ref || args.selector)) throw new Error('SCREENSHOT_TARGET: fullPage cannot be combined with ref or selector');
       if (args.ref && args.selector) throw new Error('SCREENSHOT_TARGET: give only one of ref or selector');
+      if (args.preview) return capturePreview(this, args, signal);
       const format = args.format ?? 'png';
       const shot = { format, ...(format === 'jpeg' ? { quality: Math.round(args.quality ?? 75) } : {}) };
       // Downscaling keeps inline screenshots small: clip.scale is the only knob

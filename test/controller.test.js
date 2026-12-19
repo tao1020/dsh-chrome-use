@@ -1511,6 +1511,32 @@ test('screenshot downscales with maxWidth and passes jpeg options through', asyn
   assert.equal(viewport.format, 'jpeg');
 });
 
+test('preview budgets physical pixels, validates target modes and discards navigation during capture', async () => {
+  let navigate = false;
+  const { controller, calls, listeners } = fixture({
+    'Runtime.evaluate': params => params.uniqueContextId ? { result: { value: { x: 10, y: 201, width: 1200, height: 800, dpr: 2, partial: false } } } : { result: { value: true } },
+    'Page.captureScreenshot': ({ clip }) => {
+      if (navigate) listeners.event({ tabId: 7 }, 'Page.navigatedWithinDocument', { frameId: 'main' });
+      assert.ok(clip.scale <= 0.25);
+      assert.equal(clip.y, 201);
+      return { data: 'png' };
+    },
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const state = controller.attached.get(7);
+  Object.assign(state, { mainFrameId: 'main', domWorld: { id: 42, uniqueId: 'preview' }, domContext: 42 });
+  const shoot = opts => controller.execute('screenshot', { tabId: 7, preview: true, maxWidth: 600, ...opts });
+  for (const opts of [{ quality: 80 }, { fullPage: true }, { format: 'jpeg' }, { ref: 'x', selector: '#x' }]) {
+    await assert.rejects(shoot(opts), /SCREENSHOT_TARGET/);
+  }
+  assert.equal(calls.filter(([method]) => method === 'Page.captureScreenshot').length, 0);
+  const result = await shoot();
+  assert.deepEqual(result.pageRect, { x: 10, y: 201, width: 1200, height: 800 });
+  navigate = true;
+  await assert.rejects(shoot(), /PAGE_CHANGED/);
+  assert.equal(calls.filter(([method]) => method === 'Page.captureScreenshot').length, 2);
+});
+
 test('a click reports the tab it opened and stops listening afterwards', async () => {
   const { controller, api } = fixture();
   let created;

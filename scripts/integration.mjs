@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { previewInfo } from '../src/preview-info.js';
 // Exercises the whole action chain claim -> fill -> click -> wait -> assert
 // against a real headless Chrome, the real unpacked extension and the fixture
 // server, with no network access.
@@ -336,6 +337,64 @@ try {
   })()`);
 
   await action('claim', { tabId });
+  await action('emulate', { tabId, width: 1200, height: 800, deviceScaleFactor: 2 });
+  try {
+    await pageEval(`(() => {
+      const probe = document.createElement('button');
+      probe.id = 'preview-probe';
+      probe.setAttribute('aria-label', 'Preview probe');
+      probe.style.cssText = 'position:absolute;left:30px;top:1700px;width:300px;height:150px;background:rgb(17,187,51);border:0;margin:0;border-radius:0;z-index:99999';
+      document.body.append(probe);
+      scrollTo({top:1500,behavior:'instant'});
+      return true;
+    })()`);
+    const scroll = await pageEval('scrollY');
+    const probeY = await pageEval(`document.getElementById('preview-probe').getBoundingClientRect().top + scrollY`);
+    check(scroll > 0, 'preview fixture did not scroll');
+    const raw = await action('screenshot', { tabId });
+    const viewport = await action('screenshot', { tabId, preview: true });
+    const ref = (await action('find', { tabId, role: 'button', name: 'Preview probe' })).elements[0]?.ref;
+    check(ref, 'preview target absent');
+    const target = await action('screenshot', { tabId, ref, preview: true, maxWidth: 240 });
+    const info = previewInfo(Buffer.from(target.data, 'base64'), target, 240);
+    const view = previewInfo(Buffer.from(viewport.data, 'base64'), viewport);
+    check(view.pageRect.y === scroll && info.pageRect.y === probeY && info.pixelWidth === 240 && info.pixelHeight === 120 && !info.partial,
+      'unexpected scrolled DPR=2 capture: ' + JSON.stringify({ scroll, info, view }));
+    const pixel = await driverEval(`(async () => {
+      const data = Uint8Array.from(atob(${JSON.stringify(target.data)}), c => c.charCodeAt(0));
+      const image = await createImageBitmap(new Blob([data], {type:'image/png'}));
+      const ctx = new OffscreenCanvas(1,1).getContext('2d');
+      ctx.drawImage(image, -120, -60);
+      image.close();
+      return Array.from(ctx.getImageData(0,0,1,1).data);
+    })()`);
+    check(pixel.join(',') === '17,187,51,255' && await pageEval('scrollY') === scroll, `wrong preview pixel or scroll: ${pixel}`);
+    const stats = [raw, viewport, target].map(({ data }) => {
+      const bytes = Buffer.from(data, 'base64');
+      return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20), png: bytes.length, base64: data.length };
+    });
+    console.log('integration: PNG original, preview, local', JSON.stringify(stats));
+    await pageEval(`(() => {
+      const parent = document.createElement('div');
+      parent.id = 'preview-parent';
+      parent.style.cssText = 'position:fixed;top:40px;left:30px;width:110px;height:75px;overflow:hidden;z-index:99999';
+      parent.innerHTML = '<div id="preview-child" style="height:125px;width:300px;background:blue"></div>';
+      document.body.append(parent);
+      return true;
+    })()`);
+    const local = () => action('screenshot', { tabId, selector: '#preview-child', preview: true });
+    const clipped = await local();
+    const clippedInfo = previewInfo(Buffer.from(clipped.data, 'base64'), clipped);
+    check(clippedInfo.partial && clippedInfo.pixelWidth === 220 && clippedInfo.pixelHeight === 150, 'ancestor clip ignored');
+    await pageEval(`document.getElementById('preview-parent').insertAdjacentHTML('beforeend', '<div style="position:absolute;inset:0;background:red"></div>')`);
+    check(await local().then(() => false, e => /SCREENSHOT_OBSCURED/.test(e.message)), 'obscured element was captured');
+    await pageEval(`document.getElementById('preview-parent').insertAdjacentHTML('beforeend', '<div id="preview-child"></div>')`);
+    check(await local().then(() => false, e => /SCREENSHOT_TARGET/.test(e.message)), 'duplicate selector was captured');
+  } finally {
+    await pageEval(`document.querySelector('#preview-parent')?.remove()`);
+    await pageEval(`document.querySelector('#preview-probe')?.remove(); scrollTo(0,0)`);
+    await action('emulate', { tabId, reset: true });
+  }
   const agentProbe = await driverEval(`(async () => {
     const driver = globalThis.__dshIntegration;
     const state = driver.attached.get(${tabId});
