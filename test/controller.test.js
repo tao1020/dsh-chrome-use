@@ -867,7 +867,7 @@ test('wait deep-scans shadow roots on a bounded rhythm while it keeps polling', 
   // A busy page wakes the poll every few milliseconds; before the rhythm existed
   // every one of those wakes ran the full shadow-root walk.
   const wake = setInterval(() => {
-    listeners.event({ tabId: 7 }, 'Runtime.bindingCalled', { name: '__dshChromeDomChanged', executionContextId: 42 });
+    listeners.event({ tabId: 7 }, 'Runtime.bindingCalled', { name: '__dshChromeDomChanged', executionContextId: 42, payload: controller.attached.get(7).domObserver?.token });
   }, 5);
   try {
     await assert.rejects(
@@ -928,7 +928,7 @@ test('a wait shorter than the poll gap still deep-scans after the first round', 
     return {};
   };
   const wake = setInterval(() => {
-    listeners.event({ tabId: 7 }, 'Runtime.bindingCalled', { name: '__dshChromeDomChanged', executionContextId: 42 });
+    listeners.event({ tabId: 7 }, 'Runtime.bindingCalled', { name: '__dshChromeDomChanged', executionContextId: 42, payload: controller.attached.get(7).domObserver?.token });
   }, 5);
   try {
     await assert.rejects(
@@ -2022,6 +2022,78 @@ test('click expectation compares the new text to the pre-click baseline', async 
   assert.deepEqual([result.expectation.matched, result.expectation.before, result.expectation.after], [true, 'Ready', 'Saved']);
 });
 
+test('DOM agent reuses only the current world, rejects old wakeups and stops before release', async () => {
+  let worlds = 0;
+  const { controller, calls, listeners } = fixture({
+    'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main' } } }),
+    'Page.createIsolatedWorld': () => {
+      const id = ++worlds;
+      listeners.event({ tabId: 7 }, 'Runtime.executionContextCreated', { context: { id, uniqueId: `world-${id}`, name: 'dsh-chrome-use-wait', auxData: { type: 'isolated', frameId: 'main' } } });
+      return { executionContextId: id };
+    },
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const state = controller.attached.get(7);
+  const start = () => controller.observeDom(7, state, new AbortController().signal);
+  assert.equal(worlds, 0);
+  const first = await start();
+  await controller.stopObservingDom(7, state);
+  const second = await start();
+  assert.equal(worlds, 1);
+  assert.equal(calls.filter(([method, params]) => method === 'Runtime.evaluate' && params.uniqueContextId === 'world-1').length, 3);
+  assert.equal(calls.filter(([method]) => method === 'Runtime.addBinding').length, 1);
+  const wake = payload => listeners.event({ tabId: 7 }, 'Runtime.bindingCalled', { name: '__dshChromeDomChanged', executionContextId: 1, payload });
+  wake(first.token);
+  assert.equal(second.generation, 0);
+  wake(second.token);
+  assert.equal(second.generation, 1);
+  listeners.event({ tabId: 7 }, 'Runtime.executionContextDestroyed', { executionContextId: 1 });
+  assert.equal(state.domObserver, null);
+  assert.equal((await start()).contextId, 2);
+  await controller.execute('release', { tabId: 7 });
+  assert.equal(state.domObserver, null);
+  const removed = calls.findIndex(([method]) => method === 'Runtime.removeBinding');
+  assert.ok(removed > 0 && removed < calls.findIndex(([method]) => method === 'detach'));
+});
+
+test('DOM agent does not reuse bare numeric IDs and an install error leaves polling usable', async () => {
+  let worlds = 0;
+  let checks = 0;
+  const { controller } = fixture({
+    'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main' } } }),
+    'Page.createIsolatedWorld': () => ({ executionContextId: ++worlds }),
+    'Runtime.evaluate': params => {
+      if (params.contextId === 2 && params.expression.includes('MutationObserver')) throw new Error('context lost');
+      return { result: { value: Boolean(params.contextId) || ++checks === 2 } };
+    },
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const state = controller.attached.get(7);
+  const first = await controller.observeDom(7, state, new AbortController().signal);
+  assert.equal(first.contextId, 1);
+  await controller.stopObservingDom(7, state, first);
+  const result = await controller.execute('wait', { tabId: 7, selector: '#ready', timeoutMs: 1000 });
+  assert.equal(result.gone, false);
+  assert.equal(checks, 2);
+  assert.equal(worlds, 2);
+  assert.equal(state.domObserver, null);
+  assert.equal(state.domContext, null);
+});
+
+test('DOM agent never installs into a world returned after navigation', async () => {
+  const { controller, calls, listeners } = fixture({
+    'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main' } } }),
+    'Page.createIsolatedWorld': () => {
+      listeners.event({ tabId: 7 }, 'Page.frameNavigated', { frame: { id: 'new' } });
+      return { executionContextId: 42 };
+    },
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const state = controller.attached.get(7);
+  assert.equal(await controller.observeDom(7, state, new AbortController().signal), null);
+  assert.ok(!calls.some(([method, params]) => method === 'Runtime.addBinding' || params?.contextId === 42));
+});
+
 test('DOM mutations wake a pending condition and cancellation removes the observer', async () => {
   const { controller, api, calls, listeners } = fixture();
   await controller.execute('claim', { tabId: 7 });
@@ -2047,13 +2119,14 @@ test('DOM mutations wake a pending condition and cancellation removes the observ
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(state.waitEvents.size, 1);
   const wake = new Promise(resolve => { read = resolve; });
-  listeners.event({ tabId: 7 }, 'Runtime.bindingCalled', { name: '__dshChromeDomChanged', executionContextId: 42 });
+  const token = state.domObserver.token;
+  listeners.event({ tabId: 7 }, 'Runtime.bindingCalled', { name: '__dshChromeDomChanged', executionContextId: 42, payload: token });
   await wake;
   signal.abort();
   await assert.rejects(waiting, /CANCELED|AbortError|aborted/i);
   assert.equal(state.waitEvents.size, 0);
   assert.equal(state.domObserver, null);
-  assert.ok(calls.some(([method, params]) => method === 'Runtime.evaluate' && params.expression === 'globalThis.__dshStopObserver?.()'));
+  assert.ok(calls.some(([method, params]) => method === 'Runtime.evaluate' && params.expression === `globalThis.__dshStopObserver?.("${token}")`));
 });
 
 test('assert passes at once and fails with the page still readable', async () => {

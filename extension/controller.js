@@ -8,6 +8,7 @@ import { FRAME_COUNT, frameCollect, frameLookup } from './frame-targets.js';
 export { frameCollect };
 import { assertCurrentRef, originallyUnique, RebindCandidates } from './reference-safety.js';
 import { discardAttachment, navigationEvent, networkIdle, pauseNetwork, waitForTabEvent } from './tab-events.js';
+import { agentEvent, observe, releaseAgent, stop } from './dom-agent.js';
 import { CHALLENGE_FN, DEEP_SELECTOR_HELPER, MARKDOWN_FN, TEXT_EXPRESSION } from './page-content.js';
 import { CDP_INPUT_METHOD, failureFromError, failureSummary } from './failures.js';
 import { fillIndependentFields } from './form-batch.js';
@@ -141,8 +142,6 @@ const sleep = (ms, signal) => new Promise((resolve, reject) => {
   signal?.addEventListener('abort', abort, { once: true });
 });
 
-const DOM_WAIT_BINDING = '__dshChromeDomChanged';
-const DOM_WAIT_WORLD = 'dsh-chrome-use-wait';
 const DEEP_POLL_TAIL_MS = 1000;
 const DEEP_POLL_MIN_GAP_MS = 250;
 
@@ -462,6 +461,7 @@ export class BrowserController {
   async detachTab(tabId, reason = 'released') {
     const state = this.attached.get(tabId);
     clearTimeout(state?.chooserTimer);
+    if (state?.domBindingInstalled || state?.domObserver) await releaseAgent(state, this.command.bind(this, tabId));
     // Release must restore the user's tab even when the caller forgets chrome_emulate reset.
     if (state?.emulation) await this.clearEmulation(tabId, AbortSignal.timeout(1500), true);
     const attached = this.attached.get(tabId) === state && discardAttachment(this.attached, tabId);
@@ -540,9 +540,7 @@ export class BrowserController {
       }
     }
     if (method === 'Page.javascriptDialogClosed') state.dialog = null;
-    if (method === 'Runtime.bindingCalled' && params.name === DOM_WAIT_BINDING && params.executionContextId === state.domObserver?.contextId) {
-      state.domObserver.generation++;
-    }
+    agentEvent(state, method, params);
     for (const listener of state.waitEvents) {
       // One faulty waiter must not hide the event from the others.
       try { listener(method, params); } catch { /* its own promise reports the timeout */ }
@@ -1520,67 +1518,18 @@ export class BrowserController {
   }
 
   async observeDom(tabId, state, signal) {
-    if (!state?.mainFrameId) return null;
-    try {
-      const cdp = (method, params) => this.command(tabId, method, params, signal);
-      const { executionContextId: contextId } = await cdp('Page.createIsolatedWorld', { frameId: state.mainFrameId, worldName: DOM_WAIT_WORLD });
-      if (!Number.isInteger(contextId)) return null;
-      if (!state.domBindingInstalled) {
-        await cdp('Runtime.addBinding', { name: DOM_WAIT_BINDING, executionContextName: DOM_WAIT_WORLD });
-        state.domBindingInstalled = true;
-      }
-      const observer = { contextId, generation: 0 };
-      state.domObserver = observer;
-      const result = await cdp('Runtime.evaluate', {
-        contextId,
-        expression: `(() => {
-          globalThis.__dshStopObserver?.();
-          if (!document.documentElement || typeof globalThis.${DOM_WAIT_BINDING} !== 'function') return false;
-          const stop = () => {
-            clearTimeout(timer);
-            observer.disconnect();
-            removeEventListener('pagehide', stop);
-            delete globalThis.__dshStopObserver;
-          };
-          let notified = 0;
-          const observer = new MutationObserver(() => {
-            const now = performance.now();
-            if (now - notified < 32) return;
-            notified = now;
-            globalThis.${DOM_WAIT_BINDING}('');
-          });
-          const timer = setTimeout(stop, 13000);
-          globalThis.__dshStopObserver = stop;
-          addEventListener('pagehide', stop, { once: true });
-          observer.observe(document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true });
-          return true;
-        })()`,
-        returnByValue: true,
-      });
-      if (result?.result?.value === true) return observer;
-    } catch (error) {
-      if (signal.aborted) throw error;
-    }
-    return null;
+    return observe(state, this.command.bind(this, tabId), signal);
   }
 
   async pauseCondition(state, observer, generation, deadline, signal) {
     const timeout = Math.max(0, Math.min(250, deadline - Date.now()));
     if (!observer) return sleep(timeout, signal);
-    if (observer.generation !== generation) return;
-    await waitForTabEvent(state, (method, params) => {
-      if (method === 'Runtime.bindingCalled' && params.name === DOM_WAIT_BINDING && params.executionContextId === observer.contextId) return true;
-    }, timeout, signal).promise;
+    if (state.domObserver !== observer || observer.generation !== generation) return;
+    await waitForTabEvent(state, () => state.domObserver !== observer || observer.generation !== generation ? true : undefined, timeout, signal).promise;
   }
 
-  async stopObservingDom(tabId, state) {
-    const observer = state?.domObserver;
-    if (!observer || state.detached) return;
-    state.domObserver = null;
-    await this.command(tabId, 'Runtime.evaluate', {
-      contextId: observer.contextId,
-      expression: 'globalThis.__dshStopObserver?.()',
-    }, AbortSignal.timeout(1000)).catch(() => {});
+  async stopObservingDom(tabId, state, observer = state?.domObserver) {
+    return stop(state, this.command.bind(this, tabId), observer);
   }
 
   async waitResponse(tabId, args, signal) {
@@ -2799,6 +2748,7 @@ export class BrowserController {
         return new Error(`WAIT_TIMEOUT: ${timeout}ms (inFlight=${state.networkInFlight}, quiet=${Date.now() - state.lastNetworkActivity}, urls=${urls.join(',')})`);
       };
       let objectId;
+      let observer = null;
       try {
         if (args.ref) {
           try { objectId = await this.element(tabId, args.ref, signal); }
@@ -2817,9 +2767,10 @@ export class BrowserController {
           const before = options.waitBaseline ?? await this.text(tabId, args, signal, cdp, objectId);
           checkAttachment();
           if (!before) throw new Error('WAIT_CHANGED_SOURCE_MISSING: nothing matched when chrome_wait was called; wait for the element with chrome_wait first');
-          const observer = await this.observeDom(tabId, state, signal);
+          observer = await this.observeDom(tabId, state, signal);
           while (true) {
             checkAttachment();
+            if (observer && state.domObserver !== observer) observer = await this.observeDom(tabId, state, signal);
             const generation = observer?.generation;
             const after = await this.text(tabId, args, signal, cdp, objectId);
             checkAttachment();
@@ -2865,7 +2816,6 @@ export class BrowserController {
             await this.pauseCondition(state, observer, generation, deadline, signal);
           }
         }
-        let observer;
         let observed = false;
         const poll = { round: 0, lastDeepAt: 0, startedAt: Date.now() };
         while (true) {
@@ -2916,7 +2866,7 @@ export class BrowserController {
               Math.min(250, deadline - Date.now()), signal).promise;
             continue;
           }
-          if (!observed && (args.selector || args.ref || args.text)) {
+          if ((!observed || (observer && state.domObserver !== observer)) && (args.selector || args.ref || args.text)) {
             observed = true;
             observer = await this.observeDom(tabId, state, signal);
             if (observer) continue;
@@ -2924,7 +2874,7 @@ export class BrowserController {
           await this.pauseCondition(state, observer, generation, deadline, signal);
         }
       } finally {
-        await this.stopObservingDom(tabId, state);
+        if (observer) await this.stopObservingDom(tabId, state, observer);
         if (objectId && !state.detached) await this.command(tabId, 'Runtime.releaseObject', { objectId }, AbortSignal.timeout(1000)).catch(() => {});
       }
     }

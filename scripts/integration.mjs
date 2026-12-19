@@ -336,6 +336,24 @@ try {
   })()`);
 
   await action('claim', { tabId });
+  const agentProbe = await driverEval(`(async () => {
+    const driver = globalThis.__dshIntegration;
+    const state = driver.attached.get(${tabId});
+    const ids = [];
+    for (let i = 0; i < 2; i++) {
+      const signal = AbortSignal.timeout(3000);
+      const agent = await driver.observeDom(${tabId}, state, signal);
+      if (!agent) throw new Error('observer unavailable');
+      try {
+        ids.push(agent.target.uniqueContextId);
+        await driver.command(${tabId}, 'Runtime.evaluate', { expression: 'document.body.toggleAttribute("data-wake-probe")' }, signal);
+        await driver.pauseCondition(state, agent, 0, Date.now() + 1000, signal);
+        if (!agent.generation) throw new Error('missing isolated DOM notification');
+      } finally { await driver.stopObservingDom(${tabId}, state, agent); }
+    }
+    return Boolean(ids[0] && ids[0] === ids[1] && !state.domObserver);
+  })()`);
+  check(agentProbe && await pageEval(`typeof globalThis.__dshChromeDomChanged === 'undefined'`), 'DOM agent was not isolated or reusable');
   const region = await action('snapshot', { tabId, region: 'section', maxElements: 2 });
   check(region.elements.length === 2 && region.snapshotId, 'the scoped accessibility tree did not return a reusable first page');
   const regionTail = await action('snapshot', { tabId, snapshotId: region.snapshotId, offset: region.nextOffset });
