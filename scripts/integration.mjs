@@ -101,31 +101,48 @@ async function freePort() {
 function connect(url) {
   return new Promise((done, fail) => {
     const socket = new WebSocket(url);
+    const opening = setTimeout(() => {
+      fail(new Error('debugger connection timed out'));
+      socket.close();
+    }, 30000);
     const pending = new Map();
     let nextId = 0;
     socket.onmessage = event => {
       const message = JSON.parse(event.data);
       const waiter = pending.get(message.id);
       if (!waiter) return;
-      pending.delete(message.id);
       if (message.error) waiter.reject(new Error(`${message.error.message} (${message.error.code})`));
       else waiter.resolve(message.result);
     };
-    socket.onerror = fail;
+    socket.onerror = () => {
+      clearTimeout(opening);
+      fail(new Error('debugger connection failed'));
+    };
     // A target that goes away must reject its waiters instead of leaving the
     // call pending forever, which would only surface as a job timeout.
     socket.onclose = () => {
+      clearTimeout(opening);
+      fail(new Error('debugger closed before opening'));
       for (const waiter of pending.values()) waiter.reject(new Error('the debugger target closed'));
       pending.clear();
     };
-    socket.onopen = () => done({
-      send: (method, params = {}) => new Promise((res, rej) => {
+    socket.onopen = () => {
+      clearTimeout(opening);
+      const send = (method, params = {}) => new Promise((res, rej) => {
         const id = ++nextId;
-        pending.set(id, { resolve: res, reject: rej });
-        socket.send(JSON.stringify({ id, method, params }));
-      }),
-      close: () => socket.close(),
-    });
+        const finish = settle => value => {
+          clearTimeout(timer);
+          pending.delete(id);
+          settle(value);
+        };
+        const reject = finish(rej);
+        const timer = setTimeout(() => reject(new Error(`debugger ${method} timed out`)), 30000);
+        pending.set(id, { resolve: finish(res), reject });
+        try { socket.send(JSON.stringify({ id, method, params })); }
+        catch (error) { reject(error); }
+      });
+      done({ send, close: () => socket.close() });
+    };
   });
 }
 
@@ -235,33 +252,27 @@ try {
   check(workerTarget, `the background service worker of ${expectedId} never started${stderrTail()}`);
   worker = await connect(workerTarget.webSocketDebuggerUrl);
 
-  // The service worker is only used to verify the extension and to own the
-  // tabs; import() is not available to it, so the controller lives in a page.
-  // Chrome may hand back a context that the worker has already replaced, and
-  // that context answers "chrome is not defined" until the new one is live.
-  // Retry those, but report a real page error at once.
+  // A lost evaluation reply can hide a completed tabs.create or tabs.remove.
+  // Only the read-only startup probe below may be repeated.
   const workerEval = async expression => {
-    let lastError = null;
-    for (let attempt = 0; attempt < 40; attempt += 1) {
-      let answer;
-      try {
-        answer = await worker.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
-      } catch (error) {
-        lastError = new Error(`service worker evaluation failed: ${error.message}`);
-        await sleep(250);
-        continue;
-      }
-      if (!answer.exceptionDetails) return answer.result?.value;
-      const description = answer.exceptionDetails.exception?.description ?? answer.exceptionDetails.text ?? 'evaluate failed';
-      const firstLine = String(description).split('\n')[0];
-      lastError = new Error(`service worker evaluation failed: ${firstLine}`);
-      if (!/chrome is not defined|Cannot find context|Execution context was destroyed|Target closed/i.test(firstLine)) throw lastError;
-      await sleep(250);
-    }
-    throw lastError ?? new Error('service worker evaluation failed');
+    const answer = await worker.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+    if (!answer.exceptionDetails) return answer.result?.value;
+    const description = answer.exceptionDetails.exception?.description ?? answer.exceptionDetails.text ?? 'evaluate failed';
+    throw new Error(`service worker evaluation failed: ${String(description).split('\n')[0]}`);
   };
 
-  const reportedVersion = await workerEval('chrome.runtime.getManifest().version');
+  // Chrome 120 can expose the target before chrome.runtime exists.
+  let reportedVersion;
+  for (let attempt = 0; attempt < 40; attempt++) {
+    try {
+      reportedVersion = await workerEval('globalThis.chrome?.runtime?.getManifest?.()?.version');
+      if (reportedVersion !== undefined) break;
+    } catch (error) {
+      if (!/Cannot find context|Execution context was destroyed/i.test(error.message)) throw error;
+    }
+    await sleep(250);
+  }
+  check(reportedVersion !== undefined, 'service worker runtime did not initialize');
   check(reportedVersion === packageVersion, `the running extension reports version ${reportedVersion}, but package.json says ${packageVersion}`);
 
   const readyTab = (targetUrl, active) => workerEval(`(async () => {
@@ -277,6 +288,11 @@ try {
   })()`);
   const tabId = await readyTab(pageUrl, true);
   check(Number.isSafeInteger(tabId), 'the service worker did not return a usable tab id');
+  if (process.env.DSH_LIVE_SOAK_ROUNDS !== undefined) {
+    const { runLiveSoak } = await import('./live-soak.mjs');
+    await runLiveSoak({ readyTab, workerEval, pageUrl, expectedId, debugPort, readJson, connect,
+      rounds: Number(process.env.DSH_LIVE_SOAK_ROUNDS) });
+  }
 
   // offscreen.html is shipped with the extension and importing it only adds a
   // clipboard message listener, so it is a safe host for the controller module.

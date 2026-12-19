@@ -11,6 +11,7 @@ on:
       - '.github/workflows/old-chrome.yml'
       - 'scripts/smoke-extension.mjs'
       - 'scripts/integration.mjs'
+      - 'scripts/live-soak.mjs'
   workflow_dispatch:
   push:
     tags:
@@ -74,5 +75,6 @@ jobs:
       - name: Exercise isolated fixtures on the minimum Chrome version
         if: github.event_name == 'pull_request'
         env:
+          DSH_LIVE_SOAK_ROUNDS: '1000'
           CHROME_BIN: /tmp/chrome-for-testing/chrome-linux64/chrome
         run: node scripts/integration.mjs
