@@ -12,6 +12,7 @@ export const READY_ACK = 'ready-ack';
 export const AX_DELTA = 'ax-delta-v1';
 export const BATCH_PREFLIGHT = 'batch-preflight-v1';
 export const LOCAL_PLAN = 'local-plan-v1';
+export const PLAN_BUDGET = 'plan-budget-v1';
 // The extension honours a handoff command's own deadline <PRIVYX_PERSON_533EC90E570AC78E> its timeoutSec
 // instead of the generic command deadline; older extensions cut handoff off at DEADLINE_MS.
 export const HANDOFF_WAIT = 'handoff-wait';
@@ -22,7 +23,7 @@ export const CAPABILITIES = [
   PARALLEL_TABS, 'snapshot-region', 'ref-healing', 'network-filters', 'network-mock', 'storage-inspection',
   'subframe-access', 'capability-report', 'background-click', 'fill-many', 'click-expectation',
   'snapshot-cursor', 'command-timings', 'clipboard-paste', 'observe-diff', 'action-batch',
-  'handoff', 'protected-sites', 'emergency-pause', HANDOFF_WAIT, READY_ACK, AX_DELTA, BATCH_PREFLIGHT, LOCAL_PLAN,
+  'handoff', 'protected-sites', 'emergency-pause', HANDOFF_WAIT, READY_ACK, AX_DELTA, BATCH_PREFLIGHT, LOCAL_PLAN, PLAN_BUDGET,
 ];
 // The extension caps how many unread cross-Harness messages one Harness may
 // hold and report. The bridge validates inbox pushes against the same bound.
@@ -153,6 +154,10 @@ export const TOOLS = [
 
   tool('batch', 'Run up to 12 ordered steps {action,args} on one tab. Stop on navigation by default, dialog, incomplete input or error. Inspect results and stoppedAt before continuing; never replay uncertain writes. Use snapshot refs or opt into plan mode.', {
     tabId, plan: { type: 'boolean', description: 'Enable when, target and checks. No predicates or cross-navigation. Budget 12 including checks and lookups.' },
+    budget: { type: 'object', additionalProperties: false, description: 'Plan only. Limit logical operations, worker time including input queue, UTF-8 result bytes or consecutive identical successful reads/skips. Inspect stopped results; never replay.', properties: {
+      operations: { type: 'integer', minimum: 1, maximum: 12 }, timeoutMs: { type: 'integer', minimum: 100, maximum: 12000 },
+      outputBytes: { type: 'integer', minimum: 512, maximum: 1048576 }, noProgress: { type: 'integer', minimum: 2, maximum: 12 },
+    } },
     steps: { type: 'array', minItems: 1, maxItems: 12, items: { type: 'object', required: ['action'], properties: {
       action: { type: 'string', enum: ['click', 'fill', 'fill_many', 'select', 'key', 'hover', 'scroll', 'scroll_to', 'wait', 'assert', 'wait_response', 'paste'] },
       args: { type: 'object', additionalProperties: true, description: 'Tool arguments without tabId.' },
@@ -266,10 +271,12 @@ export function validateArgs(name, args, allowed) {
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('INVALID_URL: only HTTP(S) URLs without embedded credentials are supported');
   }
   if (name === 'chrome_batch') {
+    if (normalized.budget && !normalized.plan) throw new Error('INVALID_ARGUMENT: budget requires plan mode');
     if (normalized.plan && normalized.stopOnNav === false) throw new Error('INVALID_ARGUMENT: plans must stop on navigation');
     normalized.steps = normalized.steps.map((step, index) => prepareStep(step, index, normalized.tabId, allowed, normalized.plan));
     const cost = normalized.steps.reduce((sum, step) => sum + (step.checks?.length ?? 1) + Number(!!step.when) + Number(!!step.target), 0);
-    if (cost > 12) throw new Error('INVALID_ARGUMENT: plan exceeds 12 operations');
+    const limit = normalized.budget?.operations ?? 12;
+    if (cost > limit) throw new Error(`INVALID_ARGUMENT: plan exceeds ${limit} operations`);
     if (!normalized.plan) delete normalized.plan;
   }
   return normalized;

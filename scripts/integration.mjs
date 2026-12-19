@@ -397,6 +397,12 @@ try {
   const planMs = performance.now() - startPlan;
   check(planned.completed && planned.results[1].checks === 2 && await pageEval('window.batchClicks') === 1, 'plan did not verify exactly one click');
   console.log(`integration: isolated counter, 5 individual calls ${singleMs.toFixed(1)}ms, 1 plan ${planMs.toFixed(1)}ms; each clicked once`);
+  await resetCount();
+  const sameRead = { action: 'assert', args: when };
+  const stalled = await action('batch', { tabId, plan: true, budget: { noProgress: 2, operations: 4, outputBytes: 4096 },
+    steps: [sameRead, sameRead, { action: 'click', target }] });
+  check(stalled.stopped === 'no-progress' && stalled.steps === 2 && await pageEval('window.batchClicks') === 0,
+    'repeated identical checks must stop the plan before input');
   await pageEval(`document.querySelector('#delta-fixture').remove(); true`);
   const snapshot = await action('snapshot', { tabId, maxElements: 200 });
   const refFor = name => {

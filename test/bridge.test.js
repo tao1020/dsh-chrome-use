@@ -71,6 +71,17 @@ for (const supported of [false, true]) {
   });
 }
 
+test('a plan-only worker cannot silently ignore a budget', async t => {
+  const bridge = await fixture(t);
+  const { ws } = await socket(bridge, { type: 'pair', code: bridge.pair().code, features: [PARALLEL_TABS, 'local-plan-v1'] });
+  const { sent } = hold(ws, () => false);
+  await bridge.call('claim', { tabId: 7 }, 'a');
+  const args = { tabId: 7, plan: true, steps: [{ action: 'key', args: { key: 'Tab' } }] };
+  await bridge.call('batch', args, 'a');
+  await assert.rejects(bridge.call('batch', { ...args, budget: { operations: 2 } }, 'a'), /plan budgets/);
+  assert.deepEqual(sent.map(item => item.action), ['claim', 'batch']);
+});
+
 test('legacy workers never receive a batch that depends on nested verification', async t => {
   const bridge = await fixture(t);
   const { ws } = await pair(bridge);

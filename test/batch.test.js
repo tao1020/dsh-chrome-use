@@ -8,6 +8,44 @@ const click = { action: 'click', target, when: { text: 'Ready' } };
 const group = { action: 'assert', checks: [{ selector: '#done' }, { text: 'Saved' }] };
 const plan = (steps, extra, allowed) => validateArgs('chrome_batch', { tabId: 7, plan: true, steps, ...extra }, allowed);
 
+test('plan budget rejects overcommit before any steps including implicit operations', () => {
+  assert.throws(() => plan([click], { budget: { operations: 2 } }), /exceeds 2/);
+  assert.throws(() => plan([click], { budget: {}, plan: false }), /requires plan/);
+  assert.throws(() => plan([click], { budget: { timeoutMs: 0 } }), /INVALID_ARGUMENT/);
+  assert.throws(() => plan([click], { budget: { outputBytes: 511 } }), /INVALID_ARGUMENT/);
+  assert.equal(plan([click], { budget: { operations: 3 } }).budget.operations, 3);
+});
+
+test('plan output budget counts UTF-8 bytes and stops after the over-limit result', async () => {
+  let sent = 0;
+  const driver = { attached: new Map([[7, {}]]), documentToken: async () => 'A', guard: async () => {},
+    async perform() { sent++; return { value: '界'.repeat(180) }; } };
+  const key = { action: 'key', args: { key: 'Tab' } };
+  const result = await runBatch(driver, plan([key, key], { budget: { outputBytes: 512 } }), new AbortController().signal, {});
+  assert.equal(sent, 1);
+  assert.equal(result.completed, false);
+  assert.equal(result.stopped, 'output-budget');
+  assert.equal(result.steps, 1);
+  assert.equal(result.stoppedAt, 0);
+  assert.equal(result.retry, 'inspect');
+  assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 512);
+  assert.doesNotMatch(JSON.stringify(result), /界/);
+});
+
+test('plan no-progress guard counts repeated reads but not deliberate key input', async () => {
+  let sent = 0;
+  const driver = { attached: new Map([[7, {}]]), documentToken: async () => 'A', guard: async () => {},
+    async perform() { return { passed: true, waitedMs: ++sent }; } };
+  const key = { action: 'key', args: { key: 'Tab' } };
+  const read = { action: 'assert', args: { text: 'ok' } };
+  const run = steps => runBatch(driver, plan(steps, { budget: { noProgress: 3 } }), new AbortController().signal, {});
+  const result = await run([read, read, read, key]);
+  assert.equal(result.stopped, 'no-progress');
+  assert.equal(sent, 3);
+  assert.equal((await run([key, key, key, key])).completed, true);
+  assert.equal((await run([read, read, key, read, key])).completed, true);
+});
+
 test('plan preflight is repeatable, bounded and permission-aware even for skipped steps', () => {
   const compiled = plan([click, group]);
   assert.deepEqual(validateArgs('chrome_batch', compiled), compiled);

@@ -1,9 +1,11 @@
 import { failureFromError, INPUT_ACTIONS, needsInputLock } from './failures.js';
+import { planBudget } from './plan-budget.js';
 
 // Steps arrive prevalidated by the shared wire contract. Never carry a lock
 // across steps: a wait must not block input in other tabs.
-export async function runBatch(driver, { tabId, steps, stopOnNav = true, plan = false }, signal, options) {
+export async function runBatch(driver, { tabId, steps, stopOnNav = true, plan = false, budget }, signal, options) {
   const results = [];
+  const limits = budget && planBudget(budget);
   const state = driver.attached.get(tabId);
   const { revision, urlRevision } = state;
   const token = stopOnNav ? await driver.documentToken(tabId, signal) : undefined;
@@ -86,10 +88,16 @@ export async function runBatch(driver, { tabId, steps, stopOnNav = true, plan = 
         return action === 'click' && input.expect ? driver.clickWithExpectation(input, signal, nested) : driver.perform(action, input, signal, nested);
       };
       const result = options.withInput && needsInputLock(action, args) ? await options.withInput(run) : await run();
-      results.push({ action, ...result });
+      const row = { action, ...result };
+      if (limits?.exceeds(row)) {
+        return { tabId, completed: false, stopped: 'output-budget', stoppedAt: index, steps: index + 1,
+          results: [], omitted: index + 1, retry: 'inspect', hint: 'Results omitted; inspect the page, do not replay.' };
+      }
+      results.push(row);
       if (result.dialog || state.dialog) return halt('dialog');
       if (result.completed === false || result.expectation?.matched === false) return halt('incomplete');
       if (plan) check();
+      if (limits?.stalled(steps[index], row) && index + 1 < steps.length) return halt('no-progress');
     } catch (error) {
       if (error === navigated) return halt('navigated');
       const failure = failureFromError(error, action);

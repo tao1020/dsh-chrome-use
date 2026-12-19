@@ -425,6 +425,38 @@ test('DOM clicks on another leased tab run during trusted input', async t => {
   assert.equal(socket.sent.find(item => item.id === 'key').metrics.tabSwitches, 1);
 });
 
+test('plan timeout holds the native input lock through cleanup and reports uncertain outcome', async t => {
+  const { api, command, socketFor } = await fixture(t, {
+    connections: [{ port: 18791, token: 'a'.repeat(64) }], enabled: true, foregroundMode: false,
+  });
+  for (const tabId of [7, 8]) await command(`claim-${tabId}`, 'claim', { tabId });
+  const socket = socketFor(18791);
+  const send = api.debugger.sendCommand;
+  api.debugger.sendCommand = async (target, method, params) => method === 'Runtime.evaluate' && params.expression.includes('location.href')
+    ? { result: { value: 'document' } } : send(target, method, params);
+  const focused = [];
+  api.tabs.update = async id => { focused.push(id); if (id === 7) return new Promise(() => {}); return { id }; };
+  let release;
+  let cleaning = false;
+  const gate = new Promise(resolve => { release = resolve; });
+  api.debugger.detach = async () => { cleaning = true; await gate; };
+  const key = { action: 'key', args: { key: 'Tab' } };
+  const first = command('plan', 'batch', { tabId: 7, plan: true, budget: { timeoutMs: 100 }, steps: [key, key] });
+  await until(() => focused.length || resultOf(socket, 'plan'));
+  assert.deepEqual(focused, [7]);
+  const next = command('next', 'key', { tabId: 8, key: 'Tab' });
+  try {
+    await until(() => cleaning);
+    assert.deepEqual(focused, [7]);
+    assert.equal(resultOf(socket, 'plan'), undefined);
+  } finally { release(); await Promise.all([first, next]); }
+  assert.deepEqual(focused, [7, 8]);
+  const { failure } = resultOf(socket, 'plan');
+  assert.equal(failure.code, 'PLAN_TIMEOUT');
+  assert.equal(failure.actionSent, null);
+  assert.equal(failure.retry, 'inspect');
+});
+
 test('cancellation holds tab and input lock until detach completes and acknowledges cleanup', async t => {
   const { api, command, socketFor, settled } = await fixture(t, {
     connections: [{ port: 18791, token: 'a'.repeat(64) }], enabled: true, foregroundMode: false,

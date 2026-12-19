@@ -1017,7 +1017,18 @@ async function handleCommand(client, message) {
   const task = { id, client, tabId, cancellation, done };
   client.tasks.set(id, task);
   if (tabId !== undefined) busyTabs.set(tabId, task);
-  const deadline = setTimeout(() => cancellation.abort(), message.deadline - Date.now());
+  // Reuse the command cancellation so late native input stays locked until
+  // debugger cleanup. Never resolve a competing timeout promise early.
+  const commandMs = message.deadline - Date.now();
+  const planMs = action === 'batch' ? args.budget?.timeoutMs : undefined;
+  const expires = performance.now() + (planMs ?? Infinity);
+  let planExpired = false;
+  const expire = () => {
+    if (cancellation.signal.aborted) return;
+    planExpired = planMs !== undefined && planMs < commandMs;
+    cancellation.abort();
+  };
+  const deadline = setTimeout(expire, Math.min(commandMs, planMs ?? Infinity));
   let response;
   let releaseInput;
   let openedTabId;
@@ -1037,6 +1048,8 @@ async function handleCommand(client, message) {
   const options = {
     stats,
     checkLease() {
+      if (performance.now() >= expires) expire();
+      cancellation.signal.throwIfAborted();
       if (leases.owner(tabId) !== client || busyTabs.get(tabId) !== task || client.tasks.get(id) !== task) throw new Error('TAB_NOT_LEASED: ownership changed during batch');
     },
     async withInput(work) {
@@ -1079,6 +1092,11 @@ async function handleCommand(client, message) {
     response = failResult(action, message, error);
   } finally {
     clearTimeout(deadline);
+    if (planExpired) {
+      const error = new Error('PLAN_TIMEOUT: worker budget exhausted; inspect the page before continuing, do not replay the plan');
+      error.failure = { code: 'PLAN_TIMEOUT', message: error.message, actionSent: null, retry: 'inspect' };
+      response = failResult(action, message, error);
+    }
     try {
       if (tabId !== undefined && leases.owner(tabId) === client && (cancellation.signal.aborted || controller.pendingCleanup.has(tabId))) {
         // A canceled command detaches without reporting a release: the bridge
