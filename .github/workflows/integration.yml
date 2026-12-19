@@ -31,4 +31,6 @@ jobs:
           CHROME_BIN="$(command -v google-chrome-stable || command -v google-chrome || command -v chromium)"
           test -n "$CHROME_BIN"
           echo "CHROME_BIN=$CHROME_BIN" >> "$GITHUB_ENV"
-      - run: node scripts/integration.mjs
+      - run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then export DSH_LIVE_SOAK_ROUNDS=1000; fi
+          node scripts/integration.mjs
