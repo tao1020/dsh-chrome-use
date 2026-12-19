@@ -158,7 +158,7 @@ export function renderOutput(name, value, axFormat = process.env.DSH_CHROME_USE_
     ];
   }
   const ax = name === 'chrome_snapshot' || name === 'chrome_find';
-  const body = ax && axFormat !== 'json' && (Array.isArray(value?.elements) || value?.delta) ? renderAx(value) : JSON.stringify(value);
+  const body = ax && axFormat !== 'json' && (Array.isArray(value?.elements) || value?.delta) ? renderAx(value, name === 'chrome_snapshot') : JSON.stringify(value);
   return [{ type: 'text', text: `${prefix}${body}` }];
 }
 

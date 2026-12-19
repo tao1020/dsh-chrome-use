@@ -1,6 +1,6 @@
 # Chrome Web Store 条目 — dsh-chrome-use
 
-> Last Updated: 2026-12-14
+> Last Updated: 2026-12-19
 >
 > 本文件是 Chrome 应用商店（CWS）条目的唯一事实源：简介、详细描述、权限说明、数据披露、版本历史都以这里为准。更新商店条目前先改这里，再复制到开发者后台。
 
@@ -21,6 +21,8 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 它把 Chrome 接到本机 DeepSeek Harness，不用复制链接，也不用重复登录；首次配对后保存连接凭据，后续自动重连。
 
 能做什么
+• 只读出页面变化，分段读取长文和表格，预览局部截图
+• 按条件执行多步操作，核对点击和填写结果，断线后不会自动重复提交
 • 在后台点击常规按钮和选择下拉选项。需要真实输入时，自动切到目标标签页
 • 批量填写独立的文本框，或按顺序填写联动表单和富文本
 • 一次上传一个或多个文件
@@ -144,7 +146,8 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
-| 0.29.6 | 2026-12-19 | `chrome_drag` 支持开放 Shadow DOM 内的元素与按文字查找放置区；无新增权限。 | 待发布 |
+| 0.30.0 | 2026-12-19 | 精简页面快照，支持分段读取、局部预览和多步核验，改进断线恢复与输入保护。无新增权限。 | 待发布 |
+| 0.29.6 | 2026-12-19 | `chrome_drag` 支持开放 Shadow DOM 内的元素与按文字查找放置区；无新增权限。 | 已上线 |
 | 0.29.5 | 2026-12-18 | `chrome_key` 的 meta/ctrl + v/c/x 自动附带粘贴/复制/剪切编辑命令，新增 `command` 参数显式指定；修复 canvas 编辑器里粘贴静默失败；无新增权限。 | 待发布 |
 | 0.29.4 | 2026-12-18 | `chrome_hover`、`chrome_scroll_to`、`chrome_screenshot` 的 `selector` 可穿透开放 Shadow DOM，与 wait/content/scrape 一致；无新增权限。 | 待发布 |
 | 0.29.3 | 2026-12-17 | `chrome_handoff` 按 `timeoutSec` 等待用户（最长 600 秒），修复超过 15 秒被 `BROWSER_TIMEOUT` 打断；新旧扩展能力协商兼容。无新增权限。 | 待发布 |

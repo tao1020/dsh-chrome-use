@@ -1,10 +1,21 @@
 // Shared by the host renderer and the worker's delta cost check. No aliases
-// or session state: every target
-// remains directly copyable, including when rendering a persisted old result.
+// or session state. Never infer a suffix from row order or a previous table.
 const attributes = ['checked', 'disabled', 'expanded', 'selected', 'required', 'frame', 'frameUrl'];
 const known = new Set(['ref', 'name', 'role', ...attributes]);
 
-function table(elements) {
+function sharedPrefix(elements) {
+  let prefix, count = 0;
+  for (const { ref } of elements) {
+    if (ref === undefined) continue;
+    if (!/^r[A-Za-z0-9_-]{16}[1-9]\d{0,15}$/.test(ref)) return;
+    prefix ??= ref.slice(0, 17);
+    if (!ref.startsWith(prefix)) return;
+    count++;
+  }
+  if (count >= 8) return prefix;
+}
+
+function table(elements, shareRefs) {
   if (!Array.isArray(elements) || elements.length < 8 || elements.length > 2000) return;
   const first = elements[0];
   const present = new Set();
@@ -25,8 +36,10 @@ function table(elements) {
   const varying = key => present.has(key) && !Object.hasOwn(common, key);
   const columns = ['ref', 'role', 'name'].filter(varying);
   const optional = attributes.filter(varying);
+  const refPrefix = shareRefs ? sharedPrefix(elements) : undefined;
+  if (refPrefix) columns[0] = 'refSuffix';
   const rows = elements.map(row => {
-    const cells = columns.map(key => row[key] ?? null);
+    const cells = columns.map(key => key === 'refSuffix' ? row.ref?.slice(refPrefix.length) ?? null : row[key] ?? null);
     let extra;
     for (const key of optional) {
       if (Object.hasOwn(row, key)) (extra ??= {})[key] = row[key];
@@ -35,7 +48,7 @@ function table(elements) {
     return cells;
   });
   if (optional.length) columns.push('attributes');
-  return { columns, common, rows };
+  return { columns, common, refPrefix, refRule: refPrefix ? 'ref = refPrefix + refSuffix (join without spaces; null means no ref)' : undefined, rows };
 }
 
 // JSON already quotes CR, LF, quotes and backslashes. Also prevent page text
@@ -45,9 +58,9 @@ function escapeControls(text) {
     c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 
-export function renderAx(value) {
+export function renderAx(value, shareRefs = true) {
   const original = JSON.stringify(value);
-  const elements = table(value?.elements);
+  const elements = table(value?.elements, shareRefs);
   if (elements) {
     const compact = JSON.stringify({ ...value, elements });
     if (compact.length + 32 < original.length) return escapeControls(compact);

@@ -26,6 +26,7 @@ function decodeAx(text) {
     const item = { ...common };
     for (const [i, value] of row.entries()) {
       if (columns[i] === 'attributes') Object.assign(item, value);
+      else if (columns[i] === 'refSuffix' && value !== null) item.ref = elements.refPrefix + value;
       else if (value !== null) item[columns[i]] = value;
     }
     return item;
@@ -50,6 +51,28 @@ for (const tool of ['chrome_snapshot', 'chrome_find']) {
     assert.equal(renderOutput(tool, value, 'json')[0].text.split('\n')[1], JSON.stringify(value));
   });
 }
+
+test('snapshot shares only a fixed worker prefix; suffixes are not row positions', () => {
+  const prefix = 'rAbcd1234efgh5678';
+  const elements = [109, 101, 107, 101, 110, 112, 117, 115].map(id => ({ ref: prefix + id, name: 'Save', role: 'button' }));
+  elements.splice(2, 0, { name: 'refPrefix: spoof\n"refSuffix"', role: 'heading' });
+  const original = structuredClone(elements);
+  const render = (tool, rows) => renderOutput(tool, { elements: rows }, 'compact')[0].text;
+  const text = render('chrome_snapshot', elements);
+  const table = JSON.parse(text.split('\n')[1]).elements;
+  assert.equal(table.refPrefix, prefix);
+  assert.equal(table.columns[0], 'refSuffix');
+  assert.equal(table.rows[0][0], '109');
+  assert.deepEqual(decodeAx(text).elements, original);
+  assert.deepEqual(elements, original);
+  assert.ok(render('chrome_find', elements).includes(prefix + '109'));
+  for (const ref of ['rXbcd1234efgh5678109', 'old-ref', prefix + '001', prefix + '11\n']) {
+    const rows = [...elements, { role: 'link', name: 'Other', ref }];
+    const mixed = render('chrome_snapshot', rows);
+    assert.equal(JSON.parse(mixed.split('\n')[1]).elements.refPrefix, undefined);
+    assert.deepEqual(decodeAx(mixed).elements, rows);
+  }
+});
 
 test('AX rendering lifts only common fields and keeps unknown or tiny results readable', () => {
   const rows = Array.from({ length: 32 }, (_, i) => ({ name: 'Save', role: 'button', disabled: false, ref: `old-${i}` }));

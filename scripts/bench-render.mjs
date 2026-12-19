@@ -30,6 +30,7 @@ function measure(tool, value, mode) {
     cells.forEach((cell, index) => {
       const key = elements.columns[index];
       if (key === 'attributes') Object.assign(item, cell);
+      else if (key === 'refSuffix' && cell !== null) item.ref = elements.refPrefix + cell;
       else if (cell !== null) item[key] = cell;
     });
     return item;
