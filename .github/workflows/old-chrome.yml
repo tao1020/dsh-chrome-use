@@ -3,9 +3,14 @@ name: Old Chrome smoke
 # Guards the floor that extension/manifest.json declares through
 # minimum_chrome_version: an API added in a later Chrome can kill the service
 # worker at startup on older browsers, which the evergreen-Chrome smoke job
-# cannot catch. Not on pull requests on purpose — the download is ~150 MB, so
-# this runs on demand and on the tag that starts a release.
+# cannot catch. Limit the ~150 MB PR download to changes in browser checks.
+# Keep the existing manual and release-tag smoke checks unchanged.
 on:
+  pull_request:
+    paths:
+      - '.github/workflows/old-chrome.yml'
+      - 'scripts/smoke-extension.mjs'
+      - 'scripts/integration.mjs'
   workflow_dispatch:
   push:
     tags:
@@ -65,3 +70,9 @@ jobs:
         env:
           CHROME_BIN: /tmp/chrome-for-testing/chrome-linux64/chrome
         run: node scripts/smoke-extension.mjs
+
+      - name: Exercise isolated fixtures on the minimum Chrome version
+        if: github.event_name == 'pull_request'
+        env:
+          CHROME_BIN: /tmp/chrome-for-testing/chrome-linux64/chrome
+        run: node scripts/integration.mjs
