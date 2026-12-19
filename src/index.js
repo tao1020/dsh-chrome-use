@@ -264,7 +264,7 @@ export async function apply(ctx) {
         catch (error) { throw new Error(`${error.message}; the screenshot is at ${path}`); }
         const [image] = await attachments.saveImages([{ data: bytes, mediaType: mimeType, name: `screenshot.${extension}` }]);
         return { ...saved, width: image.width, height: image.height, image, note: `${kind} screenshot returned to the model and saved locally. Files remain until you remove them.` };
-      }, definition.name),
+      }, definition.name, allowed),
     });
   }
 }
