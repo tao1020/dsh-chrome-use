@@ -2298,6 +2298,91 @@ test('navigation retires the pagination cursor before any document event arrives
   await assert.rejects(controller.execute('snapshot', { tabId: 7, snapshotId, offset: 1 }), /STALE_SNAPSHOT/);
 });
 
+test('snapshot retention expires while idle without clearing newer pages or direct refs', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
+  const { controller } = fixture();
+  const read = () => controller.execute('snapshot', { tabId: 7, maxElements: 1 });
+  await controller.execute('claim', { tabId: 7 });
+  const state = controller.attached.get(7);
+  await read();
+  t.mock.timers.tick(1000);
+  const newer = await read();
+  t.mock.timers.tick(59000);
+  assert.equal(state.snapshot.id, newer.snapshotId);
+  t.mock.timers.tick(1000);
+  assert.ok(!state.snapshot);
+  assert.ok(state.refs.has(newer.elements[0].ref));
+  await read();
+  await controller.execute('release', { tabId: 7 });
+  assert.ok(!state.snapshot && !state.snapshotTimer);
+});
+
+test('snapshot retention preserves earlier tabs and signals live pagination on text pressure', async () => {
+  const nodes = Array.from({ length: 8192 }, (_, i) => ({ backendDOMNodeId: i + 1, name: { value: 'a'.repeat(1024) }, role: { value: 'button' } }));
+  const { controller } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }) });
+  for (const tabId of [7, 8]) await controller.execute('claim', { tabId });
+  const first = await controller.execute('snapshot', { tabId: 7, maxElements: 1 });
+  assert.ok(first.snapshotId);
+  const live = await controller.execute('snapshot', { tabId: 8, maxElements: 1 });
+  assert.equal(live.snapshotId, undefined);
+  assert.equal(live.nextOffset, 1);
+  assert.equal(live.truncated, true);
+  assert.match(live.paginationNote, /live/);
+  assert.ok(!controller.attached.get(8).snapshot);
+  const next = await controller.execute('snapshot', { tabId: 7, snapshotId: first.snapshotId, offset: 1 });
+  assert.equal(next.elements.length, 500);
+  await controller.execute('release', { tabId: 7 });
+  assert.ok((await controller.execute('snapshot', { tabId: 8 })).snapshotId);
+});
+
+test('snapshot retention rechecks expiry after asynchronous frame reads even if timers stall', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
+  const { controller } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const { snapshotId } = await controller.execute('snapshot', { tabId: 7, maxElements: 1 });
+  const state = controller.attached.get(7);
+  controller.readSnapshotFrames = async () => { t.mock.timers.setTime(70001); return []; };
+  await assert.rejects(controller.execute('snapshot', { tabId: 7, snapshotId, offset: 1 }), /STALE_SNAPSHOT/);
+  assert.equal(state.refs.size, 1);
+  assert.equal(state.snapshot, null);
+});
+
+test('reference label pressure fails closed and frame removal restores space', async () => {
+  const { controller } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const { refs } = controller.attached.get(7);
+  const name = 'x'.repeat(1024 * 1024);
+  for (let i = 1; i <= 32; i++) refs.issue({ backendNodeId: i, axFrame: 'child', name });
+  assert.throws(() => refs.issue({ backendNodeId: 33, role: 'b' }), /REFERENCE_LIMIT/);
+  assert.equal(refs.size, 32);
+  refs.removeFrame('child');
+  assert.ok(refs.issue({ backendNodeId: 33, name }));
+});
+
+test('reference label pressure during find cannot leave an old cursor after a rename', async () => {
+  const nodes = [1, 2].map(backendDOMNodeId => ({ backendDOMNodeId, name: { value: 'old' }, role: { value: 'button' } }));
+  const { controller } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }) });
+  await controller.execute('claim', { tabId: 7 });
+  const first = await controller.execute('snapshot', { tabId: 7, maxElements: 1 });
+  const state = controller.attached.get(7);
+  nodes[0].name.value = 'new';
+  nodes[1].name.value = 'x'.repeat(32 * 1024 * 1024);
+  await assert.rejects(controller.execute('find', { tabId: 7, role: 'button' }), /REFERENCE_LIMIT/);
+  assert.equal(state.snapshot, null);
+  assert.equal(state.refs.has(first.elements[0].ref), false);
+});
+
+test('snapshot retention never emits an unusable offset past the protocol ceiling', async () => {
+  const nodes = Array.from({ length: 100002 }, (_, i) => ({ backendDOMNodeId: i + 1, role: { value: 'button' } }));
+  const { controller } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }) });
+  await controller.execute('claim', { tabId: 7 });
+  const last = await controller.execute('snapshot', { tabId: 7, offset: 100000, maxElements: 1 });
+  assert.equal(last.truncated, true);
+  assert.equal(last.nextOffset, undefined);
+  assert.match(last.paginationNote, /region/);
+  assert.ok(!controller.attached.get(7).snapshot);
+});
+
 test('snapshot pages through the accessibility tree', async () => {
   const nodes = [
     { role: { value: 'button' }, name: { value: 'One' }, backendDOMNodeId: 1 },

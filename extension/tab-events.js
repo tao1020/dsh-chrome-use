@@ -1,3 +1,5 @@
+import { clearSnapshot } from './snapshot-cache.js';
+
 // Waiters belong to one debugger attachment, not a reusable numeric tab ID.
 export function waitForTabEvent(state, match, timeout, signal, { duringInput = false } = {}) {
   signal.throwIfAborted();
@@ -32,6 +34,7 @@ export function discardAttachment(attached, tabId) {
   const state = attached.get(tabId);
   if (!state) return false;
   state.detached = true;
+  clearSnapshot(state);
   clearTimeout(state.chooserTimer);
   for (const listener of state.waitEvents) listener.detach();
   return attached.delete(tabId);

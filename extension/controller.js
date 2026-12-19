@@ -2,6 +2,7 @@
 // from dsh-chrome-bridge (MIT, Copyright (c) 2026 OrderG-X). See THIRD_PARTY_NOTICES.md.
 import { validateArgs } from './protocol.js';
 import { PageRefs, resetReferences } from './page-refs.js';
+import { clearSnapshot, pagination } from './snapshot-cache.js';
 import { FRAME_COUNT, frameCollect, frameLookup } from './frame-targets.js';
 export { frameCollect };
 import { assertCurrentRef, originallyUnique, RebindCandidates } from './reference-safety.js';
@@ -562,7 +563,7 @@ export class BrowserController {
       state.lastNetworkActivity = Date.now();
     }
     if (method === 'Page.frameNavigated' && params.frame.parentId || method === 'Page.frameDetached') {
-      state.snapshot = null;
+      clearSnapshot(state);
       state.frameRevision = (state.frameRevision ?? 0) + 1;
       const frameId = params.frame?.id ?? params.frameId;
       state.frames.delete(frameId);
@@ -1049,7 +1050,7 @@ export class BrowserController {
     assertCurrentRef(this.attached, tabId, state, ref, saved);
     if (!object) return null;
     if (!state.refs.rebind(ref, match.backendDOMNodeId)) return null;
-    if (saved.backendNodeId !== match.backendDOMNodeId) state.snapshot = null;
+    if (saved.backendNodeId !== match.backendDOMNodeId) clearSnapshot(state);
     state.healed = (state.healed ?? 0) + 1;
     return object;
   }
@@ -2403,7 +2404,8 @@ export class BrowserController {
       let snapshot = args.snapshotId ? state.snapshot : null;
       const previous = state.refs;
       if (args.snapshotId) {
-        if (!snapshot || snapshot.id !== args.snapshotId || snapshot.expiresAt <= Date.now()) {
+        if (snapshot && snapshot.expiresAt <= Date.now()) clearSnapshot(state);
+        if (!state.snapshot || snapshot.id !== args.snapshotId) {
           throw new Error('STALE_SNAPSHOT: take a fresh snapshot without snapshotId');
         }
         if (args.region !== undefined || args.includeFrames !== undefined) {
@@ -2411,7 +2413,7 @@ export class BrowserController {
         }
       } else {
         // Keep only the identity index for reuse, not two full AX pools.
-        if (!observation) state.snapshot = null;
+        if (!observation) clearSnapshot(state);
         const includeFrames = !args.region && args.includeFrames !== false;
         let region;
         if (args.region) {
@@ -2431,11 +2433,14 @@ export class BrowserController {
         if (state.revision !== revision || state.frameRevision !== frameRevision) throw new Error('PAGE_CHANGED: take a fresh snapshot');
         const { nodes } = tree;
         const pool = [];
+        let textUnits = args.region?.length ?? 0;
         const scrub = this.secretMask(tabId);
         for (const node of nodes) {
           if (!listedNode(node) || (region !== undefined && node.backendDOMNodeId === region)) continue;
           if (!includeFrames && node.frameId && state.mainFrameId && node.frameId !== state.mainFrameId) continue;
-          pool.push(axRecord(node, scrub));
+          const row = axRecord(node, scrub);
+          textUnits += (row.name?.length ?? 0) + (row.role?.length ?? 0) + (row.frameId?.length ?? 0) + (row.displayName?.length ?? 0);
+          pool.push(row);
           if (observation && pool.length === limit) break;
         }
         const frameTotals = [];
@@ -2444,12 +2449,14 @@ export class BrowserController {
         for (const [index, count] of counts.entries()) {
           if (count.status === 'rejected') skippedFrames++;
           else if (count.value > 0) {
-            frameTotals.push({ frame: frames[index], count: count.value, start: total });
+            const { id, url } = frames[index];
+            textUnits += id.length + url.length;
+            frameTotals.push({ frame: { id, url }, count: count.value, start: total });
             total += count.value;
           }
         }
         if (state.revision !== revision) throw new Error('PAGE_CHANGED: take a fresh snapshot');
-        snapshot = { id: observation ? undefined : snapshotKey(), expiresAt: Date.now() + 60000, pool, frameTotals, total, skippedFrames, region: args.region };
+        snapshot = { id: observation ? undefined : snapshotKey(), expiresAt: Date.now() + 60000, pool, frameTotals, total, textUnits, skippedFrames, region: args.region };
       }
       const { id: prefix, pool, frameTotals, total } = snapshot;
       let { skippedFrames } = snapshot;
@@ -2462,6 +2469,10 @@ export class BrowserController {
         return { items, contextId: state.frames.get(frame.id)?.contextId };
       }, signal);
       if (this.attached.get(tabId) !== state || state.refs !== previous || state.revision !== revision || state.frameRevision !== frameRevision || (args.snapshotId && snapshot !== state.snapshot)) throw new Error('PAGE_CHANGED: take a fresh snapshot');
+      if (args.snapshotId && snapshot.expiresAt <= Date.now()) {
+        clearSnapshot(state);
+        throw new Error('STALE_SNAPSHOT: expired while reading; take a fresh snapshot');
+      }
       const refs = observation ? null : args.snapshotId ? previous : new PageRefs();
       const entries = [];
       const mainEnd = Math.min(end, pool.length);
@@ -2496,14 +2507,11 @@ export class BrowserController {
         }
       }
       if (observation) return { elements: entries };
-      const truncated = total > offset + limit;
-      if (!args.snapshotId) {
-        state.refs = refs;
-        state.snapshot = truncated ? snapshot : null;
-      }
+      if (!args.snapshotId) state.refs = refs;
+      const paging = pagination(this.attached, state, snapshot, end, Boolean(args.snapshotId));
       const healed = state.healed ?? 0;
       state.healed = 0;
-      return { ...page, dialog: state.dialog ?? null, challenge, elements: entries, truncated, ...(truncated ? { snapshotId: prefix, nextOffset: offset + limit } : {}), ...(snapshot.region ? { regionNote: `Only elements inside ${snapshot.region} are listed; subframes are skipped.` } : {}), ...(healed ? { healed } : {}), ...(skippedFrames ? { skippedFrames, skippedNote: `${skippedFrames} subframe(s) could not be read and are missing from this list; take another snapshot.` } : {}), ...(entries.some(entry => entry.frame) ? { frameNote: 'Elements marked frame=true come from a same-site subframe. Every frame ref is clicked and selected through page JavaScript inside that frame, and filled through browser input, so the frame must stay on screen; cross-site and sandboxed iframes are not listed at all.' } : {}) };
+      return { ...page, dialog: state.dialog ?? null, challenge, elements: entries, ...paging, ...(snapshot.region ? { regionNote: `Only elements inside ${snapshot.region} are listed; subframes are skipped.` } : {}), ...(healed ? { healed } : {}), ...(skippedFrames ? { skippedFrames, skippedNote: `${skippedFrames} subframe(s) could not be read and are missing from this list; take another snapshot.` } : {}), ...(entries.some(entry => entry.frame) ? { frameNote: 'Elements marked frame=true come from a same-site subframe. Every frame ref is clicked and selected through page JavaScript inside that frame, and filled through browser input, so the frame must stay on screen; cross-site and sandboxed iframes are not listed at all.' } : {}) };
     }
     if (action === 'find') {
       if (!args.name && !args.role) throw new Error('FIND_QUERY: give name or role');
@@ -2533,8 +2541,13 @@ export class BrowserController {
       const tab = await bounded(this.api.tabs.get(tabId), signal, 'tabs.get');
       if (this.attached.get(tabId) !== state || state.refs !== refs || state.frameRevision !== frameRevision || state.revision !== revision) throw new Error('PAGE_CHANGED: take a fresh snapshot');
       const changes = refs.changes;
-      const elements = hits.map(record => axEntry(state, record, refs, candidates, undefined, undefined, true));
-      if (refs.changes !== changes) state.snapshot = null;
+      let elements;
+      try {
+        elements = hits.map(record => axEntry(state, record, refs, candidates, undefined, undefined, true));
+      } finally {
+        // A later oversized label must not undo an earlier invalidation.
+        if (refs.changes !== changes) clearSnapshot(state);
+      }
       return { tabId, url: clip(tab.url, 4096), title: clip(tab.title, 300), matched, elements, truncated: matched > max };
     }
     if (action === 'batch') return this.batch(tabId, args, signal, options);

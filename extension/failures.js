@@ -60,6 +60,7 @@ const HINTS = {
   PAGE_CHANGED: { retry: 'snapshot' },
   STALE_SNAPSHOT: { retry: 'snapshot', hint: 'Take a fresh chrome_snapshot without snapshotId.' },
   SNAPSHOT_SCOPE: { retry: 'fix-args', hint: 'Set region and includeFrames on the first AX snapshot only.' },
+  REFERENCE_LIMIT: { retry: 'fix-args', hint: 'Take a fresh snapshot of a smaller region; full target labels exceeded the reference budget.' },
   SELECTOR_NOT_FOUND: { retry: 'snapshot', hint: 'The selector matched no element; inspect the page again.' },
   ELEMENT_NOT_VISIBLE: { retry: 'inspect', hint: 'The element has no visible box; scroll to it or pick a visible target.' },
   ELEMENT_OBSCURED_OR_IN_FRAME: { retry: 'inspect', hint: 'Another element covers the target, or it sits in a cross-origin frame; take a fresh snapshot and pick a reachable control.' },

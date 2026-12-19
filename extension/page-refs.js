@@ -1,3 +1,5 @@
+import { clearSnapshot } from './snapshot-cache.js';
+
 // A worker-wide sequence never wraps or restarts on navigation, eviction,
 // tab changes or reattachment. Separate worker lifetimes with a random nonce.
 // These handles are not capabilities: the bridge and worker still check leases.
@@ -13,6 +15,12 @@ function key(target) {
   return target.frameId ? target.id : target.backendNodeId;
 }
 
+// Includes frame labels collected lazily, and find-only records without a
+// pagination pool. Never shorten a label used for identity or re-binding.
+function labelUnits(target) {
+  return (target.name?.length ?? 0) + (target.role?.length ?? 0) + (target.type?.length ?? 0);
+}
+
 function same(a, b) {
   return a && a.role === b.role && a.name === b.name && a.axFrame === b.axFrame &&
     a.frameId === b.frameId && a.contextId === b.contextId && a.index === b.index && a.type === b.type;
@@ -22,6 +30,7 @@ export class PageRefs {
   #records = new Map();
   #targets = new Map();
   #findOnly = new Set();
+  #units = 0;
   changes = 0;
 
   get size() { return this.#records.size; }
@@ -45,11 +54,16 @@ export class PageRefs {
       return current;
     }
     if (current && !find) throw new Error('PAGE_CHANGED: cached target no longer matches; take a fresh snapshot');
+    const units = labelUnits(target);
+    if (this.#units + units - (current ? labelUnits(this.get(current)) : 0) > 32 * 1024 * 1024) {
+      throw new Error('REFERENCE_LIMIT: take a fresh snapshot of a smaller region');
+    }
     if (current) {
       this.#drop(current);
       this.changes++;
     }
     const ref = previous?.#matching(target) ?? allocate();
+    this.#units += units;
     this.#records.set(ref, target);
     this.#targets.set(identity, ref);
     if (find) {
@@ -70,6 +84,7 @@ export class PageRefs {
   }
 
   #drop(ref) {
+    this.#units -= labelUnits(this.get(ref));
     this.#targets.delete(key(this.get(ref)));
     this.#records.delete(ref);
     this.#findOnly.delete(ref);
@@ -85,6 +100,6 @@ export class PageRefs {
 
 export function resetReferences(state) {
   state.refs = new PageRefs();
-  state.snapshot = null;
+  clearSnapshot(state);
   state.healed = 0;
 }
