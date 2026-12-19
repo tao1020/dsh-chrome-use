@@ -526,23 +526,36 @@ try {
   const target = { role: 'button', name: 'Plan counter' };
   const when = { selector: '#delta-fixture' };
   const checks = [{ text: 'Batch clicks: 1' }, when];
-  await resetCount();
-  const startSingle = performance.now();
-  await action('assert', { tabId, ...when });
-  const counter = await action('find', { tabId, ...target });
-  check(counter.matched === 1, 'ambiguous fixture counter');
-  await action('click', { tabId, ref: counter.elements[0].ref });
-  for (const condition of checks) await action('assert', { tabId, ...condition });
-  const singleMs = performance.now() - startSingle;
-  check(await pageEval('window.batchClicks') === 1, 'individual calls did not click once');
-  await resetCount();
-  const startPlan = performance.now();
-  const planned = await action('batch', { tabId, plan: true, steps: [
-    { action: 'click', target, when }, { action: 'assert', checks },
-  ] });
-  const planMs = performance.now() - startPlan;
-  check(planned.completed && planned.results[1].checks === 2 && await pageEval('window.batchClicks') === 1, 'plan did not verify exactly one click');
-  console.log(`integration: isolated counter, 5 individual calls ${singleMs.toFixed(1)}ms, 1 plan ${planMs.toFixed(1)}ms; each clicked once`);
+  const tasks = {
+    async individual(run) {
+      await run('assert', { tabId, ...when });
+      const counter = await run('find', { tabId, ...target });
+      check(counter.matched === 1, 'ambiguous fixture counter');
+      await run('click', { tabId, ref: counter.elements[0].ref });
+      for (const condition of checks) await run('assert', { tabId, ...condition });
+    },
+    async plan(run) {
+      const planned = await run('batch', { tabId, plan: true, steps: [
+        { action: 'click', target, when }, { action: 'assert', checks },
+      ] });
+      check(planned.completed && planned.results[1].checks === 2, 'plan did not verify both conditions');
+    },
+  };
+  const verify = async () => check(await pageEval('window.batchClicks') === 1, 'counter did not click exactly once');
+  if (process.env.DSH_TASK_ROUNDS !== undefined) {
+    const { measureTasks } = await import('./task-cost.mjs');
+    await measureTasks({ tasks, action, driverEval, resetCount, verify, rounds: Number(process.env.DSH_TASK_ROUNDS) });
+  } else {
+    const times = [];
+    for (const task of Object.values(tasks)) {
+      await resetCount();
+      const start = performance.now();
+      await task(action);
+      times.push((performance.now() - start).toFixed(1));
+      await verify();
+    }
+    console.log(`integration: isolated counter, 5 individual calls ${times[0]}ms, 1 plan ${times[1]}ms; each clicked once`);
+  }
   await resetCount();
   const sameRead = { action: 'assert', args: when };
   const stalled = await action('batch', { tabId, plan: true, budget: { noProgress: 2, operations: 4, outputBytes: 4096 },
