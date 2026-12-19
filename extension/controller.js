@@ -2622,7 +2622,7 @@ export class BrowserController {
           }
         }
         let observed = false;
-        const poll = { round: 0, lastDeepAt: 0, startedAt: Date.now() };
+        const poll = { round: 0, lastDeepAt: 0, startedAt: started };
         while (true) {
           checkAttachment();
           const generation = observer?.generation;
