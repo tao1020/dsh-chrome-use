@@ -341,6 +341,16 @@ try {
   const regionTail = await action('snapshot', { tabId, snapshotId: region.snapshotId, offset: region.nextOffset });
   const regionNames = [...region.elements, ...regionTail.elements].map(item => item.name);
   check(regionNames.includes('普通输入框'), 'the scoped accessibility snapshot missed the plain input');
+  const incremental = baselineId => action('snapshot', { tabId, includeFrames: false, baselineId });
+  const initial = await incremental('new');
+  check(initial.baselineId && initial.elements?.length, 'no baseline for a complete AX read');
+  const stable = await incremental(initial.baselineId);
+  check(stable.delta?.from === initial.baselineId && stable.delta.splices.length === 0, 'unchanged AX rows were not reused');
+  await pageEval(`document.body.insertAdjacentHTML('beforeend', '<button id="delta-fixture">AX delta fixture</button>'); true`);
+  const changed = await incremental(stable.baselineId);
+  const added = changed.delta?.splices.flatMap(edit => edit.insert);
+  check(added?.length === 1 && added[0].name === 'AX delta fixture' && added[0].ref, 'AX delta did not isolate the inserted control');
+  await pageEval(`document.querySelector('#delta-fixture').remove(); true`);
   const snapshot = await action('snapshot', { tabId, maxElements: 200 });
   const refFor = name => {
     const found = (snapshot.elements ?? []).find(item => item.name === name && item.ref);

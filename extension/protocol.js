@@ -9,6 +9,7 @@ export const PARALLEL_TABS = 'parallel-tabs';
 // Protocol 1 peers opt in on both sides. The host must not send commands
 // until the extension has committed its connection and initial cursor.
 export const READY_ACK = 'ready-ack';
+export const AX_DELTA = 'ax-delta-v1';
 // The extension honours a handoff command's own deadline <PRIVYX_PERSON_533EC90E570AC78E> its timeoutSec
 // instead of the generic command deadline; older extensions cut handoff off at DEADLINE_MS.
 export const HANDOFF_WAIT = 'handoff-wait';
@@ -19,7 +20,7 @@ export const CAPABILITIES = [
   PARALLEL_TABS, 'snapshot-region', 'ref-healing', 'network-filters', 'network-mock', 'storage-inspection',
   'subframe-access', 'capability-report', 'background-click', 'fill-many', 'click-expectation',
   'snapshot-cursor', 'command-timings', 'clipboard-paste', 'observe-diff', 'action-batch',
-  'handoff', 'protected-sites', 'emergency-pause', HANDOFF_WAIT, READY_ACK,
+  'handoff', 'protected-sites', 'emergency-pause', HANDOFF_WAIT, READY_ACK, AX_DELTA,
 ];
 // The extension caps how many unread cross-Harness messages one Harness may
 // hold and report. The bridge validates inbox pushes against the same bound.
@@ -105,6 +106,7 @@ export const TOOLS = [
     includeFrames: { type: 'boolean', description: 'AX only. Include readable subframes by default; false avoids reading subframes.' },
     maxElements: { type: 'integer', minimum: 1, maximum: 2000, description: 'How many elements to return; default 500.' },
     snapshotId: { ...text(36, false), description: 'AX only. Reuse the preceding snapshot for pagination. Omit region and includeFrames when continuing.' },
+    baselineId: { ...text(36, false), description: 'Fresh AX only. Use "new" for full elements, then pass the last baselineId only if you have its rows. Expand table columns/common/attributes first. Apply each delta.splices entry as rows.splice(at, remove, ...insert), zero-based. Omit for full output.' },
     offset: { type: 'integer', minimum: 0, maximum: 100000, description: 'Skip this many elements; use nextOffset from the previous reply to continue.' },
   }, ['tabId']),
   tool('find', 'Find elements in the accessibility tree by role and/or name substring. Unlike chrome_snapshot this searches the whole tree without the 500-element cap and returns refs usable by chrome_click, chrome_fill and the other element tools. Give at least one of name or role. Use chrome_snapshot format="text" or "markdown" when you need article text rather than controls.', { tabId, name: { ...text(200, false), description: 'Case-insensitive substring of the accessible name.' }, role: { type: 'string', maxLength: 60, allowEmpty: false, description: 'Exact accessible role, such as button, link, textbox or checkbox.' }, maxResults: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum matches to return; default 20.' } }, ['tabId']),

@@ -3,6 +3,7 @@
 import { validateArgs } from './protocol.js';
 import { PageRefs, resetReferences } from './page-refs.js';
 import { clearSnapshot, pagination } from './snapshot-cache.js';
+import { clearBaseline, projectSnapshot } from './ax-delta.js';
 import { FRAME_COUNT, frameCollect, frameLookup } from './frame-targets.js';
 export { frameCollect };
 import { assertCurrentRef, originallyUnique, RebindCandidates } from './reference-safety.js';
@@ -525,6 +526,7 @@ export class BrowserController {
     }
     if (method === 'Network.loadingFinished' || method === 'Network.loadingFailed') { state.networkRequests.delete(params.requestId); state.networkInFlight = state.networkRequests.size; }
     if (navigationEvent(state, method, params)) {
+      clearBaseline(state);
       state.urlRevision = (state.urlRevision ?? 0) + 1;
       if (method === 'Page.frameNavigated' && params.frame.id) state.mainFrameId = params.frame.id;
     }
@@ -564,6 +566,7 @@ export class BrowserController {
     }
     if (method === 'Page.frameNavigated' && params.frame.parentId || method === 'Page.frameDetached') {
       clearSnapshot(state);
+      clearBaseline(state);
       state.frameRevision = (state.frameRevision ?? 0) + 1;
       const frameId = params.frame?.id ?? params.frameId;
       state.frames.delete(frameId);
@@ -1682,6 +1685,8 @@ export class BrowserController {
 
   async execute(action, raw, signal = new AbortController().signal, options = {}) {
     const tabId = Number.isSafeInteger(raw?.tabId) ? raw.tabId : undefined;
+    const source = action === 'snapshot' && raw?.baselineId ? this.attached.get(tabId) : undefined;
+    const { revision, frameRevision, urlRevision } = source ?? {};
     const waitStarted = options.stats && ['wait', 'assert', 'wait_response'].includes(action) ? performance.now() : undefined;
     try {
       // Read-only tools must not pay an extra await before they install their
@@ -1696,8 +1701,13 @@ export class BrowserController {
           return { obs: 'unavailable', error: String(error.message).slice(0, 300) };
         })
         : undefined;
+      if (source && (this.attached.get(tabId) !== source || source.revision !== revision ||
+        source.frameRevision !== frameRevision || source.urlRevision !== urlRevision)) {
+        throw new Error('PAGE_CHANGED: take a fresh snapshot');
+      }
       this.recordAction(tabId, action, raw, { ok: result.completed !== false && result.expectation?.matched !== false });
       const redacted = this.redactResult(tabId, action, result);
+      if (action === 'snapshot') return projectSnapshot(this.attached.get(tabId), raw, redacted);
       return observed === undefined ? redacted : { ...redacted, observed };
     } catch (error) {
       error.failure = failureFromError(error, action);
@@ -2024,6 +2034,7 @@ export class BrowserController {
     const state = this.attached.get(tabId);
     if (!state) return;
     const now = Date.now();
+    clearBaseline(state);
     state.secrets = (state.secrets ?? []).filter(item => item.expires > now);
     state.secrets.push({ value: text, expires: now + SECRET_MS });
   }
@@ -2046,7 +2057,7 @@ export class BrowserController {
     if (action === 'snapshot' || action === 'find') {
       const elements = Array.isArray(result.elements)
         ? result.elements.map(entry => (entry && typeof entry === 'object'
-          ? { ...entry, name: scrub(entry.name), value: scrub(entry.value) }
+          ? { ...entry, name: scrub(entry.name), value: scrub(entry.value), ...(entry.frameUrl ? { frameUrl: scrub(entry.frameUrl) } : {}) }
           : entry))
         : result.elements;
       return {
@@ -2380,6 +2391,7 @@ export class BrowserController {
     if (action === 'snapshot') {
       const state = this.attached.get(tabId);
       const observation = options.observation === true;
+      if (args.baselineId && (args.snapshotId || (args.format && args.format !== 'ax'))) throw new Error('SNAPSHOT_SCOPE: baselineId requires a fresh AX read without snapshotId');
       const page = { tabId, url: clip(tabInfo.url, 4096), title: clip(tabInfo.title, 300) };
       if (args.snapshotId && args.format && args.format !== 'ax') throw new Error('SNAPSHOT_SCOPE: snapshotId requires an AX snapshot');
       if ((args.format === 'text' || args.format === 'markdown') && args.offset !== undefined) {

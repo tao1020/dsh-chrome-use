@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { assertImageRoute, renderOutput } from '../src/index.js';
+import { clearBaseline, projectSnapshot } from '../extension/ax-delta.js';
 
 const exec = config => ({ agent: { session: { requestHeader: () => ({ config }) } } });
 const ctx = info => ({ get: service => service === 'llm' ? { resolveModelInfo: async () => info } : undefined });
@@ -59,6 +60,22 @@ test('AX rendering lifts only common fields and keeps unknown or tiny results re
     assert.deepEqual(JSON.parse(text(elements).split('\n')[1]), { elements });
   }
   assert.deepEqual(JSON.parse(renderOutput('chrome_evaluate', { elements: rows })[0].text.split('\n')[1]), { elements: rows });
+});
+
+test('AX delta rejects a patch larger than the compact table and escapes inserted controls', () => {
+  const state = {};
+  const elements = Array.from({ length: 50 }, (_, i) => ({ name: 'Go', role: 'link', frame: true, frameUrl: 'x'.repeat(300), ref: `r-${i}` }));
+  const read = baselineId => projectSnapshot(state, { baselineId }, { elements });
+  const first = read('new');
+  for (const row of elements.slice(0, 10)) row.name = 'Stay';
+  const full = read(first.baselineId);
+  assert.ok(full.elements && !full.delta);
+  elements[0].name = 'line\u2028two\u202e';
+  const patch = read(full.baselineId);
+  const [{ text }] = renderOutput('chrome_snapshot', patch, 'compact');
+  assert.doesNotMatch(text, /[\u2028\u202e]/);
+  assert.deepEqual(JSON.parse(text.split('\n')[1]).delta.splices[0].insert, [elements[0]]);
+  clearBaseline(state);
 });
 
 test('an inline screenshot renders as a text block plus an image block', () => {

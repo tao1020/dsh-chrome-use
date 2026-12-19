@@ -51,6 +51,26 @@ function hold(ws, shouldHold = () => true) {
   return { held, sent };
 }
 
+for (const supported of [false, true]) {
+  test(`AX delta dispatch negotiates before sending exactly once (supported=${supported})`, async t => {
+    const bridge = await fixture(t);
+    const features = ['ready-ack', ...(supported ? ['ax-delta-v1'] : [])];
+    const { ws, response } = await socket(bridge, { type: 'pair', code: bridge.pair().code, features });
+    assert.equal(response.features.includes('ax-delta-v1'), supported);
+    ws.send(JSON.stringify({ type: 'ready-ack' }));
+    await until(() => bridge.status().connected);
+    const requests = [];
+    respond(ws, command => {
+      if (command.action === 'snapshot') requests.push(command.args);
+      return { tabId: 7 };
+    });
+    await bridge.call('claim', { tabId: 7 }, 'chat');
+    const args = Object.freeze({ tabId: 7, baselineId: 'new', includeFrames: false });
+    await bridge.call('snapshot', args, 'chat');
+    assert.deepEqual(requests, [supported ? args : { tabId: 7, includeFrames: false }]);
+  });
+}
+
 test('browser command metrics reach only the calling chat through the local report', async t => {
   const bridge = await fixture(t);
   const { ws } = await pair(bridge);

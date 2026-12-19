@@ -1,5 +1,5 @@
 import { registerSettings } from './settings.js';
-import { renderAx } from './ax-render.js';
+import { renderAx } from '../extension/ax-render.js';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, sep } from 'node:path';
 import { access, constants, mkdir, realpath, stat, writeFile } from 'node:fs/promises';
@@ -156,7 +156,7 @@ export function renderOutput(name, value, axFormat = process.env.DSH_CHROME_USE_
     ];
   }
   const ax = name === 'chrome_snapshot' || name === 'chrome_find';
-  const body = ax && axFormat !== 'json' && Array.isArray(value?.elements) ? renderAx(value) : JSON.stringify(value);
+  const body = ax && axFormat !== 'json' && (Array.isArray(value?.elements) || value?.delta) ? renderAx(value) : JSON.stringify(value);
   return [{ type: 'text', text: `${prefix}${body}` }];
 }
 

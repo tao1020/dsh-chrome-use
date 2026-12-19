@@ -3,7 +3,7 @@ import { randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto
 import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
-import { PORT, MAX_MESSAGE, DEADLINE_MS, PARALLEL_TABS, HANDOFF_WAIT, MESSAGE_UNREAD_MAX, CAPABILITIES, READY_ACK } from '../extension/protocol.js';
+import { PORT, MAX_MESSAGE, DEADLINE_MS, PARALLEL_TABS, HANDOFF_WAIT, MESSAGE_UNREAD_MAX, CAPABILITIES, READY_ACK, AX_DELTA } from '../extension/protocol.js';
 import { classifyPairingCode, generatePairingCode, normalizePairingCode } from '../extension/pairing-code.js';
 import { portStateDir, preferencePath, readPreferredPort, writePreferredPort } from './port-selector.js';
 import { DEFAULT_HOST, normalizeServerHost } from '../extension/host.js';
@@ -548,6 +548,10 @@ export class Bridge {
         timer = setTimeout(() => uncertain('BROWSER_TIMEOUT'), deadlineMs);
         abort = () => uncertain('CANCELED');
         signal.addEventListener('abort', abort, { once: true });
+        if (action === 'snapshot' && args.baselineId !== undefined && !peer.features?.includes(AX_DELTA)) {
+          args = { ...args };
+          delete args.baselineId;
+        }
         peer.send(JSON.stringify({ type: 'command', id, action, args, deadline: Date.now() + deadlineMs }));
       });
       // A received result wins a simultaneous cancellation; preserve ownership

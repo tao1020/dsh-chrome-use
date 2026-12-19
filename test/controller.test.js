@@ -2298,6 +2298,113 @@ test('navigation retires the pagination cursor before any document event arrives
   await assert.rejects(controller.execute('snapshot', { tabId: 7, snapshotId, offset: 1 }), /STALE_SNAPSHOT/);
 });
 
+test('explicit AX baselines round-trip changes, insertions, deletions and unchanged reads', async () => {
+  const nodes = Array.from({ length: 80 }, (_, i) => ({ backendDOMNodeId: i + 1, role: { value: 'button' }, name: { value: `Item ${i}` } }));
+  const { controller } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }),
+    'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main' } } }) });
+  await controller.execute('claim', { tabId: 7 });
+  const read = baselineId => controller.execute('snapshot', { tabId: 7, baselineId });
+  let result = await read('new');
+  assert.ok(result.baselineId);
+  const rows = structuredClone(result.elements);
+  for (const change of [() => {}, () => { nodes[2].properties = [{ name: 'disabled', value: { value: false } }]; },
+    () => nodes.splice(3, 1), () => nodes.splice(7, 0, { backendDOMNodeId: 200, role: { value: 'link' }, name: { value: 'New' } }),
+    () => { nodes[4].name.value = 'Changed'; nodes[69].name.value = 'Changed'; }]) {
+    change();
+    const old = result.baselineId;
+    result = await read(old);
+    assert.equal(result.delta.from, old);
+    assert.notEqual(result.baselineId, old);
+    assert.equal(result.elements, undefined);
+    for (const { at, remove, insert } of result.delta.splices) rows.splice(at, remove, ...insert);
+    assert.equal(rows.length, result.delta.count);
+    const state = controller.attached.get(7);
+    assert.deepEqual(rows.map(row => state.refs.get(row.ref).backendNodeId), nodes.map(n => n.backendDOMNodeId));
+    assert.deepEqual(rows.map(row => row.name), nodes.map(n => n.name.value));
+    assert.equal(rows[2].disabled, nodes[2].properties?.[0].value.value);
+  }
+  assert.deepEqual(rows, (await controller.execute('snapshot', { tabId: 7 })).elements);
+});
+
+test('AX delta fails back to full on mismatch, scope change, navigation, churn and expired state', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
+  const nodes = Array.from({ length: 30 }, (_, i) => ({ backendDOMNodeId: i + 1, role: { value: 'button' }, name: { value: `Item ${i}` } }));
+  const { controller, listeners } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }),
+    'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main' } } }) });
+  await controller.execute('claim', { tabId: 7 });
+  const read = (baselineId, extra) => controller.execute('snapshot', { tabId: 7, baselineId, ...extra });
+  const full = async (id, extra) => {
+    const result = await read(id, extra);
+    assert.ok(result.elements && result.baselineId && !result.delta);
+    return result.baselineId;
+  };
+  const start = await full('new');
+  const newer = await full('missing');
+  await full(start);
+  const fresh = await full(newer);
+  await full(fresh, { includeFrames: false });
+  const next = await full('new');
+  listeners.event({ tabId: 7 }, 'DOM.documentUpdated', {});
+  const nav = await full(next);
+  nodes.reverse();
+  const churn = await full(nav);
+  t.mock.timers.tick(60001);
+  const timed = await full(churn);
+  const plain = await controller.execute('snapshot', { tabId: 7 });
+  assert.ok(plain.elements && !plain.baselineId && !plain.delta);
+  await full(timed);
+});
+
+test('AX delta cannot cross tabs, pagination cursors, or navigation during tabs.get', async () => {
+  const nodes = Array.from({ length: 40 }, (_, i) => ({ backendDOMNodeId: i + 1, role: { value: 'button' }, name: { value: `Item ${i}` } }));
+  const { controller, api, listeners } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }) });
+  for (const tabId of [7, 8]) await controller.execute('claim', { tabId });
+  const read = (tabId, baselineId) => controller.execute('snapshot', { tabId, maxElements: 20, includeFrames: false, baselineId });
+  const first = await read(7, 'new');
+  const foreign = await read(8, first.baselineId);
+  assert.ok(foreign.elements && foreign.baselineId !== first.baselineId);
+  const repeated = await read(7, first.baselineId);
+  assert.deepEqual(repeated.delta.splices, []);
+  assert.notEqual(repeated.snapshotId, first.snapshotId);
+  assert.equal(repeated.nextOffset, 20);
+  await assert.rejects(controller.execute('snapshot', { tabId: 7, offset: 20, snapshotId: first.snapshotId }), /STALE_SNAPSHOT/);
+  const get = api.tabs.get;
+  api.tabs.get = id => {
+    listeners.event({ tabId: id }, 'Page.navigatedWithinDocument', { frameId: 'main' });
+    return get(id);
+  };
+  await assert.rejects(read(7, repeated.baselineId), /PAGE_CHANGED/);
+  assert.equal(controller.attached.get(7).axBaseline, null);
+});
+
+test('AX delta requires complete, bounded, unchallenged reads and never echoes removed secrets', async () => {
+  let challenge = null;
+  const nodes = Array.from({ length: 300 }, (_, i) => ({ backendDOMNodeId: i + 1, role: { value: 'button' }, name: { value: `Item ${i}` } }));
+  const { controller } = fixture({ 'Accessibility.getFullAXTree': () => ({ nodes }),
+    'Runtime.evaluate': () => ({ result: { value: challenge } }) });
+  await controller.execute('claim', { tabId: 7 });
+  const read = (baselineId, extra) => controller.execute('snapshot', { tabId: 7, includeFrames: false, baselineId, ...extra });
+  const skipped = await read('new', { includeFrames: true });
+  assert.ok(skipped.skippedFrames && !skipped.baselineId);
+  challenge = { type: 'captcha' };
+  assert.equal((await read('new')).baselineId, undefined);
+  challenge = null;
+  controller.rememberSecret(7, 'hidden-word');
+  nodes[0].name.value = 'hidden-word';
+  const first = await read('new');
+  assert.doesNotMatch(JSON.stringify(controller.attached.get(7).axBaseline.rows), /hidden-word/);
+  nodes.shift();
+  const removed = await read(first.baselineId);
+  assert.deepEqual(removed.delta.splices, [{ at: 0, remove: 1, insert: [] }]);
+  assert.doesNotMatch(JSON.stringify(removed), /hidden-word/);
+  for (const row of nodes) row.name.value = 'x'.repeat(1000);
+  const huge = await read(removed.baselineId);
+  assert.ok(huge.elements && !huge.baselineId && !huge.delta);
+  assert.equal(controller.attached.get(7).axBaseline, null);
+  await assert.rejects(read('new', { snapshotId: 'old' }), /SNAPSHOT_SCOPE/);
+  await assert.rejects(read('new', { format: 'text' }), /SNAPSHOT_SCOPE/);
+});
+
 test('snapshot retention expires while idle without clearing newer pages or direct refs', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
   const { controller } = fixture();

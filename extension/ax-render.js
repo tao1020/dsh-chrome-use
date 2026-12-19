@@ -1,4 +1,5 @@
-// Model-facing projection only. No aliases or session state: every target
+// Shared by the host renderer and the worker's delta cost check. No aliases
+// or session state: every target
 // remains directly copyable, including when rendering a persisted old result.
 const attributes = ['checked', 'disabled', 'expanded', 'selected', 'required', 'frame', 'frameUrl'];
 const known = new Set(['ref', 'name', 'role', ...attributes]);

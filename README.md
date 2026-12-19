@@ -82,6 +82,8 @@ DSH_CHROME_USE_PORT=18793 DSH_CHROME_USE_NAME=Codex dsh
 
 需要收窄权限时，用 `DSH_CHROME_USE_ALLOWED_ACTIONS` 限定这个部署能用的工具，逗号分隔短名，例如 `DSH_CHROME_USE_ALLOWED_ACTIONS=snapshot,tabs,click`。设置后没列出的工具会返回 `ACTION_NOT_ALLOWED`（fail-closed，写错名字等于禁用）；`chrome_setup`、`chrome_status`、`chrome_pair`、`chrome_doctor`、`chrome_report` 这几个诊断工具始终可用。不设置则全部可用。`chrome_status` 和 `chrome_doctor` 会显示实际允许的清单。
 
+增量快照需要显式开启。首次调用 `chrome_snapshot` 传 `baselineId: "new"`，保留完整元素和返回的 `baselineId`。只有手上仍有这些行时，才按原范围传回最新编号。收到 `elements` 就全量替换；收到 `delta` 先核对 `from`，把表格展开成对象数组，按顺序执行 `rows.splice(at, remove, ...insert)`，再核对行数 `count`。其他元数据以新回复为准。编号不匹配、缺行或丢失回复时重新传 `"new"`。每个标签页只保留一份基线，最长 60 秒；旧扩展、超限或页面不完整时可能只返回全量。增量只比较本次可见的行，不代表整页未变。续页用 `snapshotId`，不要同时传 `baselineId`。
+
 默认端口的 `port.json` 只由默认（DSH）bridge 写。同时运行多个 Harness 时，每个都用 `DSH_CHROME_USE_PORT` 指定一个自己的端口，并一直用同一个值；这样三份配对互不干扰，也不会因为启动顺序变化而失效。
 
 多个 Harness 可以同时操作不同的标签页，同一个标签页仍只归一个 Harness。另一个 Harness 抢先占用时返回 `TAB_OWNED_BY_ANOTHER_HARNESS`，不会排队等待。原来的单 Harness 安装不需要改配置。
@@ -242,6 +244,8 @@ To pair a second Harness, paste its new `pairingCode` into the extension popup; 
 Port 18792 is reserved for the `scripts/fixture.mjs` test page; the fixed port never uses it and `DSH_CHROME_USE_PORT=18792` is rejected.
 
 `chrome_snapshot` and `chrome_find` can display longer lists as a JSON table. `columns` names the cells, `common` applies to every row, and `rows` preserves order and duplicates. A null cell means absent; the trailing `attributes` object appears only when needed. Copy the complete `ref` directly. Structured and persisted results are unchanged. Set `DSH_CHROME_USE_AX_RENDER=json` before starting the host for the original text format.
+
+Opt in with `baselineId: "new"` on `chrome_snapshot`. Pass the latest returned ID with the same scope only while you have its rows. Replace rows on `elements`; for `delta`, verify `from`, expand table rows to objects, apply each `rows.splice(at, remove, ...insert)` in order and verify `count`. Replace all metadata. Restart with `"new"` after a lost reply or mismatch. One baseline per tab lasts up to 60 seconds. Older workers, incomplete or oversized reads may only return full results. Changes cover the returned window, not the entire page. Use `snapshotId` alone for pagination.
 
 Only the default (DSH) bridge writes the default port's `port.json`. When several harnesses run at once, give each one its own `DSH_CHROME_USE_PORT` and keep that value: the pairings then stay independent and cannot be invalidated by startup order.
 
