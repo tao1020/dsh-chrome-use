@@ -352,6 +352,50 @@ test('close skips the beforeunload dialog by closing the target directly', async
   assert.ok(calls.some(([method, params]) => method === 'Target.closeTarget' && params.targetId === 'target-7'));
   assert.ok(!calls.some(([method]) => method === 'tabs.remove'));
 });
+test('cancel during target lookup never falls through to tab removal', async () => {
+  const cancel = new AbortController();
+  const { controller, calls } = fixture({ 'Target.getTargetInfo': () => { cancel.abort(); return {}; } });
+  await controller.execute('claim', { tabId: 7 });
+  const state = controller.attached.get(7);
+  await assert.rejects(controller.execute('close', { tabId: 7 }, cancel.signal), /CANCELED|aborted/i);
+  assert.equal(calls.filter(([name]) => name === 'tabs.remove' || name === 'Target.closeTarget').length, 0);
+  assert.equal(state.acceptBeforeUnload, false);
+  assert.equal(controller.attached.has(7), false);
+  assert.equal(calls.filter(([name]) => name === 'detach').length, 1);
+});
+
+test('accepting an existing leave dialog does not close a new document or leak the debugger', async () => {
+  const { controller, calls, listeners } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  listeners.event({ tabId: 7 }, 'Page.javascriptDialogOpening', { type: 'beforeunload', message: 'Leave?' });
+  await assert.rejects(controller.execute('close', { tabId: 7 }), /CLOSE_OUTCOME_UNKNOWN/);
+  assert.equal(calls.filter(([name]) => name === 'Page.handleJavaScriptDialog').length, 1);
+  assert.ok(!calls.some(([name]) => name === 'tabs.remove' || name === 'Target.closeTarget'));
+  assert.equal(calls.filter(([name]) => name === 'detach').length, 1);
+});
+
+test('a lost target close reply never triggers a second close', async () => {
+  const { controller, calls } = fixture({
+    'Target.getTargetInfo': () => ({ targetInfo: { targetId: 'page' } }),
+    'Target.closeTarget': () => { throw new Error('reply lost'); },
+  });
+  await controller.execute('claim', { tabId: 7 });
+  await assert.rejects(controller.execute('close', { tabId: 7 }), error => {
+    assert.equal(error.failure.retry, 'inspect');
+    assert.equal(error.failure.actionSent, null);
+    return true;
+  });
+  assert.equal(calls.filter(([name]) => name === 'Target.closeTarget').length, 1);
+  assert.ok(!calls.some(([name]) => name === 'tabs.remove'));
+});
+
+test('automatic close uses a real signal and falls back only on failed discovery', async () => {
+  const { controller, calls } = fixture({ 'Target.getTargetInfo': () => { throw new Error('unsupported'); } });
+  await controller.closeTab(7, undefined, { attachIfNeeded: true });
+  assert.equal(calls.filter(([name]) => name === 'Target.getTargetInfo').length, 1);
+  assert.equal(calls.filter(([name]) => name === 'tabs.remove').length, 1);
+});
+
 test('close auto-accepts a beforeunload prompt by default', async () => {
   const { controller, api, calls, listeners } = fixture();
   await controller.execute('claim', { tabId: 7 });

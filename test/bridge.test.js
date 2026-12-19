@@ -410,6 +410,18 @@ test('a successful open result wins cancellation before its caller resumes', asy
   assert.equal(bridge.claims.get(7), 'a');
 });
 
+test('a failed close does not tell queued chats that the tab definitely closed', async t => {
+  const bridge = await fixture(t);
+  const { ws } = await pair(bridge);
+  const { held } = hold(ws, message => message.action === 'close');
+  await bridge.call('claim', { tabId: 7 }, 'a');
+  const queued = assert.rejects(bridge.call('claim', { tabId: 7 }, 'b'), /CLOSE_OUTCOME_UNKNOWN/);
+  const close = assert.rejects(bridge.call('close', { tabId: 7 }, 'a'), /reply lost/);
+  await until(() => held.length === 1);
+  ws.send(JSON.stringify({ type: 'result', id: held[0].id, error: 'reply lost' }));
+  await Promise.all([queued, close]);
+});
+
 test('closing a tab drops its claim', async t => {
   const bridge = await fixture(t);
   const { ws } = await pair(bridge);

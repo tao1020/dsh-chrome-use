@@ -484,6 +484,7 @@ export class Bridge {
     let reserved = false;
     let acquired = false;
     let closing = false;
+    let confirmedClosed = false;
     let id;
     let timer;
     let abort;
@@ -559,6 +560,7 @@ export class Bridge {
         acquired = true;
       }
       if (action === 'release') this.releaseClaim(args.tabId, owner);
+      if (closing) confirmedClosed = result.closed === true;
       // A doctor run right after a failure should explain why the tab detached,
       // not just report that it is not attached.
       if (action === 'doctor' && tabId !== undefined) {
@@ -590,7 +592,7 @@ export class Bridge {
       if (this.peer === peer && closing) {
         this.closingTabs.delete(tabId);
         this.claims.delete(tabId);
-        this.rejectWaiters(tabId, new Error('TAB_CLOSED: the tab was closed; claim another tab'));
+        this.rejectWaiters(tabId, new Error(confirmedClosed ? 'TAB_CLOSED: the tab was closed; claim another tab' : 'CLOSE_OUTCOME_UNKNOWN: inspect the tab list before claiming again'));
       }
       if (this.peer === peer && tabId !== undefined) this.wake(tabId);
     }

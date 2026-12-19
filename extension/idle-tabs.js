@@ -62,9 +62,10 @@ export function createIdleTabs(storage, { now = Date.now } = {}) {
         return true;
       });
     },
-    forget(tabId) {
+    forget(tabId, expected) {
       return run(async () => {
         const rows = await read();
+        if (expected && !rows.some(row => row.tabId === tabId && row.port === expected.port && row.lastActivityAt === expected.lastActivityAt)) return false;
         const kept = rows.filter(row => row.tabId !== tabId);
         if (kept.length === rows.length) return false;
         await write(kept);

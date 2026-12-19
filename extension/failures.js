@@ -86,6 +86,7 @@ const HINTS = {
   ASSERT_FAILED: { retry: 'inspect', hint: 'The assertion did not hold; the page may not have finished updating.' },
   CHALLENGE_DETECTED: { retry: 'user', hint: 'The page shows a bot/captcha challenge; ask the user to complete it in Chrome, then continue.' },
   NAVIGATION_FAILED: { retry: 'inspect' },
+  CLOSE_OUTCOME_UNKNOWN: { retry: 'inspect', hint: 'Read the tab list before attempting another close.' },
   NO_BACK_HISTORY: { retry: 'none' },
   NO_FORWARD_HISTORY: { retry: 'none' },
   NO_HISTORY: { retry: 'none' },
@@ -164,7 +165,7 @@ function inferActionSent(code, action) {
   if (SENT_CODES.has(code)) return true;
   if (code === 'CHROME_TIMEOUT') return INPUT_ACTIONS.has(action) || action === 'navigate';
   // The extension was interrupted: input may or may not have reached the page.
-  if (['BROWSER_TIMEOUT', 'CANCELED', 'BROWSER_DISCONNECTED', 'COMMAND_CANCELED', 'BROWSER_CLEANUP_PENDING', 'BROWSER_CLEANUP_TIMEOUT', 'CANCELED_OPEN'].includes(code)) return null;
+  if (['BROWSER_TIMEOUT', 'CANCELED', 'BROWSER_DISCONNECTED', 'COMMAND_CANCELED', 'BROWSER_CLEANUP_PENDING', 'BROWSER_CLEANUP_TIMEOUT', 'CANCELED_OPEN', 'CLOSE_OUTCOME_UNKNOWN'].includes(code)) return null;
   return false;
 }
 

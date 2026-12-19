@@ -67,6 +67,19 @@ test('forget removes only the requested tab and ignores malformed records', asyn
   assert.deepEqual(fake.data[IDLE_STORAGE_KEY], [{ tabId: 10, port: 18793, lastActivityAt: 15 }]);
 });
 
+test('an obsolete idle alarm cannot consume a refreshed or transferred record', async () => {
+  let now = 100;
+  const idle = createIdleTabs(storage(), { now: () => now });
+  await idle.note(18791, 9);
+  now += IDLE_CLOSE_MS;
+  const [stale] = await idle.due();
+  await idle.touch(9);
+  assert.equal(await idle.forget(9, stale), false);
+  await idle.note(18793, 9);
+  assert.equal(await idle.forget(9, { ...stale, lastActivityAt: now }), false);
+  assert.equal(await idle.count(), 1);
+});
+
 test('concurrent notes are serialized instead of losing a tab', async () => {
   const idle = createIdleTabs(storage());
   await Promise.all([idle.note(18791, 9), idle.note(18793, 10), idle.note(18791, 11)]);

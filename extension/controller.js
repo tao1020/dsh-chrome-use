@@ -303,7 +303,7 @@ function summarizeAction(action, raw) {
   return summary;
 }
 
-async function bounded(promise, signal, label, milliseconds = 7000) {
+export async function bounded(promise, signal, label, milliseconds = 7000) {
   signal?.throwIfAborted();
   let timer;
   let cancel;
@@ -1699,44 +1699,59 @@ export class BrowserController {
     }
   }
 
-  async closeTab(tabId, signal, { force = true, attachIfNeeded = false } = {}) {
+  async closeTab(tabId, signal = new AbortController().signal, { force = true, attachIfNeeded = false, beforeClose } = {}) {
+    signal.throwIfAborted();
     if (force && attachIfNeeded && !this.attached.has(tabId)) {
       // A released tab has no debugger session, so a beforeunload event would
       // be invisible. Attach briefly just for the close; failure falls back to
       // a plain remove because an unattachable page cannot show that guard.
-      await this.attach(tabId, signal).catch(() => {});
+      await this.attach(tabId, signal).catch(error => {
+        signal.throwIfAborted();
+        if (this.pendingCleanup.has(tabId)) throw error;
+      });
     }
     const state = this.attached.get(tabId);
-    if (state) {
-      state.acceptBeforeUnload = force;
-      // The dialog may already be open before this call; accept it directly
-      // instead of waiting for another Page.javascriptDialogOpening event.
-      if (force && state.dialog?.type === 'beforeunload') {
-        await this.api.debugger.sendCommand({ tabId }, 'Page.handleJavaScriptDialog', { accept: true }).catch(() => {});
-      }
-    }
-    let closedByTarget = false;
-    if (force && state) {
-      // Target.closeTarget closes the target without running beforeunload, so
-      // the page never draws the dialog. Fall back to tabs.remove for a target
-      // that cannot be found or closed.
-      try {
-        const info = await this.command(tabId, 'Target.getTargetInfo', {}, signal);
-        const targetId = info?.targetInfo?.targetId;
-        if (targetId) {
-          await this.command(tabId, 'Target.closeTarget', { targetId }, signal);
-          closedByTarget = true;
-        }
-      } catch {
-        closedByTarget = false;
-      }
-    }
+    let sent = false;
+    let confirmed = false;
     try {
-      if (!closedByTarget) await bounded(this.api.tabs.remove(tabId), signal, 'tabs.remove');
+      let targetId;
+      if (force && state) {
+        // Only discovery is read-only. Once a close is sent, a lost reply
+        // cannot tell us whether Chrome already closed the tab.
+        const info = await this.command(tabId, 'Target.getTargetInfo', {}, signal).catch(() => undefined);
+        targetId = info?.targetInfo?.targetId;
+      }
+      signal.throwIfAborted();
+      if (state !== this.attached.get(tabId)) throw new Error('TAB_NOT_ATTACHED: attachment changed before close');
+      beforeClose?.();
+      if (state) state.acceptBeforeUnload = force;
+      sent = true;
+      if (force && state?.dialog?.type === 'beforeunload') {
+        await this.command(tabId, 'Page.handleJavaScriptDialog', { accept: true }, signal);
+        // Accepting a pending navigation is not confirmation that the tab closed.
+        try {
+          await bounded(this.api.tabs.get(tabId), signal, 'tabs.get');
+          throw new Error('CLOSE_OUTCOME_UNKNOWN: leave prompt accepted; inspect the tab list');
+        } catch (error) {
+          if (!/^(No tab with id|Invalid tab ID)/i.test(error.message)) throw error;
+        }
+      } else if (targetId) {
+        const result = await this.command(tabId, 'Target.closeTarget', { targetId }, signal);
+        if (result?.success === false) throw new Error('Chrome did not confirm the close');
+      } else await bounded(this.api.tabs.remove(tabId), signal, 'tabs.remove');
+      confirmed = true;
+    } catch (error) {
+      if (!sent || /^(COMMAND_CANCELED|CLOSE_OUTCOME_UNKNOWN|No tab with id|Invalid tab ID)/.test(error.message)) throw error;
+      throw new Error('CLOSE_OUTCOME_UNKNOWN: inspect the tab list before retrying', { cause: error });
     } finally {
-      // Removing the tab also drops the debugger session. Clearing state here
-      // keeps a failed remove from leaving a claim pointing at a closed tab.
-      if (this.attached.get(tabId) === state) discardAttachment(this.attached, tabId);
+      if (state) state.acceptBeforeUnload = false;
+      if (state && this.attached.get(tabId) === state) {
+        if (confirmed) discardAttachment(this.attached, tabId);
+        else if (sent || attachIfNeeded) {
+          // A failed native detach remains in pendingCleanup for quarantine.
+          await this.detachTab(tabId, 'canceled').catch(() => {});
+        }
+      }
     }
     return { tabId, closed: true, forcedBeforeUnload: Boolean(force && state) };
   }
@@ -2223,7 +2238,7 @@ export class BrowserController {
       await this.attach(tabId, signal);
       return { tabId, attached: true };
     }
-    if (action === 'close') return this.closeTab(tabId, signal, { force: args.force !== false, attachIfNeeded: true });
+    if (action === 'close') return this.closeTab(tabId, signal, { force: args.force !== false, attachIfNeeded: true, beforeClose: options.beforeClose });
     if (action === 'downloads') {
       if (typeof this.api.downloads?.search !== 'function') throw new Error('DOWNLOADS_UNSUPPORTED: this Chrome exposes no downloads API; update the extension and grant the downloads permission');
       const limit = args.limit ?? 10;

@@ -1063,6 +1063,71 @@ test('disconnect also cleans a tab that was opened but never released', async t 
   assert.equal(resultOf(socketFor(18793), 'b-claim9').result.attached, true);
 });
 
+for (const action of ['close', 'cleanup', 'idle']) {
+  test(`uncertain ${action} is not replayed by cleanup, alarms or disconnect`, async t => {
+    const { api, commandOn, socketFor, settled, session, listeners } = await twoHarnesses(t);
+    await commandOn(18791, 'open', 'open', { url: 'https://example.com/', group: 'fixture' });
+    await until(() => session.openedTabActivity?.length === 1);
+    let attempts = 0;
+    api.tabs.remove = async () => { attempts++; throw new Error('reply lost'); };
+    if (action === 'idle') {
+      await commandOn(18791, 'release', 'release', { tabId: 9 });
+      await settled();
+      session.openedTabActivity[0].lastActivityAt = Date.now() - IDLE_CLOSE_MS - 10;
+      listeners.alarm({ name: 'idle-tabs' });
+      await until(() => attempts > 0);
+    } else await commandOn(18791, 'first', action, action === 'close' ? { tabId: 9 } : {});
+    await settled();
+    await commandOn(18791, 'second', 'cleanup', {});
+    listeners.alarm({ name: 'idle-tabs' });
+    socketFor(18791).close();
+    await settled();
+    await settled();
+    assert.equal(attempts, 1);
+    assert.deepEqual(session.openedTabActivity, []);
+    await commandOn(18793, 'claim', 'claim', { tabId: 9 });
+    assert.match(resultOf(socketFor(18793), 'claim').error, /QUARANTINED/);
+  });
+}
+
+test('cancel while waiting for idle storage sends no close and allows a fresh claim', async t => {
+  const { api, commandOn, socketFor } = await twoHarnesses(t);
+  await commandOn(18791, 'open', 'open', { url: 'https://example.com/', group: 'fixture' });
+  let attempts = 0;
+  api.tabs.remove = async () => { attempts++; };
+  const set = api.storage.session.set;
+  const blocked = Promise.withResolvers();
+  let clearing = false;
+  api.storage.session.set = async patch => {
+    if (patch.openedTabActivity?.length === 0) { clearing = true; await blocked.promise; }
+    return set(patch);
+  };
+  const closing = commandOn(18791, 'close', 'close', { tabId: 9 });
+  await until(() => clearing);
+  await socketFor(18791).onmessage({ data: JSON.stringify({ type: 'cancel', id: 'close' }) });
+  await closing;
+  blocked.resolve();
+  await commandOn(18793, 'claim', 'claim', { tabId: 9 });
+  assert.equal(resultOf(socketFor(18793), 'claim').result.attached, true);
+  assert.equal(attempts, 0);
+});
+
+test('cleanup rechecks ownership after reading a released tab description', async t => {
+  const { commandOn, api, tabUrls, socketFor } = await twoHarnesses(t);
+  await commandOn(18791, 'open', 'open', { url: 'https://example.com/', group: 'fixture' });
+  await commandOn(18791, 'release', 'release', { tabId: 9 });
+  const get = api.tabs.get;
+  api.tabs.get = async id => {
+    api.tabs.get = get;
+    await commandOn(18793, 'claim', 'claim', { tabId: id });
+    return get(id);
+  };
+  await commandOn(18791, 'cleanup', 'cleanup', {});
+  assert.equal(resultOf(socketFor(18793), 'claim').result.attached, true);
+  assert.ok(tabUrls.has(9));
+  assert.match(resultOf(socketFor(18791), 'cleanup').result.failed[0].error, /TAB_OWNED_BY_ANOTHER_HARNESS/);
+});
+
 test('a canceled close stays quarantined instead of handing the tab to another Harness', async t => {
   const { api, commandOn, socketFor, settled } = await twoHarnesses(t);
   await commandOn(18791, 'a-claim', 'claim', { tabId: 7 });

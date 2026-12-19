@@ -1,4 +1,4 @@
-import { BrowserController } from './controller.js';
+import { BrowserController, bounded } from './controller.js';
 import { createIdleTabs, IDLE_ALARM, IDLE_CHECK_MINUTES, IDLE_CLOSE_SECONDS, MAX_IDLE_CLOSE_SECONDS, IDLE_SETTING, IDLE_TIMEOUT_SETTING } from './idle-tabs.js';
 import { TabLeases } from './leases.js';
 import { Reconnects } from './reconnect.js';
@@ -115,7 +115,7 @@ const controller = new BrowserController(chrome, (tabId, reason, details = {}) =
   }
 });
 const idleTabs = createIdleTabs(chrome.storage.session);
-const idleClosing = new Set();
+const closingTabs = new Set();
 const badge = text => { chrome.action.setBadgeText({ text }); chrome.action.setBadgeBackgroundColor({ color: '#185adb' }); };
 const updateBadge = () => badge([...clients.values()].some(client => client.connected) ? 'ON' : '');
 const isToken = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -377,6 +377,45 @@ function forgetIdleTab(tabId) {
   });
 }
 
+// All four close paths share one exclusion gate. Consume the persisted idle
+// record before dispatch, so even a restarted worker cannot replay the close.
+async function closeOnce(client, tabId, source, dispatch, { idle, manual = false, signal } = {}) {
+  const lease = leases.get(tabId);
+  if (lease && lease.client !== client) throw new Error('TAB_OWNED_BY_ANOTHER_HARNESS: ownership changed before close');
+  if (lease?.state === 'quarantined') throw new Error('TAB_LEASE_QUARANTINED: inspect the tab before retrying');
+  if (closingTabs.has(tabId) || (!manual && busyTabs.has(tabId))) throw new Error('TAB_BUSY: tab is in use');
+  if (!manual && !idle && !client.opened.has(tabId)) throw new Error('TAB_NOT_LEASED: tab is no longer tracked');
+  if (manual && !lease) throw new Error('TAB_NOT_LEASED: lease lost before close');
+  closingTabs.add(tabId);
+  try {
+    signal?.throwIfAborted();
+    const removed = await bounded(idleTabs.forget(tabId, idle), signal, 'idle record removal', 2000);
+    if (idle && !removed) return; // Updated or consumed after the alarm took its snapshot.
+    if (!lease && !removed) throw new Error('TAB_NOT_LEASED: released tab no longer has its opening record');
+    if (lease !== leases.get(tabId)) throw new Error('TAB_NOT_LEASED: lease changed during close');
+    client?.opened.delete(tabId);
+    if (removed) syncIdleAlarm().catch(error => { lastError = error.message; });
+    let sent = false;
+    const beforeClose = () => { sent = true; noteClose(tabId, source); };
+    try {
+      const result = await dispatch(beforeClose);
+      if (!manual && client) leases.release(tabId, client);
+      return result;
+    } catch (error) {
+      if (/^(No tab with id|Invalid tab ID)/i.test(error.message)) {
+        if (client) leases.release(tabId, client);
+      } else if (sent || controller.pendingCleanup.has(tabId)) {
+        // An idle tab may outlive its connection. Reserve even an unowned
+        // tab until Chrome reports removal or the worker is restarted.
+        const owner = client ?? { connected: false };
+        leases.reserve(tabId, owner);
+        leases.quarantine(tabId, owner);
+      }
+      throw error;
+    }
+  } finally { closingTabs.delete(tabId); }
+}
+
 // Only tabs this extension opened are tracked. A released tab has no lease and
 // no debugger session; once its last agent action is older than the configured
 // idle timeout it can be removed without touching user tabs or another
@@ -403,7 +442,7 @@ async function sweepIdleTabs() {
   }
   for (const record of due) {
     const tabId = record.tabId;
-    if (idleClosing.has(tabId) || busyTabs.has(tabId) || controller.attached.has(tabId) || attachedTargets.has(tabId) || leases.get(tabId)) continue;
+    if (closingTabs.has(tabId) || busyTabs.has(tabId) || controller.attached.has(tabId) || attachedTargets.has(tabId) || leases.get(tabId)) continue;
     try {
       const tab = await chrome.tabs.get(tabId);
       if (!tab || !/^https?:\/\//.test(tab.url ?? '')) {
@@ -421,15 +460,12 @@ async function sweepIdleTabs() {
       continue;
     }
     // A command may have claimed the tab while tabs.get was pending.
-    if (idleClosing.has(tabId) || busyTabs.has(tabId) || controller.attached.has(tabId) || attachedTargets.has(tabId) || leases.get(tabId)) continue;
-    idleClosing.add(tabId);
+    if (closingTabs.has(tabId) || busyTabs.has(tabId) || controller.attached.has(tabId) || attachedTargets.has(tabId) || leases.get(tabId)) continue;
     try {
       // This close is opt-in through the popup switch, so it does not ask the
       // page's beforeunload guard. Manual chrome_close still follows its own setting.
-      noteClose(tabId, 'idle');
-      await controller.closeTab(tabId, undefined, { force: true, attachIfNeeded: true });
-      clients.get(record.port)?.opened.delete(tabId);
-      await idleTabs.forget(tabId);
+      await closeOnce(clients.get(record.port), tabId, 'idle',
+        beforeClose => controller.closeTab(tabId, undefined, { force: true, attachIfNeeded: true, beforeClose }), { idle: record });
     } catch (error) {
       const message = String(error?.message ?? error).slice(0, 500);
       if (/No tab with id|Invalid tab ID/i.test(message)) {
@@ -439,8 +475,6 @@ async function sweepIdleTabs() {
         lastError = message;
         portErrors.set(record.port, message);
       }
-    } finally {
-      idleClosing.delete(tabId);
     }
   }
   await syncIdleAlarm();
@@ -467,8 +501,7 @@ async function drainClient(client, { closeOpened = false } = {}) {
         const wasOpened = closeOpened && client.opened.has(tabId);
         if (wasOpened) {
           // Close before detaching so the beforeunload event is still visible.
-          noteClose(tabId, `disconnect ${client.port}`);
-          try { await controller.closeTab(tabId, undefined, { force: forceClose, attachIfNeeded: true }); }
+          try { await closeOnce(client, tabId, `disconnect ${client.port}`, beforeClose => controller.closeTab(tabId, undefined, { force: forceClose, attachIfNeeded: true, beforeClose })); }
           catch (error) {
             const message = String(error?.message ?? error).slice(0, 2000);
             if (!/No tab with id|Invalid tab ID/i.test(message)) {
@@ -477,9 +510,7 @@ async function drainClient(client, { closeOpened = false } = {}) {
               portErrors.set(client.port, message);
             }
           }
-          client.opened.delete(tabId);
-          forgetIdleTab(tabId);
-          if (leases.owner(tabId) === client) leases.release(tabId, client);
+          if (leases.owner(tabId) === client) leases.quarantine(tabId, client);
           continue;
         }
         try {
@@ -504,12 +535,12 @@ async function drainClient(client, { closeOpened = false } = {}) {
     // on disconnect, but never a tab another Harness has claimed meanwhile.
     if (closeOpened) {
       for (const tabId of [...client.opened]) {
+        if (leases.get(tabId)?.state === 'quarantined') continue;
         const owner = leases.owner(tabId);
         if (owner && owner !== client) { client.opened.delete(tabId); continue; }
         // A detached tab has no dialog listener, so closeTab briefly reattaches
         // for the forced close; a failure still falls back to plain removal.
-        noteClose(tabId, `disconnect ${client.port}`);
-        try { await controller.closeTab(tabId, undefined, { force: forceClose, attachIfNeeded: true }); }
+        try { await closeOnce(client, tabId, `disconnect ${client.port}`, beforeClose => controller.closeTab(tabId, undefined, { force: forceClose, attachIfNeeded: true, beforeClose })); }
         catch (error) {
           const message = String(error?.message ?? error).slice(0, 2000);
           if (!/No tab with id|Invalid tab ID/i.test(message)) {
@@ -517,8 +548,6 @@ async function drainClient(client, { closeOpened = false } = {}) {
             portErrors.set(client.port, message);
           }
         }
-        client.opened.delete(tabId);
-        forgetIdleTab(tabId);
       }
     }
   })();
@@ -880,11 +909,8 @@ async function cleanupOpenedTabs(client, args, signal) {
       // Close while the debugger session is still attached so a beforeunload
       // prompt can be accepted. closeTab removes the tab and drops local state;
       // the lease is released explicitly below.
-      noteClose(tabId, `cleanup ${client.port}`);
-      await controller.closeTab(tabId, signal, { force: forceClose, attachIfNeeded: true });
-      leases.release(tabId, client);
-      client.opened.delete(tabId);
-      forgetIdleTab(tabId);
+      signal.throwIfAborted();
+      await closeOnce(client, tabId, `cleanup ${client.port}`, beforeClose => controller.closeTab(tabId, signal, { force: forceClose, attachIfNeeded: true, beforeClose }), { signal });
       closed.push(brief);
     } catch (error) {
       const message = String(error?.message ?? error).slice(0, 500);
@@ -903,7 +929,7 @@ async function cleanupOpenedTabs(client, args, signal) {
     closed,
     kept,
     failed,
-    note: closed.length ? 'Closed tabs opened by this Harness. User-opened tabs and other Harnesses are untouched.' : 'No tabs opened by this Harness were open.',
+    note: failed.length ? 'Some closes were not confirmed; inspect the tab list.' : closed.length ? 'Closed tabs opened by this Harness. User-opened tabs and other Harnesses are untouched.' : 'No tabs opened by this Harness were open.',
   };
 }
 
@@ -957,8 +983,8 @@ async function handleCommand(client, message) {
     sendResult(client, message, failResult(action, message, 'TAB_LEASE_CLOSING: this tab is being cleaned up; retry after cleanup settles'));
     return;
   }
-  if (tabId !== undefined && idleClosing.has(tabId)) {
-    sendResult(client, message, failResult(action, message, 'TAB_BUSY: this tab is being closed as idle; retry in a moment'));
+  if (tabId !== undefined && closingTabs.has(tabId)) {
+    sendResult(client, message, failResult(action, message, 'TAB_BUSY: this tab is being closed; inspect it before retrying'));
     return;
   }
   if (tabId !== undefined && busyTabs.has(tabId)) {
@@ -970,7 +996,10 @@ async function handleCommand(client, message) {
       leases.acquire(tabId, client);
       // A tab opened by another session is no longer idle bookkeeping for that
       // session once this connection takes it over.
-      if (!client.opened.has(tabId)) forgetIdleTab(tabId);
+      if (!client.opened.has(tabId)) {
+        for (const other of clients.values()) other.opened.delete(tabId);
+        forgetIdleTab(tabId);
+      }
     } catch (error) { sendResult(client, message, failResult(action, message, error)); return; }
   } else if (action === 'release' || action === 'close') {
     const owner = tabId === undefined ? undefined : leases.owner(tabId);
@@ -1037,9 +1066,12 @@ async function handleCommand(client, message) {
     const commandArgs = action === 'close' && args.force === undefined
       ? { ...args, force: await forceCloseBeforeUnload() }
       : args;
-    if (action === 'close' && tabId !== undefined) noteClose(tabId, `chat ${client.port}`);
-    response = { result: action === 'cleanup' ? await cleanupOpenedTabs(client, args, cancellation.signal) : await controller.execute(action, commandArgs, cancellation.signal, options) };
-    if (action === 'close' && tabId !== undefined) { client.opened.delete(tabId); forgetIdleTab(tabId); }
+    const execute = () => controller.execute(action, commandArgs, cancellation.signal, options);
+    if (action === 'close') response = { result: await closeOnce(client, tabId, `chat ${client.port}`, beforeClose => {
+      options.beforeClose = beforeClose;
+      return execute();
+    }, { manual: true, signal: cancellation.signal }) };
+    else response = { result: action === 'cleanup' ? await cleanupOpenedTabs(client, args, cancellation.signal) : await execute() };
   } catch (error) {
     response = failResult(action, message, error);
   } finally {
@@ -1060,9 +1092,11 @@ async function handleCommand(client, message) {
           leases.quarantine(tabId, client);
           client.lastError = 'BROWSER_CLEANUP_PENDING: native cleanup did not settle; reload the extension before touching this tab';
           portErrors.set(client.port, client.lastError);
-        } else if (action === 'close') leases.quarantine(tabId, client);
-        // A canceled command keeps its lease; see settleFailedLease.
-        else if (!cancellation.signal.aborted) leases.release(tabId, client);
+        } else if (leases.get(tabId)?.state !== 'quarantined' && (action === 'close' || !cancellation.signal.aborted)) {
+          // The host drops its claim on close. Only a close canceled before
+          // dispatch may hand the tab back; sent closes stay quarantined.
+          leases.release(tabId, client);
+        }
       }
     } finally {
       client.tasks.delete(id);
@@ -1250,6 +1284,8 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
 });
 
 chrome.tabs.onRemoved.addListener(tabId => {
+  if (leases.get(tabId)?.state === 'quarantined') leases.release(tabId);
+  for (const client of clients.values()) client.opened.delete(tabId);
   forgetIdleTab(tabId);
 });
 chrome.storage.onChanged.addListener((changes, area) => {
