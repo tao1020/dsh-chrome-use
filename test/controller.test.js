@@ -498,6 +498,166 @@ test('drag toText also searches open shadow roots for the drop target', async ()
   assert.match(planExpression, /shadowRoot/);
 });
 
+const flushWait = () => new Promise(resolve => setImmediate(resolve));
+
+for (const action of ['wait', 'assert']) {
+  test(`${action} rechecks a URL change during tabs.get and wakes on same-document navigation`, async t => {
+    const { controller, api, listeners } = fixture();
+    await controller.execute('claim', { tabId: 7 });
+    const state = controller.attached.get(7);
+    state.mainFrameId = 'main';
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
+    let reads = 0;
+    let url = 'https://example.com/start';
+    api.tabs.get = async () => {
+      if (++reads === 2) { // The first read is the common URL safety check.
+        listeners.event({ tabId: 7 }, 'Page.frameNavigated', { frame: { id: 'main' } });
+        return { id: 7, url: 'https://example.com/done' }; // stale hit
+      }
+      return { id: 7, url };
+    };
+    const waiting = controller.execute(action, { tabId: 7, urlContains: '/done', timeoutMs: 1000 });
+    await flushWait();
+    assert.equal(reads, 3);
+    assert.equal(state.waitEvents.size, 1);
+    listeners.event({ tabId: 7 }, 'Page.navigatedWithinDocument', { frameId: 'child', url: 'https://example.com/done' });
+    await flushWait();
+    assert.equal(reads, 3);
+    url = 'https://example.com/done';
+    listeners.event({ tabId: 7 }, 'Page.navigatedWithinDocument', { frameId: 'main' });
+    await flushWait();
+    assert.equal(state.waitEvents.size, 0);
+    assert.equal((await waiting).waitedMs, 0);
+  });
+}
+
+test('a missed navigation event still falls back to a URL read', async t => {
+  const { controller, api } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
+  const pending = controller.execute('wait', { tabId: 7, urlContains: '/done' });
+  await flushWait();
+  api.tabs.get = async id => ({ id, url: 'https://example.com/done' });
+  t.mock.timers.tick(250);
+  assert.equal((await pending).waitedMs, 250);
+  assert.equal(controller.attached.get(7).waitEvents.size, 0);
+});
+
+test('a replacement attachment during URL preflight never receives the old navigation', async () => {
+  const { controller, api, calls, listeners } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const get = api.tabs.get;
+  api.tabs.get = async id => {
+    api.tabs.get = get;
+    listeners.detach({ tabId: id }, 'target_closed');
+    await controller.execute('claim', { tabId: id });
+    return get(id);
+  };
+  await assert.rejects(controller.perform('navigate', { tabId: 7, url: 'https://example.com/new' }), /TAB_NOT_ATTACHED/);
+  assert.ok(!calls.some(([method]) => method === 'Page.navigate'));
+});
+
+test('failed and canceled reloads stop their load listener without replay', async () => {
+  let fail = true;
+  const { controller, calls } = fixture({ 'Page.reload': () => { if (fail) throw new Error('reload failed'); return {}; } });
+  await controller.execute('claim', { tabId: 7 });
+  const state = controller.attached.get(7);
+  const reload = signal => controller.execute('history', { tabId: 7, action: 'reload' }, signal);
+  await assert.rejects(reload(), /reload failed/);
+  assert.equal(state.waitEvents.size, 0);
+  fail = false;
+  const cancel = new AbortController();
+  const pending = reload(cancel.signal);
+  await flushWait();
+  assert.equal(state.waitEvents.size, 1);
+  cancel.abort();
+  await assert.rejects(pending, /COMMAND_CANCELED/);
+  assert.equal(state.waitEvents.size, 0);
+  assert.equal(calls.filter(([method]) => method === 'Page.reload').length, 2);
+});
+
+test('network idle schedules the exact remaining quiet time and rechecks intervening traffic', async t => {
+  const { controller, listeners } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const state = controller.attached.get(7);
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
+  const event = (method, requestId) => listeners.event({ tabId: 7 }, `Network.${method}`, { requestId, request: { url: 'https://example.com/path' } });
+  event('requestWillBeSent', 'first');
+  let result;
+  const waiting = controller.execute('wait', { tabId: 7, networkIdle: true, timeoutMs: 2000 }).then(value => { result = value; });
+  await flushWait();
+  assert.equal(state.waitEvents.size, 1);
+  t.mock.timers.tick(117);
+  event('loadingFinished', 'first');
+  await flushWait();
+  t.mock.timers.tick(432);
+  event('requestWillBeSent', 'second');
+  event('loadingFailed', 'second');
+  await flushWait();
+  t.mock.timers.tick(68);
+  await flushWait();
+  t.mock.timers.tick(431);
+  await flushWait();
+  assert.equal(result, undefined);
+  t.mock.timers.tick(1);
+  await flushWait();
+  assert.equal(result?.waitedMs, 1049);
+  assert.equal(state.waitEvents.size, 0);
+  await waiting;
+});
+
+test('network wait diagnostics omit credentials, queries, fragments and excess URLs', async () => {
+  const { controller, listeners } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  for (let i = 0; i < 10; i++) listeners.event({ tabId: 7 }, 'Network.requestWillBeSent', {
+    requestId: String(i), request: { url: `https://secret@example.com/p${i}?token=secret#secret` },
+  });
+  await assert.rejects(controller.execute('wait', { tabId: 7, networkIdle: true, timeoutMs: 100 }), error => {
+    assert.match(error.message, /WAIT_TIMEOUT.*inFlight=10.*example.com/);
+    assert.doesNotMatch(error.message, /secret|token/);
+    assert.ok(error.message.match(/example.com/g).length <= 5);
+    return true;
+  });
+});
+
+test('detach rejects active response and idle waits and removes listeners synchronously', async () => {
+  const { controller, listeners } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const state = controller.attached.get(7);
+  const pending = [controller.execute('wait_response', { tabId: 7, status: 200, timeoutMs: 500 }),
+    controller.execute('wait', { tabId: 7, networkIdle: true, timeoutMs: 500 })].map(p => assert.rejects(p, /TAB_NOT_ATTACHED/));
+  await flushWait();
+  listeners.detach({ tabId: 7 }, 'target_closed');
+  assert.equal(state.waitEvents.size, 0);
+  await Promise.all(pending);
+});
+
+test('detach after a matching event cannot read the body from a different session', async () => {
+  const { controller, calls, listeners } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const pending = controller.execute('wait_response', { tabId: 7, status: 200, includeBody: true });
+  const target = { tabId: 7 };
+  const requestId = 'r';
+  const url = 'https://example.com/';
+  listeners.event(target, 'Network.requestWillBeSent', { requestId, request: { url, method: 'GET' } });
+  listeners.event(target, 'Network.responseReceived', { requestId, response: { url, status: 200 } });
+  listeners.event(target, 'Network.loadingFinished', { requestId });
+  listeners.detach(target, 'target_closed');
+  await assert.rejects(pending, /TAB_NOT_ATTACHED/);
+  assert.ok(!calls.some(([method]) => method === 'Network.getResponseBody'));
+});
+
+test('changed text returned during detach cannot satisfy a wait', async () => {
+  const { controller, listeners } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  let reads = 0;
+  controller.text = async () => {
+    if (++reads === 2) listeners.detach({ tabId: 7 }, 'target_closed');
+    return { digest: reads, preview: String(reads) };
+  };
+  await assert.rejects(controller.execute('wait', { tabId: 7, selector: '#status', changed: true }), /TAB_NOT_ATTACHED/);
+});
+
 test('networkIdle forgets requests that belong to the previous document', async () => {
   const { controller, listeners } = fixture();
   await controller.execute('claim', { tabId: 7 });

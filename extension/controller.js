@@ -1,6 +1,7 @@
 // Interaction patterns (drag, hover, select, upload, wait, dialogs) are adapted
 // from dsh-chrome-bridge (MIT, Copyright (c) 2026 OrderG-X). See THIRD_PARTY_NOTICES.md.
 import { validateArgs } from './protocol.js';
+import { discardAttachment, navigationEvent, networkIdle, pauseNetwork, waitForTabEvent } from './tab-events.js';
 import { CHALLENGE_FN, DEEP_SELECTOR_HELPER, MARKDOWN_FN, TEXT_EXPRESSION } from './page-content.js';
 import { CDP_INPUT_METHOD, failureFromError, failureSummary } from './failures.js';
 import { fillIndependentFields } from './form-batch.js';
@@ -160,30 +161,6 @@ function deepScanDue(poll, deadline) {
   if (throttled && now - poll.lastDeepAt < DEEP_POLL_MIN_GAP_MS) return false;
   poll.lastDeepAt = now;
   return true;
-}
-
-function waitForTabEvent(state, match, timeout, signal) {
-  signal.throwIfAborted();
-  let stop;
-  const promise = new Promise((resolve, reject) => {
-    const abort = () => { cleanup(); reject(new Error('COMMAND_CANCELED')); };
-    const listener = (method, params) => {
-      const result = match(method, params);
-      if (result === undefined) return;
-      cleanup();
-      resolve(result);
-    };
-    const timer = setTimeout(() => stop(), timeout);
-    const cleanup = () => {
-      clearTimeout(timer);
-      state.waitEvents.delete(listener);
-      signal.removeEventListener('abort', abort);
-    };
-    stop = () => { cleanup(); resolve(undefined); };
-    signal.addEventListener('abort', abort, { once: true });
-    state.waitEvents.add(listener);
-  });
-  return { promise, stop };
 }
 
 // Emulation applies to the real tab, so it must not outlive the claim. The
@@ -431,8 +408,7 @@ export class BrowserController {
     // while a previous native cleanup can still detach it.
     this.pendingCleanup = new Map();
     api.debugger.onDetach.addListener(({ tabId }, reason) => {
-      clearTimeout(this.attached.get(tabId)?.chooserTimer);
-      if (!this.attached.delete(tabId)) return;
+      if (!discardAttachment(this.attached, tabId)) return;
       // Detach is not always a close: Chrome drops the target when it discards a
       // tab or moves it between windows. Tell the owner whether the tab still
       // exists, so a live tab keeps its lease and the same chat can re-claim it.
@@ -443,8 +419,7 @@ export class BrowserController {
       this.api.tabs.get(tabId).then(() => notify(true), () => notify(false));
     });
     api.tabs.onRemoved.addListener(tabId => {
-      clearTimeout(this.attached.get(tabId)?.chooserTimer);
-      const wasAttached = this.attached.delete(tabId);
+      const wasAttached = discardAttachment(this.attached, tabId);
       const wasLive = this.liveDetached.delete(tabId);
       // A removed tab can never be reclaimed. Report it when it was attached or
       // when an earlier detach kept its lease for a still-open tab.
@@ -498,7 +473,7 @@ export class BrowserController {
     clearTimeout(state?.chooserTimer);
     // Release must restore the user's tab even when the caller forgets chrome_emulate reset.
     if (state?.emulation) await this.clearEmulation(tabId, AbortSignal.timeout(1500), true);
-    const attached = this.attached.delete(tabId);
+    const attached = this.attached.get(tabId) === state && discardAttachment(this.attached, tabId);
     const cleanup = attached
       ? this.trackCleanup(tabId, this.api.debugger.detach({ tabId }))
       : this.pendingCleanup.get(tabId);
@@ -559,7 +534,10 @@ export class BrowserController {
       if (request) request.durationMs = Date.now() - request.at;
     }
     if (method === 'Network.loadingFinished' || method === 'Network.loadingFailed') { state.networkRequests.delete(params.requestId); state.networkInFlight = state.networkRequests.size; }
-    if (method === 'Page.loadEventFired' && state.loadResolve) { const resolve = state.loadResolve; state.loadResolve = null; resolve(true); }
+    if (navigationEvent(state, method, params)) {
+      state.urlRevision = (state.urlRevision ?? 0) + 1;
+      if (method === 'Page.frameNavigated' && params.frame.id) state.mainFrameId = params.frame.id;
+    }
     if (method === 'Page.javascriptDialogOpening') {
       state.dialog = { type: params.type, message: clip(params.message, 2000), defaultPrompt: clip(params.defaultPrompt, 1000) };
       // chrome_close defaults to force=true: a beforeunload guard must not leave
@@ -636,7 +614,7 @@ export class BrowserController {
       const frames = blocked && !signal?.aborted ? await this.extensionFrames(tabId) : undefined;
       throw attachFailure(error, tabId, currentUrl, 'attach', frames);
     }
-    this.attached.set(tabId, { mocks: [], mockEnabled: false, refs: new Map(), frames: new Map(), revision: 0, logs: [], logSeq: 0, requests: [], requestSeq: 0, dialog: null, chooser: null, chooserTimer: null, loadResolve: null, lastNetworkActivity: Date.now(), networkInFlight: 0, networkRequests: new Map(), mainFrameId: null, actions: [], actionSeq: 0, challenge: null, emulation: null, acceptBeforeUnload: false, waitEvents: new Set(), domObserver: null, domBindingInstalled: false });
+    this.attached.set(tabId, { mocks: [], mockEnabled: false, refs: new Map(), frames: new Map(), revision: 0, logs: [], logSeq: 0, requests: [], requestSeq: 0, dialog: null, chooser: null, chooserTimer: null, urlRevision: 0, lastNetworkActivity: Date.now(), networkInFlight: 0, networkRequests: new Map(), mainFrameId: null, actions: [], actionSeq: 0, challenge: null, emulation: null, acceptBeforeUnload: false, waitEvents: new Set(), domObserver: null, domBindingInstalled: false });
     this.liveDetached.delete(tabId);
     let stage = 'attach';
     try {
@@ -1361,13 +1339,13 @@ export class BrowserController {
     }
   }
 
-  async waitForLoad(state, signal, milliseconds = 5000) {
-    let resolveLoad;
-    const loaded = new Promise(resolve => { resolveLoad = resolve; state.loadResolve = resolve; });
-    let timer;
-    const timedOut = new Promise(resolve => { timer = setTimeout(() => resolve(false), milliseconds); });
-    try { return await Promise.race([loaded, timedOut]); }
-    finally { clearTimeout(timer); if (state.loadResolve === resolveLoad) state.loadResolve = null; }
+  async navigateAndWait(state, signal, dispatch) {
+    const loaded = waitForTabEvent(state, method => method === 'Page.loadEventFired' ? true : undefined, 5000, signal, { duringInput: true });
+    try {
+      const [event] = await Promise.all([loaded.promise, dispatch()]);
+      if (state.detached) throw new Error('COMMAND_CANCELED: debugger detached during navigation; inspect before retrying');
+      return Boolean(event);
+    } finally { loaded.stop(); }
   }
 
   // The action log is intentionally small and text-free: it records which tool
@@ -1489,10 +1467,6 @@ export class BrowserController {
 
   // One condition evaluation shared by chrome_wait and chrome_assert.
   async condition(tabId, args, signal, cdp, objectId, deep = true) {
-    if (args.urlContains) {
-      const tab = await bounded(this.api.tabs.get(tabId), signal, 'tabs.get');
-      return String(tab.url ?? '').includes(args.urlContains);
-    }
     if (args.selector) {
       const result = await cdp('Runtime.evaluate', {
         returnByValue: true,
@@ -1506,10 +1480,6 @@ export class BrowserController {
         expression: `(() => { const body = document.body; return Boolean(body && body.innerText && body.innerText.includes(${JSON.stringify(args.text)})); })()`,
       });
       return Boolean(result.result?.value);
-    }
-    if (args.networkIdle) {
-      const state = this.attached.get(tabId);
-      return (state?.networkInFlight ?? 0) === 0 && Date.now() - (state?.lastNetworkActivity ?? 0) >= 500;
     }
     if (args.predicate) {
       const result = await cdp('Runtime.evaluate', { expression: `Boolean(${args.predicate})`, returnByValue: true, timeout: 2000 });
@@ -1525,7 +1495,7 @@ export class BrowserController {
   }
 
   async dispatchWithDialog(state, dispatch, signal) {
-    const opened = waitForTabEvent(state, method => method === 'Page.javascriptDialogOpening' ? state.dialog : undefined, 2500, signal);
+    const opened = waitForTabEvent(state, method => method === 'Page.javascriptDialogOpening' ? state.dialog : undefined, 2500, signal, { duringInput: true });
     try {
       const dispatched = Promise.resolve().then(dispatch).then(result => ({ result }));
       return await Promise.race([
@@ -1593,7 +1563,7 @@ export class BrowserController {
 
   async stopObservingDom(tabId, state) {
     const observer = state?.domObserver;
-    if (!observer) return;
+    if (!observer || state.detached) return;
     state.domObserver = null;
     await this.command(tabId, 'Runtime.evaluate', {
       contextId: observer.contextId,
@@ -1627,6 +1597,7 @@ export class BrowserController {
       return args.includeBody ? undefined : hit;
     }, timeout, signal);
     const response = await received.promise;
+    if (state.detached) throw new Error('TAB_NOT_ATTACHED: claim the tab again');
     if (!response) {
       if (hit) throw new Error('NETWORK_BODY_UNAVAILABLE: the matching response body did not finish before the deadline');
       const recent = state.requests.slice(-5).map(item => `${item.method} ${item.status ?? '-'} ${item.url}`).join(' | ');
@@ -1637,7 +1608,11 @@ export class BrowserController {
     if (response.failed) throw new Error('NETWORK_BODY_UNAVAILABLE: the matching request failed before its body loaded');
     let body;
     try { body = await this.command(tabId, 'Network.getResponseBody', { requestId: response.requestId }, signal); }
-    catch (error) { throw new Error(`NETWORK_BODY_UNAVAILABLE: ${clip(error.message, 300)}`); }
+    catch (error) {
+      if (signal.aborted) throw error;
+      throw new Error(`NETWORK_BODY_UNAVAILABLE: ${clip(error.message, 300)}`);
+    }
+    if (state.detached) throw new Error('TAB_NOT_ATTACHED: claim the tab again');
     const raw = String(body?.body ?? '');
     let text = raw;
     if (body?.base64Encoded) {
@@ -1761,7 +1736,7 @@ export class BrowserController {
     } finally {
       // Removing the tab also drops the debugger session. Clearing state here
       // keeps a failed remove from leaving a claim pointing at a closed tab.
-      this.attached.delete(tabId);
+      if (this.attached.get(tabId) === state) discardAttachment(this.attached, tabId);
     }
     return { tabId, closed: true, forcedBeforeUnload: Boolean(force && state) };
   }
@@ -2319,13 +2294,15 @@ export class BrowserController {
         note: 'A captcha or pending dialog needs the user; retrying synthetic input will not clear it.',
       };
     }
-    if (!this.attached.has(tabId)) throw new Error('TAB_NOT_ATTACHED: claim the tab again');
+    const attachment = this.attached.get(tabId);
+    if (!attachment) throw new Error('TAB_NOT_ATTACHED: claim the tab again');
     if (action === 'release') {
       await this.detachTab(tabId);
       return { tabId, released: true };
     }
     if (action === 'wait_response') return this.waitResponse(tabId, args, signal);
     const tabInfo = await bounded(this.api.tabs.get(tabId), signal, 'tabs.get');
+    if (attachment !== this.attached.get(tabId)) throw new Error('TAB_NOT_ATTACHED: claim the tab again');
     pageUrl(tabInfo.url);
     signal.throwIfAborted();
     if (action === 'activate') {
@@ -2359,17 +2336,15 @@ export class BrowserController {
       state.refs.clear();
       const { currentIndex, entries } = await cdp('Page.getNavigationHistory');
       if (args.action === 'reload') {
-        const loaded = this.waitForLoad(state, signal);
-        await cdp('Page.reload', { ignoreCache: false });
-        return { tabId, action: 'reload', loaded: await loaded, note: 'Take a fresh snapshot; references from before the reload are stale.' };
+        const loaded = await this.navigateAndWait(state, signal, () => cdp('Page.reload', { ignoreCache: false }));
+        return { tabId, action: 'reload', loaded, note: 'Take a fresh snapshot; references from before the reload are stale.' };
       }
       const targetIndex = args.action === 'back' ? currentIndex - 1 : currentIndex + 1;
       const target = entries?.[targetIndex];
       if (!target) throw new Error(args.action === 'back' ? 'NO_BACK_HISTORY: this tab has no earlier page' : 'NO_FORWARD_HISTORY: this tab has no later page');
-      const loaded = this.waitForLoad(state, signal);
-      await cdp('Page.navigateToHistoryEntry', { entryId: target.id });
+      const loaded = await this.navigateAndWait(state, signal, () => cdp('Page.navigateToHistoryEntry', { entryId: target.id }));
       const tab = await bounded(this.api.tabs.get(tabId), signal, 'tabs.get');
-      return { tabId, action: args.action, url: clip(tab.url, 4096), title: clip(tab.title, 300), loaded: await loaded, note: 'Take a fresh snapshot; references from before the navigation are stale.' };
+      return { tabId, action: args.action, url: clip(tab.url, 4096), title: clip(tab.title, 300), loaded, note: 'Take a fresh snapshot; references from before the navigation are stale.' };
     }
     if (action === 'emulate') return this.emulate(tabId, args, cdp, signal);
     if (action === 'fill_many') return this.fillMany(tabId, args, signal, options);
@@ -2733,17 +2708,30 @@ export class BrowserController {
       state.dialog = null;
       return { tabId, type: dialog.type, accepted: args.accept };
     }
-    if (action === 'wait') {
+    if (action === 'wait' || action === 'assert') {
+      const asserting = action === 'assert';
       if (args.changed && args.gone) throw new Error('WAIT_CONDITION: changed and gone cannot be combined');
       if (args.changed && !args.selector && !args.ref) throw new Error('WAIT_CONDITION: changed needs selector or ref to know what to watch');
       const conditions = [args.ref, args.selector, args.text, args.urlContains, args.predicate, args.networkIdle ? 'network' : undefined].filter(value => value !== undefined);
       if (conditions.length !== 1) throw new Error('WAIT_CONDITION: give exactly one of ref, selector, text, urlContains, predicate or networkIdle');
-      const timeout = args.timeoutMs ?? 5000;
+      const timeout = args.timeoutMs ?? (asserting ? 0 : 5000);
       const started = Date.now();
       const deadline = started + timeout;
       const gone = Boolean(args.gone);
       const state = this.attached.get(tabId);
-      const timeoutError = () => new Error(`WAIT_TIMEOUT: ${timeout}ms (inFlight=${state?.networkInFlight}, quiet=${Date.now() - (state?.lastNetworkActivity ?? 0)}, urls=${[...(state?.networkRequests?.values() ?? [])].join(',')})`);
+      const checkAttachment = () => {
+        signal.throwIfAborted();
+        if (state.detached) throw new Error('TAB_NOT_ATTACHED: claim the tab again');
+      };
+      const timeoutError = () => {
+        if (asserting) return new Error(`ASSERT_FAILED: the condition was ${gone ? 'true' : 'false'} after ${Date.now() - started}ms; snapshot the page before acting`);
+        const urls = [];
+        for (const url of state.networkRequests.values()) {
+          urls.push(clip(safeUrl(url), 160));
+          if (urls.length === 5) break;
+        }
+        return new Error(`WAIT_TIMEOUT: ${timeout}ms (inFlight=${state.networkInFlight}, quiet=${Date.now() - state.lastNetworkActivity}, urls=${urls.join(',')})`);
+      };
       let objectId;
       try {
         if (args.ref) {
@@ -2751,21 +2739,24 @@ export class BrowserController {
           catch (error) {
             if ((gone || args.changed) && /STALE_ELEMENT/.test(error.message)) {
               if (args.changed) throw new Error('WAIT_CHANGED_SOURCE_MISSING: the ref is no longer attached to the page');
-              return { tabId, waitedMs: 0, gone: true };
+              return { tabId, waitedMs: 0, gone: true, ...(asserting ? { passed: true } : {}) };
             }
             throw error;
           }
         }
+        checkAttachment();
         if (args.changed) {
           // "changed" compares against a snapshot taken when the call arrives, so
           // a page that is merely slow looks the same as one that never updates.
           const before = options.waitBaseline ?? await this.text(tabId, args, signal, cdp, objectId);
+          checkAttachment();
           if (!before) throw new Error('WAIT_CHANGED_SOURCE_MISSING: nothing matched when chrome_wait was called; wait for the element with chrome_wait first');
           const observer = await this.observeDom(tabId, state, signal);
           while (true) {
-            signal.throwIfAborted();
+            checkAttachment();
             const generation = observer?.generation;
             const after = await this.text(tabId, args, signal, cdp, objectId);
+            checkAttachment();
             if (after && after.connected === false) {
               // A detached node keeps answering callFunctionOn with its old text, and
               // DOM.resolveNode hands that same node straight back, so element() cannot
@@ -2774,13 +2765,16 @@ export class BrowserController {
               const saved = state?.refs.get(args.ref);
               await this.command(tabId, 'Runtime.releaseObject', { objectId }, AbortSignal.timeout(1000)).catch(() => {});
               objectId = undefined;
+              checkAttachment();
               const rebound = await this.healRef(tabId, args.ref, saved ?? {}, signal).catch(error => {
                 if (/^STALE_ELEMENT/.test(error.message)) return null;
                 throw error;
               });
               if (!rebound) throw new Error('WAIT_CHANGED_SOURCE_MISSING: the page replaced this element and it could not be re-bound; pass a selector instead of a ref');
               objectId = rebound;
+              checkAttachment();
               const fresh = await this.text(tabId, args, signal, cdp, objectId);
+              checkAttachment();
               if (!fresh || fresh.connected === false) throw new Error('WAIT_CHANGED_SOURCE_MISSING: the page replaced this element and the replacement is already detached; pass a selector instead of a ref');
               // A replacement with the same text is not a change: keep watching it,
               // with the same deadline check and pause as an ordinary poll so a page
@@ -2809,66 +2803,52 @@ export class BrowserController {
         let observed = false;
         const poll = { round: 0, lastDeepAt: 0, startedAt: Date.now() };
         while (true) {
-          signal.throwIfAborted();
+          checkAttachment();
           const generation = observer?.generation;
           // Absence is decided by a miss, so a shallow pass would report a
           // shadow-root element as already gone: gone waits always deep-scan.
           const deep = gone || deepScanDue(poll, deadline);
-          const matched = await this.condition(tabId, args, signal, cdp, objectId, deep);
-          if (matched !== gone) return { tabId, waitedMs: Date.now() - started, gone };
-          if (Date.now() >= deadline) {
-            if (args.selector && !deep) continue; // The shallow call crossed the deadline.
-            throw timeoutError();
-          }
-          if (!observed && (args.selector || args.ref || args.text)) {
-            observed = true;
-            observer = await this.observeDom(tabId, state, signal);
-            if (observer) continue;
-          }
-          await this.pauseCondition(state, observer, generation, deadline, signal);
-        }
-      } finally {
-        await this.stopObservingDom(tabId, state);
-        if (objectId) await this.command(tabId, 'Runtime.releaseObject', { objectId }, AbortSignal.timeout(1000)).catch(() => {});
-      }
-    }
-    if (action === 'assert') {
-      const conditions = [args.ref, args.selector, args.text, args.urlContains, args.predicate, args.networkIdle ? 'network' : undefined].filter(value => value !== undefined);
-      if (conditions.length !== 1) throw new Error('WAIT_CONDITION: give exactly one of ref, selector, text, urlContains, predicate or networkIdle');
-      const timeout = args.timeoutMs ?? 0;
-      const started = Date.now();
-      const deadline = started + timeout;
-      const gone = Boolean(args.gone);
-      const state = this.attached.get(tabId);
-      let objectId;
-      try {
-        if (args.ref) {
-          try { objectId = await this.element(tabId, args.ref, signal); }
-          catch (error) {
-            if (gone && /STALE_ELEMENT/.test(error.message)) return { tabId, passed: true, gone: true, waitedMs: 0 };
-            throw error;
-          }
-        }
-        let observer;
-        let observed = false;
-        const poll = { round: 0, lastDeepAt: 0, startedAt: Date.now() };
-        while (true) {
-          signal.throwIfAborted();
-          const generation = observer?.generation;
+          const revision = state.urlRevision;
+          let tab;
           let matched;
-          const deep = gone || deepScanDue(poll, deadline);
-          try { matched = await this.condition(tabId, args, signal, cdp, objectId, deep); }
-          catch (error) {
-            if (!gone || !/WAIT_PREDICATE_ERROR/.test(error.message)) throw error;
+          try {
+            if (args.urlContains) {
+              tab = await bounded(this.api.tabs.get(tabId), signal, 'tabs.get');
+              matched = String(tab.url ?? '').includes(args.urlContains);
+            } else if (args.networkIdle) matched = networkIdle(state);
+            else matched = await this.condition(tabId, args, signal, cdp, objectId, deep);
+          } catch (error) {
+            if (!asserting || !gone || !/WAIT_PREDICATE_ERROR/.test(error.message)) throw error;
             matched = false;
           }
+          checkAttachment();
+          // A navigation while tabs.get was in flight invalidates even a hit.
+          if (args.urlContains && state.urlRevision !== revision) {
+            if (Date.now() >= deadline) throw timeoutError();
+            continue;
+          }
           if (matched !== gone) {
-            const tab = await bounded(this.api.tabs.get(tabId), signal, 'tabs.get');
+            if (!asserting) return { tabId, waitedMs: Date.now() - started, gone };
+            tab ??= await bounded(this.api.tabs.get(tabId), signal, 'tabs.get');
+            checkAttachment();
+            if (args.networkIdle && networkIdle(state) === gone) {
+              if (Date.now() >= deadline) throw timeoutError();
+              continue;
+            }
             return { tabId, passed: true, gone, waitedMs: Date.now() - started, url: clip(tab.url, 4096), title: clip(tab.title, 300) };
           }
           if (Date.now() >= deadline) {
             if (args.selector && !deep) continue; // The shallow call crossed the deadline.
-            throw new Error(`ASSERT_FAILED: the condition was ${gone ? 'true' : 'false'} after ${Date.now() - started}ms; snapshot the page before acting`);
+            throw timeoutError();
+          }
+          if (args.networkIdle) {
+            await pauseNetwork(state, deadline, signal, gone);
+            continue;
+          }
+          if (args.urlContains) {
+            await waitForTabEvent(state, (method, params) => navigationEvent(state, method, params) ? true : undefined,
+              Math.min(250, deadline - Date.now()), signal).promise;
+            continue;
           }
           if (!observed && (args.selector || args.ref || args.text)) {
             observed = true;
@@ -2879,7 +2859,7 @@ export class BrowserController {
         }
       } finally {
         await this.stopObservingDom(tabId, state);
-        if (objectId) await this.command(tabId, 'Runtime.releaseObject', { objectId }, AbortSignal.timeout(1000)).catch(() => {});
+        if (objectId && !state.detached) await this.command(tabId, 'Runtime.releaseObject', { objectId }, AbortSignal.timeout(1000)).catch(() => {});
       }
     }
     if (action === 'content') {
