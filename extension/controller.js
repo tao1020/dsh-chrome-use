@@ -1477,20 +1477,24 @@ export class BrowserController {
   }
 
   // One condition evaluation shared by chrome_wait and chrome_assert.
-  async condition(tabId, args, signal, cdp, objectId, deep = true) {
+  async condition(tabId, args, signal, cdp, objectId, deep = true, strict = false) {
+    const matched = result => {
+      if (strict && (result.exceptionDetails || typeof result.result?.value !== 'boolean')) throw new Error('PLAN_CHECK: unable to read condition');
+      return Boolean(result.result?.value);
+    };
     if (args.selector) {
       const result = await cdp('Runtime.evaluate', {
         returnByValue: true,
         expression: `(() => { ${DEEP_SELECTOR_HELPER} const el = queryDeep(document, ${JSON.stringify(args.selector)}, ${deep}); if (!el) return false; const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && Number(s.opacity) !== 0; })()`,
       });
-      return Boolean(result.result?.value);
+      return matched(result);
     }
     if (args.text) {
       const result = await cdp('Runtime.evaluate', {
         returnByValue: true,
         expression: `(() => { const body = document.body; return Boolean(body && body.innerText && body.innerText.includes(${JSON.stringify(args.text)})); })()`,
       });
-      return Boolean(result.result?.value);
+      return matched(result);
     }
     if (args.predicate) {
       const result = await cdp('Runtime.evaluate', { expression: `Boolean(${args.predicate})`, returnByValue: true, timeout: 2000 });
@@ -2463,6 +2467,7 @@ export class BrowserController {
       const scrub = this.secretMask(tabId);
       for (const node of nodes) {
         if (!listedNode(node) || !node.backendDOMNodeId) continue;
+        if (options.exactTarget && (node.role?.value !== args.role || node.name?.value !== args.name)) continue;
         if (role && String(node.role?.value ?? '').toLowerCase() !== role) continue;
         if (name && !String(node.name?.value ?? '').toLowerCase().includes(name)) continue;
         matched++;
@@ -2475,10 +2480,12 @@ export class BrowserController {
       }
       const tab = await bounded(this.api.tabs.get(tabId), signal, 'tabs.get');
       if (this.attached.get(tabId) !== state || state.refs !== refs || state.frameRevision !== frameRevision || state.revision !== revision) throw new Error('PAGE_CHANGED: take a fresh snapshot');
+      if (options.exactTarget && (matched !== 1 || hits[0].displayName !== undefined || hits[0].disabled ||
+        (hits[0].frameId && hits[0].frameId !== state.mainFrameId))) throw new Error('PLAN_TARGET: expected one enabled exact main-frame match');
       const changes = refs.changes;
       let elements;
       try {
-        elements = hits.map(record => axEntry(state, record, refs, candidates, undefined, undefined, true));
+        elements = hits.map(record => axEntry(state, record, refs, options.exactTarget ? undefined : candidates, undefined, undefined, true));
       } finally {
         // A later oversized label must not undo an earlier invalidation.
         if (refs.changes !== changes) clearSnapshot(state);
@@ -2813,7 +2820,7 @@ export class BrowserController {
               tab = await bounded(this.api.tabs.get(tabId), signal, 'tabs.get');
               matched = String(tab.url ?? '').includes(args.urlContains);
             } else if (args.networkIdle) matched = networkIdle(state);
-            else matched = await this.condition(tabId, args, signal, cdp, objectId, deep);
+            else matched = await this.condition(tabId, args, signal, cdp, objectId, deep, options.strictCheck);
           } catch (error) {
             if (!asserting || !gone || !/WAIT_PREDICATE_ERROR/.test(error.message)) throw error;
             matched = false;

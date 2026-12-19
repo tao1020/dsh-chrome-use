@@ -3317,6 +3317,37 @@ test('batch honors click verification and preserves uncertain prior writes on la
   assert.equal(clicks, 1);
 });
 
+test('local plan skips missing conditions and accepts only one exact main-frame target before action', async () => {
+  const button = (id, name) => ({ backendDOMNodeId: id, role: { value: 'button' }, name: { value: name } });
+  const nodes = Array.from({ length: 60 }, (_, i) => button(i + 1, 'Save as'));
+  nodes.push(button(61, 'Save'));
+  const { controller } = fixture({
+    'Runtime.evaluate': p => ({ result: { value: p.expression.includes('location.href') ? 'doc' : !p.expression.includes('missing') } }),
+    'Accessibility.getFullAXTree': () => ({ nodes }),
+  });
+  await controller.execute('claim', { tabId: 7 });
+  const clicked = [];
+  const perform = controller.perform.bind(controller);
+  controller.perform = async (action, args, ...rest) => {
+    if (action !== 'click') return perform(action, args, ...rest);
+    clicked.push(controller.attached.get(7).refs.get(args.ref).backendNodeId);
+    return { tabId: 7 };
+  };
+  const click = { action: 'click', target: { role: 'button', name: 'Save' } };
+  const run = () => controller.execute('batch', { tabId: 7, plan: true, steps: [{ ...click, when: { text: 'missing' } }, click] });
+  const result = await run();
+  assert.equal(result.results[0].skipped, true);
+  assert.deepEqual(clicked, [61]);
+  nodes.push(button(62, 'Save'));
+  await assert.rejects(run(), /PLAN_TARGET/);
+  nodes.pop();
+  nodes[60].frameId = 'child';
+  await assert.rejects(run(), /PLAN_TARGET/);
+  nodes.pop();
+  await assert.rejects(run(), /PLAN_TARGET/);
+  assert.deepEqual(clicked, [61]);
+});
+
 test('batch stops at the step that navigated', async () => {
   let token = 'A';
   const { controller } = fixture({

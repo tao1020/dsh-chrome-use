@@ -84,6 +84,25 @@ DSH_CHROME_USE_PORT=18793 DSH_CHROME_USE_NAME=Codex dsh
 
 增量快照需要显式开启。首次调用 `chrome_snapshot` 传 `baselineId: "new"`，保留完整元素和返回的 `baselineId`。只有手上仍有这些行时，才按原范围传回最新编号。收到 `elements` 就全量替换；收到 `delta` 先核对 `from`，把表格展开成对象数组，按顺序执行 `rows.splice(at, remove, ...insert)`，再核对行数 `count`。其他元数据以新回复为准。编号不匹配、缺行或丢失回复时重新传 `"new"`。每个标签页只保留一份基线，最长 60 秒；旧扩展、超限或页面不完整时可能只返回全量。增量只比较本次可见的行，不代表整页未变。续页用 `snapshotId`，不要同时传 `baselineId`。
 
+### 在一个标签页内执行计划
+
+`chrome_batch` 默认按原顺序执行。传 `plan: true` 后，可以在执行时查找主文档内角色和名称完全匹配的唯一控件，并行验证结果。例如：
+
+```json
+{
+  "tabId": 7,
+  "plan": true,
+  "steps": [
+    { "action": "click", "when": { "selector": "#ready" }, "target": { "role": "button", "name": "保存" } },
+    { "action": "assert", "checks": [{ "text": "已保存" }, { "selector": "#receipt" }] }
+  ]
+}
+```
+
+`when` 不匹配时只跳过当前步骤，结果标记 `skipped: true`，后面的断言仍会执行。`checks` 同时检查 1–4 个条件，不等待页面变化；需要等待时先加 `wait`。条件只能选 `text`、`selector`、`urlContains` 之一。`target` 代替 `click`、`fill` 或 `select` 的 `args.ref`，不选第一个相似项。白名单须允许对应动作、条件用的 `assert` 和定位用的 `find`。
+
+最多 12 次逻辑操作，条件、定位、每条并行检查各算一次，底层安全复核不计。计划禁止 `predicate` 和 `stopOnNav: false`。旧扩展不支持计划时不会收到任何步骤。导航、对话框、部分填写或验证失败时检查停止位置和当前页面，**不要整批重试**。已发生的输入不会回滚。
+
 默认端口的 `port.json` 只由默认（DSH）bridge 写。同时运行多个 Harness 时，每个都用 `DSH_CHROME_USE_PORT` 指定一个自己的端口，并一直用同一个值；这样三份配对互不干扰，也不会因为启动顺序变化而失效。
 
 多个 Harness 可以同时操作不同的标签页，同一个标签页仍只归一个 Harness。另一个 Harness 抢先占用时返回 `TAB_OWNED_BY_ANOTHER_HARNESS`，不会排队等待。原来的单 Harness 安装不需要改配置。
@@ -246,6 +265,8 @@ Port 18792 is reserved for the `scripts/fixture.mjs` test page; the fixed port n
 `chrome_snapshot` and `chrome_find` can display longer lists as a JSON table. `columns` names the cells, `common` applies to every row, and `rows` preserves order and duplicates. A null cell means absent; the trailing `attributes` object appears only when needed. Copy the complete `ref` directly. Structured and persisted results are unchanged. Set `DSH_CHROME_USE_AX_RENDER=json` before starting the host for the original text format.
 
 Opt in with `baselineId: "new"` on `chrome_snapshot`. Pass the latest returned ID with the same scope only while you have its rows. Replace rows on `elements`; for `delta`, verify `from`, expand table rows to objects, apply each `rows.splice(at, remove, ...insert)` in order and verify `count`. Replace all metadata. Restart with `"new"` after a lost reply or mismatch. One baseline per tab lasts up to 60 seconds. Older workers, incomplete or oversized reads may only return full results. Changes cover the returned window, not the entire page. Use `snapshotId` alone for pagination.
+
+`chrome_batch` with `plan: true` runs on one document. `when` skips only its step on a miss. `target: {role, name}` replaces `args.ref` for click, fill or select and requires one exact main-frame match. For an assert step use `checks` instead of args to run 1–4 immediate checks in parallel, each with one of `text`, `selector`, `urlContains`. Use a separate wait for delayed changes. Each condition, lookup and parallel check counts toward the 12-operation limit. Allow implicit assert/find in restricted deployments. No predicates, navigation continuation or legacy downgrade. Inspect skipped steps, partial input and verification failures; never replay an uncertain batch. There is no rollback.
 
 Only the default (DSH) bridge writes the default port's `port.json`. When several harnesses run at once, give each one its own `DSH_CHROME_USE_PORT` and keep that value: the pairings then stay independent and cannot be invalidated by startup order.
 

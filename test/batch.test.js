@@ -3,6 +3,54 @@ import assert from 'node:assert/strict';
 import { validateArgs } from '../extension/protocol.js';
 import { runBatch } from '../extension/batch.js';
 
+const target = { role: 'button', name: 'Save' };
+const click = { action: 'click', target, when: { text: 'Ready' } };
+const group = { action: 'assert', checks: [{ selector: '#done' }, { text: 'Saved' }] };
+const plan = (steps, extra, allowed) => validateArgs('chrome_batch', { tabId: 7, plan: true, steps, ...extra }, allowed);
+
+test('plan preflight is repeatable, bounded and permission-aware even for skipped steps', () => {
+  const compiled = plan([click, group]);
+  assert.deepEqual(validateArgs('chrome_batch', compiled), compiled);
+  assert.throws(() => plan([click], {}, new Set(['click', 'assert'])), /ACTION_NOT_ALLOWED/);
+  assert.throws(() => plan([click], {}, new Set(['click', 'find'])), /ACTION_NOT_ALLOWED/);
+  assert.throws(() => plan([click], { stopOnNav: false }), /INVALID_ARGUMENT/);
+  assert.throws(() => plan(Array(5).fill(click)), /INVALID_ARGUMENT/);
+  for (const step of [{ ...click, args: { ref: 'r' } }, { ...click, when: { predicate: 'true' } },
+    { ...click, target: { ...target, tabId: 8 } }, { ...group, action: 'click' }, { ...group, target }, { ...group, checks: [{ text: 'A', selector: '#x' }] },
+    { action: 'wait', args: { predicate: 'true' } }, { ...group, checks: [{ text: 'a' }, { predicate: 'true' }] }]) {
+    assert.throws(() => plan([step]), /INVALID_ARGUMENT/);
+  }
+});
+
+test('plan joins every parallel check before failing, names the index and sends no later input', async () => {
+  const events = [];
+  const driver = { attached: new Map([[7, {}]]), documentToken: async () => 'A', guard: async () => {},
+    async perform(action, args) {
+      assert.equal(action, 'assert');
+      events.push(args.text ?? args.selector);
+      if (args.selector) throw new Error('ASSERT_FAILED: missing');
+      await new Promise(resolve => setImmediate(resolve));
+      events.push('settled');
+      return { passed: true };
+    } };
+  await assert.rejects(runBatch(driver, plan([group, click]), new AbortController().signal, {}), /step 0.*check 0/);
+  assert.deepEqual(events, ['#done', 'Saved', 'settled']);
+});
+
+test('a queued plan click refuses a replacement target and never enters input dispatch', async () => {
+  let lookups = 0;
+  let sent = 0;
+  const driver = { attached: new Map([[7, {}]]), documentToken: async () => 'A', guard: async () => {},
+    async perform(action, args, signal, options) {
+      if (action === 'assert') return { passed: true };
+      if (action === 'find') return { matched: 1, elements: [{ ...target, ref: `r${++lookups}` }] };
+      return options.withInput(() => { sent++; return {}; });
+    } };
+  await assert.rejects(runBatch(driver, plan([click]), new AbortController().signal, { withInput: work => work() }), /PLAN_TARGET/);
+  assert.equal(sent, 0);
+  assert.equal(lookups, 2);
+});
+
 test('batch applies deployment permissions to every nested action and keeps frozen arguments intact', () => {
   const args = Object.freeze({ text: 'ready', timeoutMs: '100' });
   const input = { tabId: 7, steps: [{ action: 'wait', args }, { action: 'key', args: { key: 'Tab' } }] };

@@ -81,6 +81,7 @@ test('legacy workers never receive a batch that depends on nested verification',
     await assert.rejects(bridge.call('batch', { tabId: 7, steps: [step] }, 'a'), /ACTION_NOT_ALLOWED/);
   }
   await bridge.call('batch', { tabId: 7, steps: [{ action: 'assert', args: { text: 'ok' } }] }, 'a');
+  await assert.rejects(bridge.call('batch', { tabId: 7, plan: true, steps: [{ action: 'key', args: { key: 'Tab' } }] }, 'a'), /ACTION_NOT_ALLOWED/);
   assert.deepEqual(sent.map(item => item.action), ['claim', 'batch']);
 });
 

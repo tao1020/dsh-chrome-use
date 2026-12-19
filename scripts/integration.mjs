@@ -376,6 +376,27 @@ try {
   check(rejected && await pageEval('window.batchClicks') === 0, 'invalid batch dispatched earlier input');
   const verified = await action('batch', { tabId, steps: [counted, { action: 'assert', args: { text: 'Batch clicks: 1' } }] });
   check(verified.completed && verified.results[0].expectation?.matched && await pageEval('window.batchClicks') === 1, 'batch did not verify exactly one click');
+  const resetCount = () => pageEval(`window.batchClicks = 0; document.querySelector('#delta-fixture').textContent = 'Plan counter'; true`);
+  const target = { role: 'button', name: 'Plan counter' };
+  const when = { selector: '#delta-fixture' };
+  const checks = [{ text: 'Batch clicks: 1' }, when];
+  await resetCount();
+  const startSingle = performance.now();
+  await action('assert', { tabId, ...when });
+  const counter = await action('find', { tabId, ...target });
+  check(counter.matched === 1, 'ambiguous fixture counter');
+  await action('click', { tabId, ref: counter.elements[0].ref });
+  for (const condition of checks) await action('assert', { tabId, ...condition });
+  const singleMs = performance.now() - startSingle;
+  check(await pageEval('window.batchClicks') === 1, 'individual calls did not click once');
+  await resetCount();
+  const startPlan = performance.now();
+  const planned = await action('batch', { tabId, plan: true, steps: [
+    { action: 'click', target, when }, { action: 'assert', checks },
+  ] });
+  const planMs = performance.now() - startPlan;
+  check(planned.completed && planned.results[1].checks === 2 && await pageEval('window.batchClicks') === 1, 'plan did not verify exactly one click');
+  console.log(`integration: isolated counter, 5 individual calls ${singleMs.toFixed(1)}ms, 1 plan ${planMs.toFixed(1)}ms; each clicked once`);
   await pageEval(`document.querySelector('#delta-fixture').remove(); true`);
   const snapshot = await action('snapshot', { tabId, maxElements: 200 });
   const refFor = name => {
