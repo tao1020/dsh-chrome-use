@@ -2309,13 +2309,69 @@ test('a ref invalidated by a re-render is rebound when role and name stay unique
   });
   await ambiguous.controller.execute('claim', { tabId: 7 });
   const saved = await ambiguous.controller.execute('snapshot', { tabId: 7 });
-  const tree2 = [
+  tree = [
     { role: { value: 'button' }, name: { value: 'Submit' }, backendDOMNodeId: 90 },
     { role: { value: 'button' }, name: { value: 'Submit' }, backendDOMNodeId: 91 },
   ];
   ambiguous.calls.length = 0;
   await assert.rejects(ambiguous.controller.execute('click', { tabId: 7, ref: saved.elements[0].ref }), /STALE_ELEMENT/);
 });
+
+for (const action of ['snapshot', 'find']) {
+  test(`${action} never rebinds a deleted duplicate to its surviving sibling outside the result limit`, async () => {
+    const nodes = [41, 42].map(backendDOMNodeId => ({ backendDOMNodeId, role: { value: 'button' }, name: { value: 'Delete' } }));
+    const { controller, calls } = fixture({
+      'Accessibility.getFullAXTree': () => ({ nodes }),
+      'DOM.resolveNode': ({ backendNodeId }) => backendNodeId === 41 ? {} : { object: { objectId: 'wrong' } },
+    });
+    await controller.execute('claim', { tabId: 7 });
+    const result = await controller.execute(action, action === 'find' ? { tabId: 7, name: 'Delete', maxResults: 1 } : { tabId: 7, maxElements: 1 });
+    nodes.shift();
+    await assert.rejects(controller.execute('click', { tabId: 7, ref: result.elements[0].ref }), /STALE_ELEMENT/);
+    assert.equal(calls.filter(([method]) => method === 'DOM.resolveNode').length, 1);
+    assert.ok(!calls.some(([method]) => method === 'Input.dispatchMouseEvent'));
+  });
+}
+
+for (const expired of [false, true]) {
+  test(`last page rebind requires its original uniqueness evidence (expired=${expired})`, async () => {
+    let nodes = ['First', 'Second'].map((value, i) => ({ backendDOMNodeId: i + 1, role: { value: 'button' }, name: { value } }));
+    const { controller } = fixture({
+      'Accessibility.getFullAXTree': () => ({ nodes }),
+      'DOM.resolveNode': ({ backendNodeId }) => backendNodeId === 3 ? { object: { objectId: 'new' } } : {},
+    });
+    await controller.execute('claim', { tabId: 7 });
+    const { snapshotId } = await controller.execute('snapshot', { tabId: 7, maxElements: 1 });
+    const { elements } = await controller.execute('snapshot', { tabId: 7, snapshotId, offset: 1 });
+    if (expired) controller.attached.get(7).snapshot.expiresAt = 0;
+    nodes = [{ ...nodes[1], backendDOMNodeId: 3 }];
+    const resolved = controller.element(7, elements[0].ref, new AbortController().signal);
+    if (expired) await assert.rejects(resolved, /STALE_ELEMENT/);
+    else assert.equal(await resolved, 'new');
+  });
+}
+
+for (const boundary of ['resolve', 'search', 'replacement']) {
+  test(`navigation during ${boundary} cannot resurrect a ref or return a new document object`, async () => {
+    let reads = 0;
+    const navigate = () => listeners.event({ tabId: 7 }, 'DOM.documentUpdated', {});
+    const { controller, listeners } = fixture({
+      'Accessibility.getFullAXTree': () => {
+        if (++reads === 2 && boundary === 'search') navigate();
+        return { nodes: [{ backendDOMNodeId: reads, role: { value: 'button' }, name: { value: 'Buy' } }] };
+      },
+      'DOM.resolveNode': ({ backendNodeId }) => {
+        if (backendNodeId === 1 && boundary !== 'resolve') return {};
+        if (boundary !== 'search') navigate();
+        return { object: { objectId: 'new-document' } };
+      },
+    });
+    await controller.execute('claim', { tabId: 7 });
+    const { elements } = await controller.execute('snapshot', { tabId: 7 });
+    await assert.rejects(controller.element(7, elements[0].ref, new AbortController().signal), /STALE_ELEMENT|PAGE_CHANGED/);
+    assert.equal(controller.attached.get(7).refs.size, 0);
+  });
+}
 
 test('network lists can be filtered by method, status and URL text', async () => {
   const { controller, listeners } = fixture();

@@ -1,6 +1,7 @@
 // Interaction patterns (drag, hover, select, upload, wait, dialogs) are adapted
 // from dsh-chrome-bridge (MIT, Copyright (c) 2026 OrderG-X). See THIRD_PARTY_NOTICES.md.
 import { validateArgs } from './protocol.js';
+import { assertCurrentRef, originallyUnique, RebindCandidates } from './reference-safety.js';
 import { discardAttachment, navigationEvent, networkIdle, pauseNetwork, waitForTabEvent } from './tab-events.js';
 import { CHALLENGE_FN, DEEP_SELECTOR_HELPER, MARKDOWN_FN, TEXT_EXPRESSION } from './page-content.js';
 import { CDP_INPUT_METHOD, failureFromError, failureSummary } from './failures.js';
@@ -369,11 +370,15 @@ function axRecord(node, scrub) {
   return record;
 }
 
-function axEntry(state, record, ref) {
+function axEntry(state, record, ref, candidates, source) {
   const { frameId, backendNodeId, role, name, displayName, ...properties } = record;
   const entry = { role: clip(role, 80), name: clip(displayName ?? name, 1000) };
   if (ref && backendNodeId) {
-    if (!state.refs.has(ref)) state.refs.set(ref, { backendNodeId, role: String(role ?? ''), name: String(name ?? '') });
+    if (!state.refs.has(ref)) {
+      const eligible = Boolean(role && name && displayName === undefined && (!frameId || frameId === state.mainFrameId));
+      state.refs.set(ref, { backendNodeId, role: String(role ?? ''), name: String(name ?? ''),
+        canRebind: eligible && candidates?.unique(record), source: eligible ? source : undefined });
+    }
     entry.ref = ref;
   }
   if (frameId && state.mainFrameId && frameId !== state.mainFrameId) entry.frame = true;
@@ -1012,6 +1017,7 @@ export class BrowserController {
     if (typeof saved === 'object' && saved.frameId) throw new Error('FRAME_UNSUPPORTED: this ref lives in a subframe; chrome_click, chrome_fill and chrome_select work there, everything else needs a main-frame ref');
     const backendNodeId = typeof saved === 'number' ? saved : saved.backendNodeId;
     const object = await this.resolveObject(tabId, backendNodeId, signal);
+    assertCurrentRef(this.attached, tabId, state, ref, saved);
     if (object) return object;
     const healed = await this.healRef(tabId, ref, saved, signal);
     if (healed) return healed;
@@ -1032,16 +1038,22 @@ export class BrowserController {
   // before the change can be rebound when its role and accessible name are
   // still unique in the tree. Ambiguous hits are left to a fresh snapshot.
   async healRef(tabId, ref, saved, signal) {
-    if (typeof saved === 'number') return null;
     const state = this.attached.get(tabId);
-    if (!state) return null;
+    assertCurrentRef(this.attached, tabId, state, ref, saved);
+    if (!originallyUnique(saved, state.snapshot)) return null;
     const { nodes } = await this.command(tabId, 'Accessibility.getFullAXTree', {}, signal);
-    const matches = nodes.filter(node => !node.ignored && node.backendDOMNodeId
-      && String(node.role?.value ?? '') === saved.role && String(node.name?.value ?? '') === saved.name);
-    if (matches.length !== 1) return null;
-    const object = await this.resolveObject(tabId, matches[0].backendDOMNodeId, signal);
+    assertCurrentRef(this.attached, tabId, state, ref, saved);
+    let match;
+    for (const node of nodes) {
+      if (node.ignored || !node.backendDOMNodeId || node.role?.value !== saved.role || node.name?.value !== saved.name) continue;
+      if (match || (node.frameId && node.frameId !== state.mainFrameId)) return null;
+      match = node;
+    }
+    if (!match) return null;
+    const object = await this.resolveObject(tabId, match.backendDOMNodeId, signal);
+    assertCurrentRef(this.attached, tabId, state, ref, saved);
     if (!object) return null;
-    state.refs.set(ref, { backendNodeId: matches[0].backendDOMNodeId, role: saved.role, name: saved.name });
+    state.refs.set(ref, { ...saved, backendNodeId: match.backendDOMNodeId });
     state.healed = (state.healed ?? 0) + 1;
     return object;
   }
@@ -2452,8 +2464,16 @@ export class BrowserController {
       }, signal);
       if (state.revision !== revision || state.frameRevision !== frameRevision || (args.snapshotId && snapshot !== state.snapshot)) throw new Error('PAGE_CHANGED: take a fresh snapshot');
       const entries = [];
-      for (let index = offset; index < Math.min(end, pool.length); index += 1) {
-        entries.push(axEntry(state, pool[index], observation ? undefined : `${prefix}-${index}`));
+      const mainEnd = Math.min(end, pool.length);
+      const fullTree = !observation && snapshot.region === undefined && offset < mainEnd;
+      const source = fullTree && (args.snapshotId || total > offset + limit) ? prefix : undefined;
+      const candidates = fullTree && !source ? new RebindCandidates() : null;
+      if (candidates) {
+        for (let i = offset; i < mainEnd; i++) candidates.add(pool[i]);
+        for (const row of pool) if (row.backendNodeId) candidates.count(row.role, row.name);
+      }
+      for (let index = offset; index < mainEnd; index += 1) {
+        entries.push(axEntry(state, pool[index], observation ? undefined : `${prefix}-${index}`, candidates, source));
       }
       for (const [position, row] of frameRows.entries()) {
         if (row.status === 'rejected' || !row.value.contextId) {
@@ -2491,21 +2511,28 @@ export class BrowserController {
       const max = args.maxResults ?? 20;
       let matched = 0;
       const hits = [];
+      const candidates = new RebindCandidates();
+      const scrub = this.secretMask(tabId);
       for (const node of nodes) {
         if (!listedNode(node) || !node.backendDOMNodeId) continue;
         if (role && String(node.role?.value ?? '').toLowerCase() !== role) continue;
         if (name && !String(node.name?.value ?? '').toLowerCase().includes(name)) continue;
         matched++;
-        if (hits.length < max) hits.push(node);
+        if (hits.length < max) {
+          const record = axRecord(node, scrub);
+          hits.push(record);
+          candidates.add(record);
+        }
+        candidates.count(node.role?.value, node.name?.value);
       }
       // Find adds refs without clearing the map, so a long session must not grow it forever.
       state.findRefs ??= [];
       for (const ref of state.findRefs.splice(0, Math.max(0, state.findRefs.length + hits.length - 5000))) state.refs.delete(ref);
       const prefix = crypto.randomUUID().slice(0, 8);
-      const elements = hits.map((node, index) => {
+      const elements = hits.map((record, index) => {
         const ref = `${prefix}-${index}`;
         state.findRefs.push(ref);
-        return axEntry(state, axRecord(node), ref);
+        return axEntry(state, record, ref, candidates);
       });
       const tab = await bounded(this.api.tabs.get(tabId), signal, 'tabs.get');
       if (state.revision !== revision) throw new Error('PAGE_CHANGED: take a fresh snapshot');
