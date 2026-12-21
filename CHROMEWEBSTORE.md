@@ -146,6 +146,7 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
+| 0.30.1 | 2026-12-21 | 修复 `chrome_handoff` 交接说明较长时横幅不显示的问题。无新增权限。 | 待发布 |
 | 0.30.0 | 2026-12-19 | 精简页面快照，支持分段读取、局部预览和多步核验，改进断线恢复与输入保护。无新增权限。 | 待发布 |
 | 0.29.6 | 2026-12-19 | `chrome_drag` 支持开放 Shadow DOM 内的元素与按文字查找放置区；无新增权限。 | 已上线 |
 | 0.29.5 | 2026-12-18 | `chrome_key` 的 meta/ctrl + v/c/x 自动附带粘贴/复制/剪切编辑命令，新增 `command` 参数显式指定；修复 canvas 编辑器里粘贴静默失败；无新增权限。 | 待发布 |

@@ -3696,6 +3696,53 @@ test('handoff blocks other actions until the user presses its banner button', as
   assert.equal(after.completed, true);
 });
 
+test('handoff banner shows a full 300-unit reason with quotes, backslashes and newlines', async t => {
+  const reason = `${'a"b\\c\nd'.repeat(25)}${'x'.repeat(125)}`;
+  assert.equal(reason.length, 300);
+  const appended = [];
+  const clickListeners = [];
+  const makeElement = tagName => ({
+    tagName,
+    id: '',
+    textContent: '',
+    style: {},
+    attributes: {},
+    children: [],
+    setAttribute(name, value) { this.attributes[name] = value; },
+    addEventListener(type, listener) { if (type === 'click') clickListeners.push(listener); },
+    append(...nodes) { this.children.push(...nodes); },
+    remove() {
+      const at = appended.indexOf(this);
+      if (at >= 0) appended.splice(at, 1);
+    },
+  });
+  const page = {
+    createElement: makeElement,
+    getElementById: id => appended.find(element => element.id === id) ?? null,
+    body: { append: element => appended.push(element) },
+    documentElement: { append: element => appended.push(element) },
+  };
+  const view = {};
+  const { controller } = fixture({
+    'Runtime.evaluate': params => ({
+      result: { value: new Function('document', 'window', `return ${params.expression}`)(page, view) },
+    }),
+  });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
+  await controller.execute('claim', { tabId: 7 });
+  const running = controller.execute('handoff', { tabId: 7, reason, focus: false, timeoutSec: 10 });
+  await flushWait();
+  const box = appended.find(element => element.id === '__dsh_handoff__');
+  if (clickListeners.length) clickListeners[0]();
+  else view.__dshHandoffDone = true;
+  t.mock.timers.tick(500);
+  await flushWait();
+  const result = await running;
+  assert.equal(result.done, true);
+  assert.equal(box?.id, '__dsh_handoff__');
+  assert.equal(box?.textContent, reason);
+});
+
 test('a protected origin asks the user once and then allows the action', async () => {
   const { controller, calls } = fixture();
   await controller.execute('claim', { tabId: 7 });
