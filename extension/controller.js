@@ -1932,7 +1932,7 @@ export class BrowserController {
       box.id = '__dsh_handoff__';
       box.setAttribute('role', 'status');
       box.setAttribute('aria-live', 'polite');
-      box.textContent = ${JSON.stringify(String(args.reason)).slice(0, 220)};
+      box.textContent = ${JSON.stringify(String(args.reason))};
       Object.assign(box.style, { position: 'fixed', left: '50%', bottom: '24px', transform: 'translateX(-50%)',
         zIndex: '2147483647', maxWidth: '70vw', padding: '12px 16px', borderRadius: '10px', color: '#fff',
         background: '#111827', font: '14px/1.4 system-ui, sans-serif', boxShadow: '0 8px 24px rgba(0,0,0,.35)' });
