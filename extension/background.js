@@ -1132,6 +1132,9 @@ async function handleCommand(client, message) {
     if ((action === 'release' || action === 'close') && tabId !== undefined) leases.release(tabId, client);
   } else {
     await settleFailedLease(client, openedTabId ?? tabId, action, cancellation.signal.aborted);
+    // Report the final lease state, not a guess based on the debugger error.
+    // A canceled command or a quarantined lease must not authorize a handoff.
+    if (tabId !== undefined && !cancellation.signal.aborted && !leases.get(tabId)) response.leaseReleased = true;
   }
   // An unresolved native cleanup must not acknowledge the command: the bridge
   // would release its lock while Chrome may still dispatch the old work.

@@ -3088,9 +3088,9 @@ test('a subframe fill types through the browser instead of assigning the value',
       const expression = String(params.expression);
       if (expression.includes('document.visibilityState')) return { result: { value: 'visible' } };
       if (expression.includes('window.__dshFillToken =')) return { result: { value: JSON.stringify({ before: '', type: 'text', token: 't1' }) } };
+      if (expression.includes('selectNodeContents')) return { result: { value: 'OK' } };
       if (expression.includes('document.hasFocus()')) return { result: { value: true } };
       if (expression.includes('window.__dshFillToken')) return { result: { value: 'typed' } };
-      if (expression.includes('selectNodeContents')) return { result: { value: 'OK' } };
       return frameWorld(['Rich'])(params);
     },
   });
@@ -3245,14 +3245,16 @@ test('subframe paste keeps status-like clipboard text private and refuses stolen
   let writes = 0;
   const input = { tagName: 'INPUT', isConnected: true, value: '', getAttribute: () => null,
     focus() { doc.activeElement = stolen ? {} : input; }, select() {} };
-  const doc = { querySelectorAll: () => [input], hasFocus: () => true,
+  let focusChecks = 0;
+  let loseFocusAfter = Infinity;
+  const doc = { querySelectorAll: () => [input], hasFocus: () => ++focusChecks <= loseFocusAfter,
     execCommand(command, _, text) { writes++; input.value = text; return true; } };
   const { controller } = fixture({
     'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main' }, childFrames: [{ frame: { id: 'child', url: 'https://widget.example/' } }] } }),
     'Page.createIsolatedWorld': () => ({ executionContextId: 7 }),
     'Runtime.evaluate': ({ contextId, expression }) => {
       if (contextId !== 7) return { result: { value: expression.includes('document.visibilityState') ? 'visible' : null } };
-      return { result: { value: new Function('document', 'globalThis', `return ${expression}`)(doc, world) } };
+      return { result: { value: new Function('document', 'globalThis', 'window', `return ${expression}`)(doc, world, world) } };
     },
   });
   await controller.execute('claim', { tabId: 7 });
@@ -3264,6 +3266,14 @@ test('subframe paste keeps status-like clipboard text private and refuses stolen
   assert.equal(controller.secretMask(7)?.('MISSING'), '••••');
   stolen = true;
   await assert.rejects(paste(), /STALE_ELEMENT/);
+  stolen = false;
+  loseFocusAfter = 0;
+  const unfocused = error => error.failure.code === 'INPUT_DOCUMENT_NOT_FOCUSED' && error.failure.actionSent === false;
+  await assert.rejects(paste(), unfocused);
+  for (loseFocusAfter of [0, 1]) {
+    focusChecks = 0;
+    await assert.rejects(controller.execute('fill', { tabId: 7, ref: elements.find(item => item.frame).ref, text: 'private' }), unfocused);
+  }
   assert.equal(writes, 1);
 });
 
@@ -3334,6 +3344,30 @@ test('chrome_paste stops before key dispatch on stolen focus', async () => {
   const { elements } = await controller.execute('snapshot', { tabId: 7 });
   await assert.rejects(withClipboard('tok-secret-123', () => controller.execute('paste', { tabId: 7, ref: elements[1].ref })), /STALE_ELEMENT/);
   assert.ok(!calls.some(([name]) => name.startsWith('Input.')));
+});
+
+test('chrome_paste distinguishes document focus loss before and during selection without sending keys', async () => {
+  for (const stage of ['focus', 'select']) {
+    let focused = true;
+    const doc = { hasFocus: () => focused };
+    class Input {}
+    const node = Object.assign(new Input(), {
+      type: 'password', ownerDocument: doc, isConnected: true, checkVisibility: () => true,
+      matches: () => false, getRootNode: () => doc,
+      focus() { doc.activeElement = node; focused = stage !== 'focus'; },
+      select() { focused = stage !== 'select'; },
+    });
+    const { controller, calls } = pasteFixture(() => '', {
+      'Runtime.callFunctionOn': ({ functionDeclaration: fn }) => ({ result: { value: fn.includes('selectNodeContents')
+        ? new Function('document', 'HTMLInputElement', 'HTMLTextAreaElement', `return (${fn})`)(doc, Input, class {})(node)
+        : { tag: 'INPUT', type: 'password' } } }),
+    });
+    await controller.execute('claim', { tabId: 7 });
+    const { elements } = await controller.execute('snapshot', { tabId: 7 });
+    await assert.rejects(withClipboard('sample', () => controller.execute('paste', { tabId: 7, ref: elements[1].ref })),
+      error => error.failure.code === 'INPUT_DOCUMENT_NOT_FOCUSED' && error.failure.actionSent === false);
+    assert.ok(!calls.some(([name]) => name.startsWith('Input.')));
+  }
 });
 
 test('chrome_paste reports an unknown dispatch without retry or spilling a transport error', async () => {
