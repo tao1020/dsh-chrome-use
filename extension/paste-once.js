@@ -5,25 +5,32 @@ import { readClipboardText } from './tab-reference.js';
 // Serialized into the isolated main world. Do not click arbitrary coordinates
 // to focus: overlays and focus handlers can redirect input to another field.
 function selectPasteTarget(node) {
-  const focused = () => node.isConnected && node.ownerDocument === document && document.hasFocus() &&
-    node.getRootNode().activeElement === node && !node.matches(':disabled,[aria-disabled="true"]') && !node.readOnly;
+  const focusStatus = () => {
+    if (!node.isConnected || node.ownerDocument !== document) return false;
+    if (!document.hasFocus()) return 'DOCUMENT_NOT_FOCUSED';
+    return node.getRootNode().activeElement === node && !node.matches(':disabled,[aria-disabled="true"]') && !node.readOnly;
+  };
   if (!node.isConnected || node.ownerDocument !== document || !node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
   const rich = node.isContentEditable;
   if (!rich && !(node instanceof HTMLTextAreaElement) &&
       !(node instanceof HTMLInputElement && ['text', 'search', 'url', 'tel', 'password', 'email', 'number'].includes(node.type))) return 'NOT_EDITABLE';
   node.focus();
-  if (!focused()) return false;
+  const initial = focusStatus();
+  if (initial !== true) return initial;
   if (rich) {
     const range = document.createRange();
     range.selectNodeContents(node);
     const selection = window.getSelection();
     selection.removeAllRanges();
     selection.addRange(range);
-    return focused() && selection.rangeCount === 1 && selection.getRangeAt(0).commonAncestorContainer === node;
+    const status = focusStatus();
+    return status === true ? selection.rangeCount === 1 && selection.getRangeAt(0).commonAncestorContainer === node : status;
   }
   node.select();
   // Email and number inputs do not expose selectionStart/End in Chrome.
-  return focused() && (node.selectionStart === null || (node.selectionStart === 0 && node.selectionEnd === node.value.length));
+  const status = focusStatus();
+  if (status !== true) return status;
+  return node.selectionStart === null || (node.selectionStart === 0 && node.selectionEnd === node.value.length);
 }
 
 export async function pasteOnce(driver, tabId, ref, signal, readText = readClipboardText) {
@@ -55,6 +62,7 @@ export async function pasteOnce(driver, tabId, ref, signal, readText = readClipb
       arguments: [{ objectId }], returnByValue: true }, signal);
     check();
     if (selected.result?.value === 'NOT_EDITABLE') throw new Error('NOT_TEXT_INPUT: select an editable text field');
+    if (!selected.exceptionDetails && selected.result?.value === 'DOCUMENT_NOT_FOCUSED') throw new Error('INPUT_DOCUMENT_NOT_FOCUSED: the target document lacks focus before paste');
     if (selected.exceptionDetails || selected.result?.value !== true) throw new Error('STALE_ELEMENT: paste target lost focus or selection');
     driver.rememberSecret(tabId, text);
     const shortcut = { key: 'v', code: 'KeyV', windowsVirtualKeyCode: 86, nativeVirtualKeyCode: 86, modifiers: os === 'mac' ? 4 : 2 };

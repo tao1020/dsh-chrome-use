@@ -59,3 +59,10 @@ test('an attached failure survives a second classification without a duplicate b
   assert.doesNotMatch(failure.message, /Failure:/);
   assert.equal(failureSummary(failure).code, 'ASSERT_FAILED');
 });
+
+test('document focus loss needs user intervention, not a snapshot or automatic replay', () => {
+  const failure = classifyFailure('INPUT_DOCUMENT_NOT_FOCUSED: document lost focus', 'fill');
+  assert.equal(failure.actionSent, false);
+  assert.equal(failure.retry, 'user');
+  assert.match(failure.hint, /focus/i);
+});

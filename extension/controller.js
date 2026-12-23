@@ -807,6 +807,7 @@ export class BrowserController {
         if (!node) return 'MISSING';
         if (node.disabled || node.readOnly) return 'NOT_EDITABLE';
         node.focus();
+        if (!document.hasFocus()) return 'DOCUMENT_NOT_FOCUSED';
         if (document.activeElement !== node) return 'MISSING';
         if (node.isContentEditable) {
           const range = document.createRange();
@@ -858,6 +859,7 @@ export class BrowserController {
     }
     const value = result?.result?.value;
     if (['MISSING', 'NOT_EDITABLE', 'NOT_SELECT', 'OPTION_NOT_FOUND'].includes(value)) attempt.sent = false;
+    if (action === 'fill' && value === 'DOCUMENT_NOT_FOCUSED') throw new Error('INPUT_DOCUMENT_NOT_FOCUSED: the frame lacks focus before fill');
     if (value === 'MISSING') throw new Error('STALE_ELEMENT: the frame element is gone; take a fresh snapshot');
     if (value === 'NOT_EDITABLE') throw new Error('NOT_EDITABLE: this frame element cannot take text');
     if (value === 'NOT_SELECT') throw new Error('NOT_SELECT: use chrome_click for custom dropdowns');
@@ -907,9 +909,13 @@ export class BrowserController {
         return { tabId, action, frame: true, completed: true, note: 'A date, time, range or color input cannot take typing, so its value was set directly and its input/change events were dispatched; confirm the result before the next step.' };
       }
       // Typing only reaches a frame while the tab is really visible.
-      const focused = await frameEval(`(() => { const node = ${lookup}; return !!node && document.hasFocus() && document.activeElement === node &&
+      const focused = await frameEval(`(() => { const node = ${lookup};
+        if (!node) return false;
+        if (!document.hasFocus()) return 'DOCUMENT_NOT_FOCUSED';
+        return document.activeElement === node &&
         (node.selectionStart == null || (node.selectionStart === 0 && node.selectionEnd === node.value.length)); })()`);
       assertCurrentRef(this.attached, tabId, state, args.ref, saved);
+      if (focused === 'DOCUMENT_NOT_FOCUSED') throw new Error('INPUT_DOCUMENT_NOT_FOCUSED: the frame lacks focus before typing');
       if (focused !== true) throw new Error('STALE_ELEMENT: the frame lost focus before typing');
       if (before.type === 'password') this.rememberSecret(tabId, text);
       const readBack = `(() => {
@@ -1765,13 +1771,15 @@ export class BrowserController {
         selection.addRange(range);
       } else if ('value' in node && typeof node.select === 'function') node.select();
       else return 'NOT_EDITABLE';
-      if (!document.hasFocus() || document.activeElement !== node || node !== ${lookup}) return 'MISSING';
+      if (!document.hasFocus()) return 'DOCUMENT_NOT_FOCUSED';
+      if (document.activeElement !== node || node !== ${lookup}) return 'MISSING';
       const text = ${JSON.stringify(text)};
       if (!document.execCommand('insertText', false, text)) return 'REJECTED';
       const actual = String(node.isContentEditable ? node.innerText : node.value ?? '');
       return { kept: node.isConnected && actual === text };
     })()`);
-    if (value === 'MISSING' || value === 'NOT_EDITABLE') attempt.sent = false;
+    if (value === 'MISSING' || value === 'NOT_EDITABLE' || value === 'DOCUMENT_NOT_FOCUSED') attempt.sent = false;
+    if (value === 'DOCUMENT_NOT_FOCUSED') throw new Error('INPUT_DOCUMENT_NOT_FOCUSED: the frame lacks focus before paste');
     if (value === 'MISSING') throw new Error('STALE_ELEMENT: the frame no longer holds this element; take a fresh snapshot');
     if (value === 'NOT_EDITABLE') throw new Error('NOT_TEXT_INPUT: chrome_paste needs text input, a textarea or a contenteditable element');
     if (value?.kept !== undefined) attempt.sent = true;

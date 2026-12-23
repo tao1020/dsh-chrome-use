@@ -31,20 +31,31 @@ export async function fillMain(command, objectId, text, native, check, signal, s
   const selected = await call(`function() {
     if (!this.isConnected || this.disabled || this.readOnly) return false;
     this.focus();
-    const focused = () => this.isConnected && this.ownerDocument.hasFocus() && this.getRootNode().activeElement === this;
-    if (!focused()) return false;
+    const focusStatus = () => {
+      if (!this.isConnected) return false;
+      if (!this.ownerDocument.hasFocus()) return 'DOCUMENT_NOT_FOCUSED';
+      return this.getRootNode().activeElement === this;
+    };
+    const initial = focusStatus();
+    if (initial !== true) return initial;
+    let rangeSelected = true;
     if (this.isContentEditable) {
       const range = document.createRange();
       range.selectNodeContents(this);
       const selection = window.getSelection();
       selection.removeAllRanges();
       selection.addRange(range);
-      if (selection.rangeCount !== 1 || selection.getRangeAt(0).commonAncestorContainer !== this) return false;
+      rangeSelected = selection.rangeCount === 1 && selection.getRangeAt(0).commonAncestorContainer === this;
     } else if (typeof this.select === 'function') this.select();
     else return false;
-    return focused() && (this.selectionStart == null || (this.selectionStart === 0 && this.selectionEnd === this.value.length));
+    const status = focusStatus();
+    if (status !== true) return status;
+    return rangeSelected && (this.selectionStart == null || (this.selectionStart === 0 && this.selectionEnd === this.value.length));
   }`);
   check();
+  if (!selected.exceptionDetails && selected.result?.value === 'DOCUMENT_NOT_FOCUSED') {
+    throw new Error('INPUT_DOCUMENT_NOT_FOCUSED: the target document lacks focus before fill');
+  }
   if (selected.exceptionDetails || selected.result?.value !== true) throw new Error('INPUT_SELECTION_FAILED: target lost focus or selection');
   const attempt = { sent: false };
   try {

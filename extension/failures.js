@@ -76,6 +76,7 @@ const HINTS = {
   CLIPBOARD_PASTE_UNKNOWN: { retry: 'inspect', hint: 'The clipboard may have reached the page. Do not paste again.' },
   DUPLICATE_FIELD: { retry: 'fix-args', hint: 'The same element was passed for two fields; pass one distinct ref per field.' },
   FIELD_UNAVAILABLE: { retry: 'fix-args', hint: 'At least one field is read-only or disabled. The batch still writes the rest and reports that field as unavailable, so drop it or fill it another way.' },
+  INPUT_DOCUMENT_NOT_FOCUSED: { retry: 'user', hint: 'Ask the user to focus the target Chrome tab and page, then verify the target. Do not automatically replay input.' },
   INPUT_SYNTHETIC_REJECTED: { retry: 'inspect', hint: 'The full field value was not verified. Inspect the page without repeating input.' },
   INPUT_OUTCOME_UNKNOWN: { retry: 'inspect', hint: 'Input may have reached the page. Do not replay it.' },
   INPUT_VALUE_REJECTED: { retry: 'fix-page', hint: 'Date, time, month, week, range and color inputs cannot be typed into and only take the format they declare (a date is YYYY-MM-DD); the field kept its old value, so pass the exact format or set it with a click on the page\'s own picker.' },
