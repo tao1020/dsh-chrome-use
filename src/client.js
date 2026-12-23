@@ -185,8 +185,11 @@ async function checkRelease(current, fetcher = fetch, t = releaseText) {
     if (!response.ok) throw new Error(t('updateHttpFailed', { status: response.status }));
     const text = await response.text();
     if (text.length > 262144) throw new Error(t('updateTooLarge'));
-    const release = JSON.parse(text);
-    const version = String(release.tag_name).replace(/^release-v/, '');
+    let release;
+    try { release = JSON.parse(text); }
+    catch (cause) { throw new Error(t('updateBadVersion'), { cause }); }
+    if (typeof release?.tag_name !== 'string') throw new Error(t('updateBadVersion'));
+    const version = release.tag_name.replace(/^release-v/, '');
     if (release.draft || release.prerelease) throw new Error(t('updateNoStable'));
     return { message: newerVersion(version, current, t) ? t('updateFound', { version }) : t('updateLatest', { current }), version };
   } catch (error) {
@@ -195,7 +198,7 @@ async function checkRelease(current, fetcher = fetch, t = releaseText) {
   } finally { clearTimeout(timer); }
 }
 
-const packageVersion = "0.30.1";
+const packageVersion = "0.30.2";
 // Wrapped by scripts/build-client.mjs for the Harness browser module loader.
 const React = require('react');
 const { createElement: h, useState, useEffect, useRef } = React;

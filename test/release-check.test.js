@@ -17,5 +17,9 @@ test('release lookup handles new releases, no release and server errors', async 
   assert.match((await checkRelease('0.1.2',fetcher)).message,/新版本/);
   assert.match((await checkRelease('0.1.2',async()=>({status:404}))).message,/没有/);
   await assert.rejects(checkRelease('0.1.2',async()=>({status:403,ok:false})),/403/);
-  await assert.rejects(checkRelease('0.1.2',async()=>({ok:true,text:async()=>'invalid'})));
+});
+test('release lookup reports invalid responses without echoing their contents', async () => {
+  for (const body of ['invalid', '<html>proxy</html>', '', 'null', '{"tag_name":["release-v1.2.3"]}']) {
+    await assert.rejects(checkRelease('0.1.2', async () => new Response(body)), { message: '无法识别版本号' });
+  }
 });
