@@ -334,6 +334,7 @@ export class Bridge {
           return;
         }
         if (message.type === 'result') {
+          if (this.peer !== client) return;
           const task = this.pending.get(message.id);
           if (!task) return;
           this.pending.delete(message.id);
@@ -354,6 +355,15 @@ export class Bridge {
           if (message.error) {
             const error = new Error(String(message.error).slice(0, 2000));
             if (message.failure && typeof message.failure === 'object' && typeof message.failure.code === 'string') error.failure = message.failure;
+            // Losing the debugger alone does not mean the lease was released.
+            // Older peers report a missing lease only on the next command.
+            const notLeased = error.failure ? error.failure.code === 'TAB_NOT_LEASED' : /^TAB_NOT_LEASED(?=:|$)/.test(error.message);
+            const { tabId, owner } = task;
+            if ((message.leaseReleased === true || notLeased) && tabId !== undefined &&
+                this.busyTabs.get(tabId) === message.id && this.claims.get(tabId) === owner) {
+              if (this.lastDetach.get(tabId)?.tabExists === true) this.lastDetach.delete(tabId);
+              this.releaseClaim(tabId, owner);
+            }
             task.reject(error);
           }
           else if (message.result && typeof message.result === 'object' && !Array.isArray(message.result)) task.resolve(message.result);
@@ -544,7 +554,7 @@ export class Bridge {
         ? Math.max(this.deadlineMs, Math.min(Math.max(handoffTimeoutSec, 10), 600) * 1000 + 5000)
         : this.deadlineMs;
       const result = await new Promise((resolve, reject) => {
-        const task = { resolve, reject, tabId, action, observeMetrics, interrupted: false, cleanupTimer: undefined };
+        const task = { resolve, reject, tabId, owner, action, observeMetrics, interrupted: false, cleanupTimer: undefined };
         this.pending.set(id, task);
         if (tabId !== undefined) this.busyTabs.set(tabId, id);
         const uncertain = (code) => {
@@ -606,10 +616,6 @@ export class Bridge {
       // learns the inbox changed without polling chrome_status.
       if (this.inbox?.unread) return { ...result, messages: { unread: this.inbox.unread, senders: [...this.inbox.senders] } };
       return result;
-    } catch (error) {
-      // The extension lost its debugger session; free the claim so the next chat can attach.
-      if (this.peer === peer && action === 'release' && /^TAB_NOT_ATTACHED/.test(error.message)) this.releaseClaim(args.tabId, owner);
-      throw error;
     } finally {
       clearTimeout(timer);
       if (abort) signal.removeEventListener('abort', abort);

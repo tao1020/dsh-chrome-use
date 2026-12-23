@@ -253,6 +253,13 @@ test('negotiated ready acknowledgement gates status and commands on this socket 
   bridge.claims.set(9, 'new-owner');
   old.emit('message', Buffer.from(JSON.stringify({ type: 'detached', tabId: 9 })), false);
   assert.equal(bridge.claims.get(9), 'new-owner');
+  const { held } = hold(next.ws);
+  const work = bridge.call('snapshot', { tabId: 9 }, 'new-owner');
+  await until(() => held.length === 1);
+  old.emit('message', Buffer.from(JSON.stringify({ type: 'result', id: held[0].id, error: 'TAB_NOT_LEASED', leaseReleased: true })), false);
+  assert.equal(bridge.claims.get(9), 'new-owner');
+  next.ws.send(JSON.stringify({ type: 'result', id: held[0].id, result: { ok: true } }));
+  assert.equal((await work).ok, true);
 });
 
 test('negotiated ready timeout releases the peer reservation without dispatch', async t => {
@@ -388,6 +395,63 @@ test('release hands ownership to queued chats in FIFO order without a detach eve
   assert.equal(bridge.claims.get(7), 'c');
   assert.equal(bridge.claimWaiters.size, 0);
   await results;
+});
+
+test('a confirmed lease loss on re-claim hands off in FIFO order, not on attach or busy errors alone', async t => {
+  const bridge = await fixture(t, { claimWaitMs: 2000 });
+  const { ws } = await pair(bridge);
+  let intercept = false;
+  const { held } = hold(ws, () => intercept);
+  await bridge.call('claim', { tabId: 7 }, 'a');
+  ws.send(JSON.stringify({ type: 'detached', tabId: 7, reason: 'target_closed', tabExists: true }));
+  await until(() => bridge.lastDetach.has(7));
+  intercept = true;
+  const failClaim = async (error, extra = {}) => {
+    const claim = bridge.call('claim', { tabId: 7 }, 'a');
+    await until(() => held.length === 1);
+    if (extra.leaseReleased) intercept = false;
+    ws.send(JSON.stringify({ type: 'result', id: held.shift().id, error, ...extra }));
+    await assert.rejects(claim, new RegExp(error));
+  };
+  await failClaim('ATTACH_FAILED');
+  await failClaim('TAB_BUSY');
+  const release = bridge.call('release', { tabId: 7 }, 'a');
+  await until(() => held.length === 1);
+  ws.send(JSON.stringify({ type: 'result', id: held.shift().id, error: 'TAB_NOT_ATTACHED' }));
+  await assert.rejects(release, /TAB_NOT_ATTACHED/);
+  assert.equal(bridge.claims.get(7), 'a');
+  const b = bridge.call('claim', { tabId: 7 }, 'b');
+  const c = bridge.call('claim', { tabId: 7 }, 'c');
+  const claims = Promise.allSettled([b, c]);
+  await failClaim('ATTACH_FAILED', { leaseReleased: true });
+  assert.equal(bridge.claims.get(7), 'b');
+  await b;
+  await bridge.call('release', { tabId: 7 }, 'b');
+  await c;
+  assert.equal(bridge.claims.get(7), 'c');
+  await claims;
+});
+
+test('TAB_NOT_LEASED clears only the affected claim and ignores canceled results', async t => {
+  const bridge = await fixture(t);
+  const { ws } = await pair(bridge);
+  const { held } = hold(ws, command => command.action === 'snapshot');
+  await bridge.call('claim', { tabId: 7 }, 'a');
+  await bridge.call('claim', { tabId: 8 }, 'b');
+  const abort = new AbortController();
+  const canceled = bridge.call('snapshot', { tabId: 7 }, 'a', abort.signal);
+  await until(() => held.length === 1);
+  abort.abort();
+  await assert.rejects(canceled, /CANCELED/);
+  ws.send(JSON.stringify({ type: 'result', id: held.shift().id, error: 'TAB_NOT_LEASED', leaseReleased: true }));
+  await until(() => !bridge.busyTabs.has(7));
+  assert.equal(bridge.claims.get(7), 'a');
+  const work = bridge.call('snapshot', { tabId: 7 }, 'a');
+  await until(() => held.length === 1);
+  ws.send(JSON.stringify({ type: 'result', id: held.shift().id, error: 'TAB_NOT_LEASED: claim the tab first' }));
+  await assert.rejects(work, /TAB_NOT_LEASED/);
+  assert.deepEqual(bridge.status().claimedTabs, [8]);
+  await assert.rejects(bridge.call('snapshot', { tabId: 7 }, 'a'), /TAB_NOT_OWNED/);
 });
 
 test('canceled tab stays locked until extension cleanup acknowledges completion', async t => {

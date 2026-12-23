@@ -611,6 +611,25 @@ test('a tab claimed by one Harness is rejected for another, and release hands it
   assert.equal(resultOf(socketFor(18793), 'b-reclaim').result.attached, true);
 });
 
+test('a failed re-claim reports release only after relinquishing the live detached lease', async t => {
+  const { api, commandOn, socketFor, listeners, settled } = await twoHarnesses(t);
+  await commandOn(18791, 'a-claim', 'claim', { tabId: 7 });
+  listeners.detach({ tabId: 7 }, 'target_closed');
+  await settled();
+  await commandOn(18793, 'b-blocked', 'claim', { tabId: 7 });
+  assert.match(resultOf(socketFor(18793), 'b-blocked').error, /TAB_OWNED_BY_ANOTHER_HARNESS/);
+  assert.equal(resultOf(socketFor(18793), 'b-blocked').leaseReleased, undefined);
+  const attach = api.debugger.attach;
+  api.debugger.attach = async () => { throw new Error('debugger unavailable'); };
+  await commandOn(18791, 'a-reclaim', 'claim', { tabId: 7 });
+  const failed = resultOf(socketFor(18791), 'a-reclaim');
+  assert.match(failed.error, /ATTACH_FAILED/);
+  assert.equal(failed.leaseReleased, true);
+  api.debugger.attach = attach;
+  await commandOn(18793, 'b-claim', 'claim', { tabId: 7 });
+  assert.equal(resultOf(socketFor(18793), 'b-claim').result.attached, true);
+});
+
 test('disconnect marks idle leases closing and blocks claims until native detach resolves', async t => {
   const { api, commandOn, socketFor, settled } = await twoHarnesses(t);
   await commandOn(18791, 'a-claim', 'claim', { tabId: 7 });
@@ -1186,6 +1205,7 @@ test('a canceled command keeps its lease instead of handing the tab to another H
   await typing;
   await settled();
   assert.match(resultOf(socketFor(18791), 'a-key').error, /COMMAND_CANCELED/);
+  assert.equal(resultOf(socketFor(18791), 'a-key').leaseReleased, undefined);
   // The bridge still holds its claim after a cancel, so releasing the lease
   // here would let another Harness take a tab this one still believes it owns.
   await commandOn(18793, 'b-claim', 'claim', { tabId: 7 });
