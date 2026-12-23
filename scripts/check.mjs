@@ -26,6 +26,7 @@ assert.equal(manifest.content_scripts, undefined);
 // and by the bridge bind address; keep the rest of the policy locked down.
 assert.equal(manifest.content_security_policy.extension_pages, "script-src 'self'; object-src 'none'; connect-src ws:");
 assert.ok(pkg.dsh.bundle.patch);
+assert.equal(pkg.engines.dsh, pkg.dsh.engines.dsh, '顶层 engines.dsh 必须与 dsh.engines.dsh 一致');
 // A tracked node_modules (usually a local symlink) breaks the publishing jobs:
 // npm ci deletes it and the following `git diff --exit-code` then fails the run.
 const trackedModules = spawnSync('git', ['ls-files', '--error-unmatch', 'node_modules'], { encoding: 'utf8' });
