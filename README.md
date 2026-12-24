@@ -46,7 +46,7 @@ dsh plugin --profile desktop add dsh-chrome-use
 
 在 Harness 设置 → dsh-chrome-use 点“生成配对码”；在 Chrome 工具栏打开 dsh-chrome-use 扩展，粘贴 8 位配对码（可能含字母，已包含端口，不用手填），点“连接”。也可以在对话里说：“请用 chrome_pair 连接浏览器。”
 
-需要 Google Chrome 120 或更新版本、DeepSeek Harness 0.2.1-rc.2 或更新版本。开发和测试使用 Node.js 22 或 24。
+需要 Google Chrome 120 或更新版本、DeepSeek Harness 0.2.1-rc.2 或更新版本（支持 0.4.0-alpha.1）。开发和测试使用 Node.js 22 或 24。
 
 配对成功后，重启 Harness、Chrome 或扩展自动更新都会自动重连。点“断开全部连接”会停止自动重连；下次配对码留空，点“连接”即可。清除配对数据后需要重新配对。
 
@@ -289,7 +289,7 @@ Then check it once: open `chrome://extensions`, find dsh-chrome-use, and make su
 
 In the Harness settings → dsh-chrome-use, click "Generate pairing code"; open the dsh-chrome-use extension from the Chrome toolbar, paste the 8-character code (it may contain letters and already carries the port, so you do not fill the port in), and click "Connect". You can also just say in the chat: "please connect the browser with chrome_pair."
 
-Requires Google Chrome 120 or newer and DeepSeek Harness 0.2.1-rc.2 or newer. Development and tests use Node.js 22 or 24.
+Requires Google Chrome 120 or newer and DeepSeek Harness 0.2.1-rc.2 or newer (0.4.0-alpha.1 is supported). Development and tests use Node.js 22 or 24.
 
 After a successful pairing, restarting the Harness, restarting Chrome, or an extension auto-update reconnects automatically. "Disconnect all" stops automatic reconnecting; next time leave the pairing code empty and click "Connect". Clearing the pairing data requires pairing again.
 

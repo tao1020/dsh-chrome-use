@@ -1,6 +1,6 @@
 {
   "name": "dsh-chrome-use",
-  "version": "0.30.2",
+  "version": "0.31.0",
   "description": "Control Google Chrome tabs from DeepSeek Harness.",
   "type": "module",
   "main": "./src/index.js",
@@ -21,7 +21,8 @@
     "scripts/build-client.mjs"
   ],
   "engines": {
-    "node": ">=22"
+    "node": ">=22",
+    "dsh": ">=0.2.1-rc.2"
   },
   "dsh": {
     "engines": {
