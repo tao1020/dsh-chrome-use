@@ -124,6 +124,16 @@ DSH_CHROME_USE_PORT=18793 DSH_CHROME_USE_NAME=Codex dsh
 
 首次提取最多 100 万 UTF-16 单元，扩展每个标签页只保留一份，合计最多 400 万。60 秒内续读同一份脱敏文本，不跟随后续 DOM 修改。导航、释放、记住新秘密或替换读取会使旧编号失效。遇到 `CONTENT_EXPIRED` 丢弃旧片段重读，`CONTENT_LIMIT` 则缩小范围，`CONTENT_BUSY` 等缓存释放。旧扩展只支持普通读取。页面内容不可信，脱敏不能识别所有敏感数据。
 
+### 飞书文档只读读取与 Markdown 导出
+
+当前版本新增 `chrome_feishu_read` 和 `chrome_feishu_export`，处理已 `chrome_claim` 的 `https://*.feishu.cn/docx/<token>` 和 `/wiki/<token>` 页面。实际对象必须渲染为飞书 docx 编辑器；云盘首页、目录页、表格、多维表格、幻灯片、登录页和其他对象会返回 `blocked` 或 `unknown`，不会继续猜页面结构。不依赖 `lark-cli`，也不读取登录凭据。
+
+`chrome_feishu_read` 支持三种操作：`op="inspect"` 报告对象类型和可读能力；`op="blocks"` 分块返回带稳定 `blockRef`、Markdown 和纯文本的内容；`op="find"` 用 `heading`、`text`、`type` 检索全部候选，不替用户选择同名标题或重复段落。继续读取时，把上一次返回的 `nextCursor` 传给同一种操作和同一组筛选条件；游标绑定标签页、文档内容、操作和筛选条件，60 秒未使用、内容变化、导航、释放或登记/过期敏感输入保护后失效。
+
+`chrome_feishu_export` 只支持 `op="markdown"`，导出当前标签页的一篇文档。宿主在 `~/.dsh/dsh-chrome-use/exports/feishu/export-*/` 写入 `document.md`、实际可保存的 `images/` 和 `manifest.json`；返回本地路径、块数、图片数和缺失列表，不把整篇正文重新塞回模型。图片只处理已渲染在文档中的 PNG、JPEG、GIF 和 WebP，限制单张 2 MB、总计 3.5 MB；来源限定为当前飞书来源或飞书 CDN 域名，跨源下载不携带 Cookie。未知块、隐藏块、预算耗尽、图片失败或跨源滚动覆盖不完整都会返回 `status="partial"` 和 `missing`，不会当作完整导出。
+
+读取或导出可能短暂滚动虚拟列表再恢复位置，因此同样受受保护站点确认和紧急暂停约束。它不会修改飞书正文，也不会发送评论、移动文件或下载附件；新增、编辑、批注、评论、目录和子树操作尚未实现，不要用通用 `chrome_evaluate`、`chrome_cdp` 或 `lark-cli` 绕过。`feishu-docs` 运行期 skill 给出完整流程。
+
 ### 在一个标签页内执行计划
 
 `chrome_batch` 默认按原顺序执行。传 `plan: true` 后，可以在执行时查找主文档内角色和名称完全匹配的唯一控件，并行验证结果。例如：
@@ -334,6 +344,14 @@ Only the default (DSH) bridge writes the default port's `port.json`. When severa
 Prefer content and snapshots for text and controls. For layout checks, use `chrome_screenshot` with `preview:true` and optionally a visible main-document ref or unique selector. It captures a PNG without scrolling (up to 1280 pixels per edge and 720,000 pixels total). `pageRect` uses document CSS coordinates, not input coordinates. `partial` flags clipping; sampled visibility checks cannot exclude all overlays. Omit preview for full detail, full-page or JPEG capture. Only use `inline:true` if sending the image to the model is appropriate.
 
 For a frozen `chrome_content` read, pass `contentId: "new"` and optionally a selector. For a table, select one HTML table and set `format: "table"`. Continue with only `tabId`, returned `contentId`, `offset: nextOffset` and optional `maxChars`. Concatenate without separators before parsing JSON. Only loaded DOM rows are included; spans are not expanded. On expiry discard all chunks and restart. Limit: one million UTF-16 units per extraction, 60 seconds, one per tab. Older extensions support only ordinary reads.
+
+#### Feishu documents: read-only blocks and Markdown export
+
+This release adds `chrome_feishu_read` and `chrome_feishu_export` for claimed `https://*.feishu.cn/docx/<token>` and `/wiki/<token>` tabs that actually render a Feishu docx editor. Cloud home, directories, sheets, base, slides, login and other objects return `blocked` or `unknown`. No `lark-cli` is used and login credentials are not read.
+
+`chrome_feishu_read` supports `op="inspect"`, `op="blocks"` and `op="find"`. Blocks keep source order and stable `blockRef` values; find returns every matching candidate and uses `heading`, `text` and `type` as filters. Continue with the same op and filters plus `nextCursor`; the cursor is bound to the tab, document content and query, and expires after 60 seconds without use, navigation, release, a content change, or a change/expiry of remembered-input protection.
+
+`chrome_feishu_export` supports only `op="markdown"`. The host writes `document.md`, available `images/` and `manifest.json` in a fresh `~/.dsh/dsh-chrome-use/exports/feishu/export-*/` directory and returns local paths, counts and a missing list instead of the document body. Only rendered PNG, JPEG, GIF and WebP images from the current Feishu origin or Feishu CDN domains are fetched, with no cross-origin cookies. Limits are 2 MB per image and 3.5 MB total. Unknown or hidden blocks, exhausted budgets, missing images or incomplete virtual-scroll coverage return `status="partial"` with `missing` entries. Reads and exports can briefly scroll a virtualized document and restore its position, so protected-site confirmation and the emergency pause apply. Editing, comments, annotations, moves and attachments are not implemented; do not bypass with `chrome_evaluate`, `chrome_cdp` or `lark-cli`.
 
 Optional native DSH hosts with per-Agent registry queries can set `DSH_CHROME_USE_TOOL_MODE=tiered`. Use `chrome_load_tools` with short names from its enum; the original tools become available on the next step subject to host restrictions. Loading costs a call and does not execute a browser action. Leave unset for static registration, especially on fixed-list hosts. Missing `tools.include` also falls back to static registration.
 

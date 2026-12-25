@@ -2,6 +2,7 @@ import { clearContent } from './content-pages.js';
 import { clearSnapshot } from './snapshot-cache.js';
 import { clearBaseline } from './ax-delta.js';
 import { maskText } from './mask-text.js';
+import { clearFeishu } from './feishu.js';
 
 export function clearSecrets(state) {
   clearTimeout(state.secretTimer);
@@ -11,6 +12,10 @@ export function clearSecrets(state) {
 
 function schedule(state, entries) {
   clearSecrets(state);
+  // Feishu blocks and cursors are stored as extracted raw text until output
+  // masking. Any change in remembered secrets invalidates them rather than
+  // leaving an old snapshot that could later be returned unmasked.
+  clearFeishu(state);
   if (!entries.length) return;
   state.secrets = entries;
   const next = Math.min(...entries.map(item => item.expires));
@@ -62,8 +67,9 @@ export function responsePrefix(state, text, limit) {
 // Only visit known page-bearing fields. Never rewrite refs, cursors, request
 // IDs, enum values, binary images or already sliced structured content.
 const TEXT = new Set(['name', 'title', 'url', 'frameUrl', 'text', 'message', 'defaultPrompt', 'body', 'value',
-  'before', 'after', 'error', 'errorText', 'hint', 'content', 'description']);
+  'before', 'after', 'error', 'errorText', 'hint', 'content', 'description', 'markdown', 'alt']);
 const NESTED = new Set(['elements', 'entries', 'results', 'expectation', 'dialog', 'observed', 'requests', 'failure', 'fields']);
+const FEISHU_NESTED = new Set(['document', 'blocks', 'matches', 'resources']);
 export function maskOutput(result, scrub) {
   if (!scrub || !result || typeof result !== 'object') return result;
   if (Array.isArray(result)) return result.map(row => maskOutput(row, scrub));
@@ -71,7 +77,7 @@ export function maskOutput(result, scrub) {
   const values = row => Object.fromEntries(Object.entries(row).map(([key, text]) => [key, scrub(text)]));
   for (const [key, value] of Object.entries(result)) {
     if (TEXT.has(key)) out[key] = scrub(value);
-    else if (NESTED.has(key)) out[key] = maskOutput(value, scrub);
+    else if (NESTED.has(key) || FEISHU_NESTED.has(key)) out[key] = maskOutput(value, scrub);
     else if (key === 'lines' && Array.isArray(value)) out[key] = value.map(line => scrub(line));
     else if (key === 'items' && Array.isArray(value)) out[key] = value.map(values);
     else if ((key === 'requestHeaders' || key === 'responseHeaders') && value) out[key] = values(value);

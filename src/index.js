@@ -15,6 +15,7 @@ import { buildIssueReport } from './report.js';
 import { createKeepAwake } from './keep-awake.js';
 import { bridgeOptions } from './bridge-options.js';
 import { createRequire } from 'node:module';
+import { exportFeishuMarkdown } from './feishu-export.js';
 
 // The issue report quotes the version the user is actually running.
 const pluginVersion = createRequire(import.meta.url)('../package.json').version;
@@ -239,6 +240,11 @@ export async function apply(ctx) {
           const path = join(directory, `${randomUUID()}.pdf`);
           await writeFile(path, bytes, { mode: 0o600, flag: 'wx' });
           return { path, mimeType: 'application/pdf', bytes: bytes.length, note: 'PDF saved locally. Files remain until you remove them.' };
+        }
+        if (definition.name === 'chrome_feishu_export') {
+          if (!['ok', 'partial'].includes(result.status)) return result;
+          exec.signal.throwIfAborted();
+          return await exportFeishuMarkdown(result, { baseDir: join(stateDir, 'exports', 'feishu') });
         }
         if (definition.name !== 'chrome_screenshot') return result;
         const data = result.data;

@@ -1,6 +1,7 @@
 import { clearSnapshot } from './snapshot-cache.js';
 import { clearContent } from './content-pages.js';
 import { clearBaseline } from './ax-delta.js';
+import { clearFeishu } from './feishu.js';
 
 // A worker-wide sequence never wraps or restarts on navigation, eviction,
 // tab changes or reattachment. Separate worker lifetimes with a random nonce.
@@ -102,6 +103,7 @@ export class PageRefs {
 
 export function resetReferences(state) {
   clearContent(state);
+  clearFeishu(state);
   clearBaseline(state);
   state.refs = new PageRefs();
   clearSnapshot(state);
