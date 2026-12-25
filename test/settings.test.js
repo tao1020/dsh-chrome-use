@@ -52,12 +52,18 @@ test('remote contract publishes read, pair and list on one namespace', () => {
   assert.equal(remote.descriptors[2].result.create().parse({connected:true,tabs:[{tabId:1,title:'t',url:'https://x.test/',attached:false}]}).tabs[0].tabId,1);
 });
 test('browser entry mounts the native settings slot and remote contract', async () => {
-  let entry, registered, mounted;
+  let entry, mounted;
+  const registrations = [];
   vm.runInNewContext(await readFile(new URL('../src/client.js',import.meta.url),'utf8'),{window:{__ModuleLoader__:{load(value){entry=value;}}}});
   const plugin=entry.factory(()=>({}));
-  const ctx={effect(fn){fn();},locale:{register(){return()=>{};},bind(){return key=>key;}},remote:{$mount(contract){mounted=contract;return Promise.resolve(()=>{});},chromeUseStatus:{read:async()=>({ok:true,value:{connected:true,tabCount:1,extensionVersion:'0.1.1'}}),pair:async()=>({ok:true,value:{code:'12345678',port:18791,expiresInSeconds:120,instructions:''}})}},inject(deps,fn){fn(ctx);},slots:{inject(name,fn){fn();},register(spec){registered=spec;}}};
+  const ctx={effect(fn){fn();},locale:{register(){return()=>{};},bind(){return key=>key;}},remote:{$mount(contract){mounted=contract;return Promise.resolve(()=>{});},chromeUseStatus:{read:async()=>({ok:true,value:{connected:true,tabCount:1,extensionVersion:'0.1.1'}}),pair:async()=>({ok:true,value:{code:'12345678',port:18791,expiresInSeconds:120,instructions:''}})}},inject(deps,fn){fn(ctx);},slots:{inject(name,fn){fn();},register(spec){registrations.push(spec);}}};
   plugin.apply(ctx);
+  const registered=registrations.find(spec=>spec.name==='settings.section');
+  const bundle=registrations.find(spec=>spec.name==='plugins.bundle.config');
   assert.equal(registered.id,'dsh-chrome-use');
+  assert.equal(bundle.key,'dsh-chrome-use');
+  assert.equal(bundle.locale,'dsh-chrome-use');
+  assert.deepEqual(Object.keys(bundle.inject()).sort(),['pair','read']);
   assert.equal(mounted.descriptors[0].method,'read');
   const injected=registered.inject();
   assert.equal((await injected.read()).value.connected,true);

@@ -399,6 +399,10 @@ const SETTINGS_CSS = `
   font-family: var(--dsw-font-family, inherit);
 }
 
+.dcu-root.dcu-embedded {
+  padding-top: 0;
+}
+
 .dcu-head {
   display: flex;
   align-items: flex-start;
@@ -901,7 +905,7 @@ function actionRow(kind, size, items) {
   })));
 }
 
-function StatusPage({ read, pair, t = zhText }) {
+function StatusPage({ read, pair, t = zhText, embedded = false }) {
   const [state, setState] = useState({ loading: true });
   const [pairing, setPairing] = useState({});
   const [update, setUpdate] = useState({});
@@ -1067,8 +1071,8 @@ function StatusPage({ read, pair, t = zhText }) {
         link(releasesUrl, t('releaseNotes')))));
 
   const blocks = { status: statusBlock, pair: pairBlock, install: installBlock, update: updateBlock };
-  return h('section', { className: 'dcu-root', 'aria-label': 'dsh-chrome-use' },
-    h('header', { className: 'dcu-head' },
+  return h('section', { className: classNames('dcu-root', embedded && 'dcu-embedded'), 'aria-label': 'dsh-chrome-use' },
+    embedded ? null : h('header', { className: 'dcu-head' },
       h('div', { className: 'dcu-titles' },
         h('div', { className: 'dcu-title-row' },
           h('h2', { className: 'dcu-title' }, 'dsh-chrome-use'),
@@ -1076,6 +1080,13 @@ function StatusPage({ read, pair, t = zhText }) {
         h('p', { className: 'dcu-lede' }, t('lede'))),
       h('a', { className: 'dcu-star', href: repositoryUrl, target: '_blank', rel: 'noopener noreferrer' }, t('starProject'))),
     settingsSectionOrder(connected).map(key => blocks[key]));
+}
+
+// The Plugins page renders this entry under a bundle's 设置 tab. `summary` has
+// no compact form of our interactive connection/pairing panel.
+function BundleConfigView({ view, read, pair, t = zhText }) {
+  if (view !== 'page' || typeof read !== 'function' || typeof pair !== 'function') return null;
+  return h(StatusPage, { read, pair, t, embedded: true });
 }
 // The @ source remembers what the menu showed so serialize() still has the
 // title and URL after the pick, and can recover them after a draft reload.
@@ -1174,6 +1185,9 @@ module.exports.apply = function(ctx) {
     const read = () => scope.remote.chromeUseStatus.read();
     const pair = () => scope.remote.chromeUseStatus.pair();
     scope.slots.inject('settings.section', () => scope.slots.register({ name: 'settings.section', id: 'dsh-chrome-use', order: 30, locale: SETTINGS_LOCALE_NS, label: () => 'dsh-chrome-use', inject: () => ({ read, pair }) }, StatusPage));
+    // The official plugin page claims this key for the bundle and suppresses
+    // the duplicate settings.section projection. Both surfaces share one state.
+    scope.slots.inject('plugins.bundle.config', () => scope.slots.register({ name: 'plugins.bundle.config', key: 'dsh-chrome-use', locale: SETTINGS_LOCALE_NS, inject: () => ({ read, pair }) }, BundleConfigView));
   });
   // The @ source is optional on purpose: a Harness without the input-trigger
   // service must still get the settings page, so this is a dynamic inject
