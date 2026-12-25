@@ -3,7 +3,7 @@ import { randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto
 import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
-import { PORT, MAX_MESSAGE, DEADLINE_MS, PARALLEL_TABS, HANDOFF_WAIT, MESSAGE_UNREAD_MAX, CAPABILITIES, READY_ACK, AX_DELTA, BATCH_PREFLIGHT, LOCAL_PLAN, PLAN_BUDGET, VERIFIED_RESUME, CONTENT_PAGES, VISUAL_PREVIEW, PASTE_ONCE, VERIFIED_FILL } from '../extension/protocol.js';
+import { PORT, MAX_MESSAGE, DEADLINE_MS, PARALLEL_TABS, HANDOFF_WAIT, MESSAGE_UNREAD_MAX, CAPABILITIES, READY_ACK, AX_DELTA, BATCH_PREFLIGHT, LOCAL_PLAN, PLAN_BUDGET, VERIFIED_RESUME, CONTENT_PAGES, VISUAL_PREVIEW, PASTE_ONCE, VERIFIED_FILL, FEISHU_DOCS } from '../extension/protocol.js';
 import { classifyPairingCode, generatePairingCode, normalizePairingCode } from '../extension/pairing-code.js';
 import { portStateDir, preferencePath, readPreferredPort, writePreferredPort } from './port-selector.js';
 import { DEFAULT_HOST, normalizeServerHost } from '../extension/host.js';
@@ -540,6 +540,9 @@ export class Bridge {
       }
       if (action === 'batch' && !peer.features?.includes(BATCH_PREFLIGHT) && args.steps.some(step => step.args?.expect || step.action === 'fill_many')) {
         throw new Error('ACTION_NOT_ALLOWED: this extension cannot safely verify nested clicks or stop on partial forms; use separate tools or upgrade the extension');
+      }
+      if ((action === 'feishu_read' || action === 'feishu_export') && !peer.features?.includes(FEISHU_DOCS)) {
+        throw new Error('ACTION_NOT_ALLOWED: upgrade the extension for Feishu document access; no request sent');
       }
       id = randomUUID();
       if (action === 'close' && tabId !== undefined) {

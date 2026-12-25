@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "tool": "dsh-chrome-use",
+  "status": "partial",
+  "document": {
+    "url": "https://pingcap-cn.feishu.cn/docx/SyntheticDoc1234",
+    "tenant": "pingcap-cn.feishu.cn",
+    "pageType": "docx",
+    "objectType": "docx",
+    "title": "合成文档（非真实飞书内容）"
+  },
+  "counts": {
+    "blocks": 3,
+    "characters": 43,
+    "images": {
+      "total": 1,
+      "ready": 0,
+      "missing": 1
+    }
+  },
+  "coverage": {
+    "scrollAttempted": false,
+    "bottomReached": true,
+    "scrollSteps": 0
+  },
+  "images": [
+    {
+      "index": 0,
+      "status": "missing",
+      "reason": "image_host_not_allowed",
+      "alt": "外链图"
+    }
+  ],
+  "missing": [
+    {
+      "kind": "image",
+      "reason": "image_host_not_allowed",
+      "index": 0
+    }
+  ],
+  "warnings": []
+}

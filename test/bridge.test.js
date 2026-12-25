@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { WebSocket } from 'ws';
 import { Bridge } from '../src/bridge.js';
 import { decodePairingCode, encodePairingCode } from '../extension/pairing-code.js';
-import { PARALLEL_TABS, HANDOFF_WAIT } from '../extension/protocol.js';
+import { PARALLEL_TABS, HANDOFF_WAIT, FEISHU_DOCS } from '../extension/protocol.js';
 
 const origin = `chrome-extension://${'a'.repeat(32)}`;
 async function fixture(t, options = {}) {
@@ -982,4 +982,20 @@ test('an old extension that cannot honour a handoff deadline keeps the generic t
   await until(() => held.length === 1);
   assert.ok(held[0].deadline - Date.now() <= 200);
   await assert.rejects(waiting, /BROWSER_TIMEOUT/);
+});
+
+test('Feishu actions are refused before dispatch to an old extension', async t => {
+  for (const supported of [false, true]) {
+    const bridge = await fixture(t);
+    const features = [PARALLEL_TABS, ...(supported ? [FEISHU_DOCS] : [])];
+    const { ws } = await socket(bridge, { type: 'pair', code: bridge.pair().code, features });
+    const { sent } = hold(ws, () => false);
+    await bridge.call('claim', { tabId: 7 }, 'a');
+    for (const [action, args] of [['feishu_read', { op: 'inspect' }], ['feishu_export', { op: 'markdown' }]]) {
+      const call = bridge.call(action, { tabId: 7, ...args }, 'a');
+      if (supported) await call;
+      else await assert.rejects(call, /ACTION_NOT_ALLOWED: upgrade the extension for Feishu document access; no request sent/);
+    }
+    assert.deepEqual(sent.map(item => item.action), supported ? ['claim', 'feishu_read', 'feishu_export'] : ['claim']);
+  }
 });

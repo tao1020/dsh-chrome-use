@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CAPABILITIES, chromeUseSkill, registerChromeUseSkill } from '../src/skill.js';
+import { CAPABILITIES, chromeUseSkill, feishuDocsSkill, registerChromeUseSkill } from '../src/skill.js';
 
 test('bundled skill is valid and covers the actual tool workflow', () => {
   assert.match(chromeUseSkill.name, /^[a-z0-9]+(?:-[a-z0-9]+)*$/);
@@ -35,16 +35,26 @@ test('the capability list is rendered and every capability is documented in the 
 });
 
 test('registration goes through the plugin lifetime and exposes the skill to the catalog', () => {
-  let registered;
-  let usedEffect = false;
+  const registered = new Map();
+  let effects = 0;
   const scope = {
-    effect(callback) { usedEffect = true; return callback(); },
-    skills: { register(skill) { registered = skill; return () => {}; } },
+    effect(callback) { effects += 1; return callback(); },
+    skills: { register(skill) { registered.set(skill.name, skill); return () => {}; } },
   };
   registerChromeUseSkill(scope);
-  assert.ok(usedEffect, 'registration is tied to the plugin effect scope');
-  assert.equal(registered.name, 'dsh-chrome-use');
-  assert.equal(typeof registered.source, 'string');
+  assert.equal(effects, 2, 'each skill is tied to the plugin effect scope');
+  assert.deepEqual([...registered.keys()], ['dsh-chrome-use', 'feishu-docs']);
+  for (const skill of registered.values()) assert.equal(typeof skill.source, 'string');
+});
+
+test('Feishu skill explains read-only boundaries and cursor misuse', () => {
+  assert.equal(feishuDocsSkill.source, 'runtime');
+  assert.match(feishuDocsSkill.description, /只读/);
+  assert.ok(feishuDocsSkill.description.length <= 500);
+  for (const text of ['chrome_feishu_read', 'chrome_feishu_export', 'nextCursor', 'partial', '没有新增、更新、删除', '不可信']) {
+    assert.match(feishuDocsSkill.content, new RegExp(text));
+  }
+  assert.match(feishuDocsSkill.content, /不要回退到通用填写、页面脚本、原始 CDP/);
 });
 
 test('skill carries the string source required when DSH loads it', () => {
