@@ -204,7 +204,7 @@ test('the @ source keeps working without a cached pick, and older harnesses stil
     locale: { register() { return () => {}; }, bind() { return key => key; } },
     remote: { $mount: () => Promise.resolve(() => {}), chromeUseStatus: { read: async () => ({ ok: true, value: { connected: false, tabCount: 0, extensionVersion: null } }) } },
     inject(deps, fn) { fn(ctx); },
-    slots: { inject(name, fn) { fn(); }, register(spec) { registered = spec; } },
+    slots: { inject(name, fn) { fn(); }, register(spec) { if (spec.name === 'settings.section') registered = spec; } },
   };
   assert.doesNotThrow(() => plugin.apply(ctx));
   assert.equal(registered.id, 'dsh-chrome-use');
@@ -239,7 +239,7 @@ test('a duplicate group name from another plugin does not break the settings pag
     locale: { register() { return () => {}; }, bind() { return key => key; } },
     remote: { $mount: () => Promise.resolve(() => {}), chromeUseStatus: { list: async () => ({ ok: true, value: { connected: true, tabs, reason: null } }) } },
     inject(deps, fn) { fn(ctx); },
-    slots: { inject(name, fn) { fn(); }, register(spec) { registered = spec; } },
+    slots: { inject(name, fn) { fn(); }, register(spec) { if (spec.name === 'settings.section') registered = spec; } },
     inputTriggers: { registerSource() { throw new Error('duplicate source name'); } },
   };
   assert.doesNotThrow(() => plugin.apply(ctx));

@@ -50,6 +50,8 @@ dsh plugin --profile desktop add dsh-chrome-use
 
 配对成功后，重启 Harness、Chrome 或扩展自动更新都会自动重连。点“断开全部连接”会停止自动重连；下次配对码留空，点“连接”即可。清除配对数据后需要重新配对。
 
+也可以从官方插件管理页打开 `dsh-chrome-use`，在“设置”标签直接查看连接状态、生成配对码和检查更新。它与左下角“设置 → dsh-chrome-use”使用同一个设置界面和连接状态，不会保存两份配置。
+
 **连接即允许 Harness 操作此 Chrome 中的全部普通网页，包括已登录的网站。** 网页内容、截图和调试信息可能发送给你在 Harness 配置的模型服务。详见 [隐私说明](PRIVACY.md)。
 
 ### 4. 在对话里 @ 一个标签页
@@ -302,6 +304,8 @@ In the Harness settings → dsh-chrome-use, click "Generate pairing code"; open 
 Requires Google Chrome 120 or newer and DeepSeek Harness 0.2.1-rc.2 or newer (0.4.0-alpha.1 is supported). Development and tests use Node.js 22 or 24.
 
 After a successful pairing, restarting the Harness, restarting Chrome, or an extension auto-update reconnects automatically. "Disconnect all" stops automatic reconnecting; next time leave the pairing code empty and click "Connect". Clearing the pairing data requires pairing again.
+
+You can also open `dsh-chrome-use` in the official plugin manager and use its Settings tab to check the connection, generate a pairing code, and check for updates. It uses the same settings panel and connection state as Settings → dsh-chrome-use in the bottom-left avatar menu, so there is no second configuration.
 
 **Connecting lets the Harness operate every normal web page in this Chrome, including sites you are logged in to.** Page content, screenshots and debugging information may be sent to the model service configured in your Harness. See [Privacy](PRIVACY.md).
 
