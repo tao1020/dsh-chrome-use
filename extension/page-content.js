@@ -130,14 +130,24 @@ export const CHALLENGE_FN = String.raw`function() {
 // components can be read and scraped without a special mode. deep=false keeps
 // only the cheap document-root query, for callers that poll and can afford to
 // miss a shadow root until their next deep pass.
-export const DEEP_SELECTOR_HELPER = String.raw`const queryDeep = (root, selector, deep = true) => {
+export const DEEP_SELECTOR_HELPER = String.raw`function* openShadowRoots(root) {
+  // Preserve first-level precedence and share one scan budget across all depths.
+  const roots = [root];
+  let seen = 0;
+  for (const current of roots) {
+    for (const element of current.querySelectorAll('*')) {
+      if (++seen > 20000) return;
+      const shadow = element.shadowRoot;
+      if (!shadow) continue;
+      yield shadow;
+      roots.push(shadow);
+    }
+  }
+}
+const queryDeep = (root, selector, deep = true) => {
   try { const direct = root.querySelector(selector); if (direct) return direct; } catch { return null; }
   if (!deep) return null;
-  let seen = 0;
-  for (const element of root.querySelectorAll('*')) {
-    if (++seen > 20000) break;
-    const shadow = element.shadowRoot;
-    if (!shadow) continue;
+  for (const shadow of openShadowRoots(root)) {
     try { const hit = shadow.querySelector(selector); if (hit) return hit; } catch { return null; }
   }
   return null;
@@ -146,13 +156,10 @@ const queryDeepAll = (root, selector, limit = 200, deep = true) => {
   const found = [];
   const push = node => { if (found.length >= limit) return; if (!found.includes(node)) found.push(node); };
   try { for (const node of root.querySelectorAll(selector)) push(node); } catch { return []; }
-  if (!deep) return found;
-  let seen = 0;
-  for (const element of root.querySelectorAll('*')) {
-    if (++seen > 20000 || found.length >= limit) break;
-    const shadow = element.shadowRoot;
-    if (!shadow) continue;
+  if (!deep || found.length >= limit) return found;
+  for (const shadow of openShadowRoots(root)) {
     try { for (const node of shadow.querySelectorAll(selector)) push(node); } catch { return found; }
+    if (found.length >= limit) break;
   }
   return found;
 };`;

@@ -1,6 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { MARKDOWN_FN, TEXT_EXPRESSION } from '../extension/page-content.js';
+import { DEEP_SELECTOR_HELPER, MARKDOWN_FN, TEXT_EXPRESSION } from '../extension/page-content.js';
+
+test('deep selectors reach nested open roots after first-level matches', () => {
+  const { queryDeep, queryDeepAll } = new Function(`${DEEP_SELECTOR_HELPER} return { queryDeep, queryDeepAll };`)();
+  const root = (...nodes) => ({
+    querySelectorAll(selector) { return nodes.filter(node => selector === '*' || node.id === selector || selector === '.item' && node.id); },
+    querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; },
+  });
+  const nested = { id: '#nested' }, shallow = { id: '#shallow' };
+  const page = root({ shadowRoot: root({ shadowRoot: root(nested) }) }, { shadowRoot: root(shallow) });
+  assert.equal(queryDeep(page, '#nested', false), null);
+  assert.equal(queryDeep(page, '.item'), shallow);
+  assert.equal(queryDeep(page, '#nested'), nested);
+  assert.deepEqual(queryDeepAll(page, '.item'), [shallow, nested]);
+  assert.deepEqual(queryDeepAll(page, '.item', 1), [shallow]);
+  assert.deepEqual(queryDeepAll(page, '.item', 2, false), []);
+});
 
 test('page expressions parse as standalone JavaScript', () => {
   assert.doesNotThrow(() => new Function(`return (${MARKDOWN_FN})`));
