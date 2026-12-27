@@ -42,7 +42,9 @@ export function remember(state, value) {
   clearSnapshot(state);
   schedule(state, entries);
   const scrub = secretMask(state);
-  for (const key of ['obsBaseline', 'logs', 'requests', 'dialog']) {
+  // Preserve record identity: an in-flight body read checks it after CDP.
+  for (const request of state.requests?.values() ?? []) Object.assign(request, maskOutput(request, scrub));
+  for (const key of ['obsBaseline', 'logs', 'dialog']) {
     if (state[key]) state[key] = maskOutput(state[key], scrub);
   }
 }

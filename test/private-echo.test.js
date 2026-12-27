@@ -18,12 +18,14 @@ test('protection expires independently without a later read, including refresh o
 });
 
 test('mask stored observations, request headers and log echoes without rewriting machine identifiers', () => {
-  const state = { logs: [{ text: 'console sample' }], requests: [{ requestId: 'sample', requestHeaders: { x: 'sample' } }],
+  const request = { requestId: 'sample', requestHeaders: { x: 'sample' } };
+  const state = { logs: [{ text: 'console sample' }], requests: new Map([['sample', request]]),
     obsBaseline: [{ name: 'sample', ref: 'sample' }] };
   remember(state, 'sample');
   clearSecrets(state);
   assert.equal(state.logs[0].text, 'console ••••');
-  assert.deepEqual(state.requests[0], { requestId: 'sample', requestHeaders: { x: '••••' } });
+  assert.equal(state.requests.get('sample'), request);
+  assert.deepEqual(request, { requestId: 'sample', requestHeaders: { x: '••••' } });
   assert.deepEqual(state.obsBaseline[0], { name: '••••', ref: 'sample' });
 });
 

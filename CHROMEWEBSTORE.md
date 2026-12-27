@@ -146,6 +146,7 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
+| 未定 | 2026-12-27 | 加快长文和 JSON 摘要读取，修复中文响应乱码、截断处的敏感输入回显和页面切换时的误判。默认只读取网页存储的键名，飞书图片超限时停止下载并标明缺失原因。无新增权限。 | 未发布 |
 | 0.32.1 | 2026-12-27 | Harness 插件按当前模型处理截图。添加附件失败时保留本地路径。Chrome 扩展仅同步版本号，无新增权限。 | 待发布 |
 | 0.32.0 | 2026-12-25 | 新增飞书 docx/wiki 只读块读取、检索和 Markdown 导出；官方插件管理页“设置”标签复用连接状态、配对与更新检查；包含 0.31.1 对嵌套开放 Shadow DOM 的修复。无新增权限。 | 已上线 |
 | 0.31.1 | 2026-12-25 | 修复选择器漏掉嵌套开放 Shadow DOM 内元素的问题。无新增权限。 | 并入 0.32.0（未单独发布） |
@@ -184,7 +185,7 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 - 多个 Harness 同时连接时，标签页占用由扩展统一协调；扩展重载或浏览器重启会清空占用，需要重新 claim。
 - `webNavigation` 只在附加失败时按标签页读取 frame 列表，用于诊断，不用于追踪浏览历史。
 - 0.18.0 放宽 `connect-src` 到 `ws:`：CSP 不能写网段，所以地址限制由弹窗校验（只允许环回和内网 IP）和 Harness 侧绑定地址共同保证；默认仍只连 `127.0.0.1`，连接仍是明文 WebSocket，用户可在弹窗里看到并清除该地址。
-- 0.17.0 新增 `clipboardWrite`：只写不读，且只在用户点击标签页右键菜单时写入一条引用；不采集剪贴板内容。
+- 点击标签页右键菜单中的复制命令时，扩展用 `clipboardWrite` 写入一条引用。只有调用 `chrome_paste` 时才用 `clipboardRead` 读取文本，粘贴结果不含原文。
 
 ### Rejection History
 

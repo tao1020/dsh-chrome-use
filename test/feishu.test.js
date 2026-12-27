@@ -450,11 +450,7 @@ test('allowed HTTPS images are fetched without cross-origin credentials and fail
   const calls = [];
   const fetched = await runPage(fixture, { op: 'snapshot', includeImages: true }, async (url, options) => {
     calls.push({ url, options });
-    return {
-      ok: true, status: 200,
-      headers: { get: name => name === 'content-type' ? 'image/png' : null },
-      blob: async () => ({ size: bytes.length, type: 'image/png', arrayBuffer: async () => bytes }),
-    };
+    return new Response(bytes, { headers: { 'Content-Type': 'image/png' } });
   });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, 'https://files.feishucdn.com/assets/a.png');
@@ -474,6 +470,106 @@ test('allowed HTTPS images are fetched without cross-origin credentials and fail
   const broken = await runPage(fixture, { op: 'snapshot', includeImages: true }, async () => { throw new Error('network failed'); });
   assert.equal(broken.status, 'partial');
   assert.equal(broken.resources[0].reason, 'image_fetch_failed');
+});
+
+test('list images are registered once, without phantom missing resources', async () => {
+  const fixture = documentFixture('https://pingcap-cn.feishu.cn/docx/DocToken1234', []);
+  const { document } = fixture;
+  fixture.render.append(element(document, 'ol', { 'data-block-id': 'list' },
+    element(document, 'li', {}, '示例', element(document, 'img', { src: `data:image/png;base64,${PNG}`, alt: '图' })),
+    element(document, 'li', {}, '下一项')));
+  const result = await runPage(fixture, { op: 'snapshot', includeImages: true });
+  assert.equal(result.resources.length, 1);
+  assert.equal(result.status, 'ok');
+  assert.equal(result.markdown, '1. 示例![图](images/img-0001.png)\n2. 下一项\n');
+});
+
+test('image downloads reject oversized headers, unsupported MIME and oversized streams without draining', async () => {
+  const fixture = documentFixture('https://pingcap-cn.feishu.cn/docx/DocToken1234', []);
+  fixture.render.append(element(fixture.document, 'div', { 'data-block-id': 'img-1', 'data-block-type': 'image' },
+    element(fixture.document, 'img', { src: '/image.png', alt: '图片' })));
+  for (const [type, length, reason, expectedReads] of [
+    ['image/png', '2000001', 'image_too_large', 0],
+    ['text/plain', '1', 'image_type_unsupported', 0],
+    ['image/png', null, 'image_too_large', 2],
+    ['image/png', '12', 'image_too_large', 2],
+  ]) {
+    let reads = 0, canceled = 0;
+    const result = await runPage(fixture, { op: 'snapshot', includeImages: true }, async () => {
+      const stream = new ReadableStream({
+        pull(controller) {
+          if (++reads > 2) controller.close();
+          else controller.enqueue(new Uint8Array(1000001));
+        },
+        cancel() { canceled++; },
+      }, { highWaterMark: 0 });
+      return new Response(stream, { headers: { 'Content-Type': type, ...(length && { 'Content-Length': length }) } });
+    });
+    assert.equal(result.status, 'partial');
+    assert.equal(result.resources[0].reason, reason);
+    assert.equal(reads, expectedReads);
+    assert.equal(canceled, 1);
+    assert.equal(result.resources[0].data, undefined);
+  }
+});
+
+test('image stream budget accepts the exact limits, skips overflow and keeps valid later images', async () => {
+  const fixture = documentFixture('https://pingcap-cn.feishu.cn/docx/DocToken1234', []);
+  const sizes = [2000000, 1500001, 1500000, 100];
+  for (const [index] of sizes.entries()) fixture.render.append(element(fixture.document, 'div', {
+    'data-block-id': `img-${index}`, 'data-block-type': 'image',
+  }, element(fixture.document, 'img', { src: `/image-${index}.png`, alt: '图片' })));
+  let calls = 0;
+  const result = await runPage(fixture, { op: 'snapshot', includeImages: true }, async (_, options) => {
+    assert.equal(options.credentials, 'same-origin');
+    const size = sizes[calls++];
+    const stream = new ReadableStream({ start(controller) {
+      const png = Buffer.from(PNG, 'base64');
+      controller.enqueue(png.subarray(0, 3));
+      controller.enqueue(png.subarray(3));
+      controller.enqueue(new Uint8Array(size - png.length));
+      controller.close();
+    } });
+    return new Response(stream, { headers: { 'Content-Type': 'image/png' } });
+  });
+  assert.equal(result.status, 'partial');
+  assert.deepEqual(result.resources.map(item => item.bytes ?? item.reason),
+    [2000000, 'image_budget_exceeded', 1500000, 'image_budget_exceeded']);
+  assert.equal(calls, 3);
+});
+
+test('already queued image chunks cannot keep a download running past its deadline', async t => {
+  const fixture = documentFixture('https://pingcap-cn.feishu.cn/docx/DocToken1234', []);
+  fixture.render.append(element(fixture.document, 'img', { 'data-block-id': 'img', src: '/slow.png' }));
+  let now = 1000, reads = 0, canceled = false;
+  t.mock.method(Date, 'now', () => now);
+  const result = await runPage(fixture, { op: 'snapshot', includeImages: true, budgetMs: 500 }, async () => {
+    const stream = new ReadableStream({
+      pull(controller) {
+        now += 501;
+        if (++reads === 1) controller.enqueue(Buffer.from(PNG, 'base64'));
+        else controller.close();
+      },
+      cancel() { canceled = true; },
+    }, { highWaterMark: 0 });
+    return new Response(stream, { headers: { 'Content-Type': 'image/png' } });
+  });
+  assert.equal(result.status, 'partial');
+  assert.equal(result.resources[0].reason, 'image_timeout');
+  assert.equal(reads, 1);
+  assert.equal(canceled, true);
+});
+
+test('a timed out image stream stays partial without reporting the URL', async () => {
+  const fixture = documentFixture('https://pingcap-cn.feishu.cn/docx/DocToken1234', []);
+  fixture.render.append(element(fixture.document, 'div', { 'data-block-id': 'slow', 'data-block-type': 'image' },
+    element(fixture.document, 'img', { src: '/slow.png?private=example', alt: '图片' })));
+  const result = await runPage(fixture, { op: 'snapshot', includeImages: true }, async () => {
+    throw new DOMException('timeout', 'TimeoutError');
+  });
+  assert.equal(result.status, 'partial');
+  assert.equal(result.resources[0].reason, 'image_timeout');
+  assert.doesNotMatch(JSON.stringify(result), /private=example/);
 });
 
 test('character and block budgets stop collection explicitly instead of skipping past the limit', async () => {

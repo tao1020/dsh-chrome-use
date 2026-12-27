@@ -86,3 +86,53 @@ test('Markdown PRE cap is explicit and complete mode retains the full code block
   assert.equal(all.truncated, false);
   assert.ok(all.content.includes('END'));
 });
+
+test('internal Markdown and JSON caps do not split a character or expose part of protected input', async t => {
+  const { read } = fixture(t);
+  const body = { nodeType: 1, tagName: 'PRE', innerText: 'x'.repeat(4999) + '😀tail' };
+  const args = { format: 'markdown', contentId: undefined, maxChars: 10000 };
+  const ordinary = await read(body, args);
+  assert.equal(ordinary.content, '~~~\n' + 'x'.repeat(4999) + '\n~~~');
+  assert.equal(ordinary.truncated, true);
+  const json = await read({ querySelectorAll: q => q.startsWith('p,') ? [{ tagName: 'P', innerText: 'y'.repeat(1999) + '😀' }] : [] },
+    { ...args, format: 'json' });
+  assert.deepEqual(JSON.parse(json.content), [{ tag: 'p', text: 'y'.repeat(1999) }]);
+  body.innerText = 'x'.repeat(4997) + 'example-private';
+  const masked = await read(body, args, 'example-private');
+  assert.doesNotMatch(masked.content, /exa/);
+  assert.equal(masked.truncated, true);
+  const complete = await read(body, { ...args, contentId: 'new' });
+  assert.equal(complete.content, '~~~\n' + 'x'.repeat(4997) + '••••\n~~~');
+});
+
+test('short JSON reads stop at the requested prefix without touching later layout', async t => {
+  const { read } = fixture(t);
+  let reads = 0;
+  const rows = Array.from({ length: 500 }, () => ({ tagName: 'P', get innerText() { reads++; return 'x'.repeat(100); } }));
+  const body = { querySelectorAll: query => query.startsWith('p,') ? rows : [] };
+  const result = await read(body, { format: 'json', contentId: undefined });
+  assert.equal(reads, 1);
+  assert.equal(result.content, JSON.stringify([{ tag: 'p', text: 'x'.repeat(100) }]).slice(0, 100));
+  assert.equal(result.truncated, true);
+  assert.equal(result.charsExact, false);
+  const full = await read(body, { format: 'json' });
+  assert.equal(reads, 501);
+  assert.equal(full.chars, JSON.stringify(rows.map(() => ({ tag: 'p', text: 'x'.repeat(100) }))).length);
+});
+
+test('one-shot reads do not leave half an emoji at the cut, even after masking', async t => {
+  const { read } = fixture(t);
+  const prefix = 'x'.repeat(99);
+  const text = prefix + '😀tail';
+  const body = { nodeType: 3, nodeValue: text, innerText: text, outerHTML: text };
+  for (const format of ['text', 'html', 'markdown']) {
+    const result = await read(body, { format, contentId: undefined });
+    assert.equal(result.content, prefix);
+    assert.equal(result.chars, text.length);
+    assert.equal(result.truncated, true);
+  }
+  // The whole source fits in the masking lookahead; replacing six units with
+  // four moves the emoji onto the final cut.
+  const result = await read({ innerText: 'hidden' + 'x'.repeat(95) + '😀end' }, { contentId: undefined }, 'hidden');
+  assert.equal(result.content, '••••' + 'x'.repeat(95));
+});

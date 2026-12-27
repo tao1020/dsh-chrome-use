@@ -429,6 +429,34 @@ try {
     return Boolean(ids[0] && ids[0] === ids[1] && !state.domObserver);
   })()`);
   check(agentProbe && await pageEval(`typeof globalThis.__dshChromeDomChanged === 'undefined'`), 'DOM agent was not isolated or reusable');
+  // Synthetic data in the throwaway profile only. Exercise the real renderer
+  // and CDP serialization rather than relying on the controller's unit doubles.
+  await pageEval(`(() => {
+    localStorage.setItem('__proto__', '本机测试😀');
+    const section = document.createElement('div');
+    section.id = 'read-probe';
+    for (let i = 0; i < 1200; i++) {
+      const p = document.createElement('p');
+      p.textContent = '段落😀' + i;
+      section.append(p);
+    }
+    document.body.append(section);
+    return true;
+  })()`);
+  const keys = await action('storage', { tabId, kind: 'local' });
+  const values = await action('storage', { tabId, kind: 'local', includeValues: true });
+  check(keys.entries.__proto__ === '[redacted]' && values.entries.__proto__ === '本机测试😀', 'storage key was lost or exposed');
+  const paragraphs = Array.from({ length: 1200 }, (_, i) => `段落😀${i}`);
+  const markdown = await action('content', { tabId, selector: '#read-probe', format: 'markdown' });
+  check(!markdown.truncated && markdown.content === paragraphs.join('\n\n'), 'long Markdown changed paragraph boundaries');
+  const outline = await action('content', { tabId, selector: '#read-probe', format: 'json', maxChars: 101 });
+  check(outline.truncated && outline.charsExact === false && outline.content === JSON.stringify(paragraphs.map(text => ({ tag: 'p', text }))).slice(0, 101),
+    'limited JSON changed the requested prefix');
+  await pageEval(`document.getElementById('read-probe').remove(); localStorage.removeItem('__proto__'); true`);
+  const invalidGone = await action('assert', { tabId, selector: '[', gone: true }).then(() => false, error => /WAIT_SELECTOR_ERROR/.test(error.message));
+  check(invalidGone && (await action('assert', { tabId, selector: '#read-probe', gone: true })).passed,
+    'negative assertion did not distinguish an invalid selector from a missing node');
+  console.log('integration: 1200 paragraphs, JSON prefix, redacted storage and negative assertions ok');
   // Never touch the OS clipboard. Real AX resolution and isolated focus,
   // synthetic clipboard source and an input sink that cannot send a key.
   await pageEval(`(() => {
@@ -790,6 +818,9 @@ try {
   check(responseClick.expectation?.matched && responseClick.expectation.status === 200 &&
     responseClick.expectation.url === `${fixture.origin}/json` && JSON.parse(responseClick.expectation.text).source === 'fixture',
   'the click did not verify the fast local response and its complete body');
+  const direct = await action('network', { tabId, requestId: responseClick.expectation.requestId });
+  check(direct.text === responseClick.expectation.text && JSON.parse(direct.text).message === '本机测试😀' &&
+    direct.bytes === Buffer.byteLength(direct.text), 'UTF-8 response body or byte count disagreed across reads');
 
   const predicate = `document.querySelector('#editors-result').textContent === ${JSON.stringify(expectedResult)}`;
   await action('assert', { tabId, predicate, timeoutMs: 2000 });

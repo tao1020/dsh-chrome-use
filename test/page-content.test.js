@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DEEP_SELECTOR_HELPER, MARKDOWN_FN, TEXT_EXPRESSION } from '../extension/page-content.js';
+import { DEEP_SELECTOR_HELPER, MARKDOWN_FN, textExpression } from '../extension/page-content.js';
 
 test('deep selectors reach nested open roots after first-level matches', () => {
   const { queryDeep, queryDeepAll } = new Function(`${DEEP_SELECTOR_HELPER} return { queryDeep, queryDeepAll };`)();
@@ -18,9 +18,23 @@ test('deep selectors reach nested open roots after first-level matches', () => {
   assert.deepEqual(queryDeepAll(page, '.item', 2, false), []);
 });
 
+test('limited selectors stop iterating at the last unique match, including in shadow roots', () => {
+  const query = new Function(`${DEEP_SELECTOR_HELPER} return queryDeepAll;`)();
+  const a = {}, b = {};
+  let visits = 0;
+  const items = { *querySelectorAll() {
+    for (const item of [a, a, b, {}]) { visits++; yield item; }
+  } };
+  assert.deepEqual(query(items, '.item', 2), [a, b]);
+  assert.equal(visits, 3);
+  const root = { querySelectorAll: selector => selector === '*' ? [{ shadowRoot: items }] : [a] };
+  assert.deepEqual(query(root, '.item', 2), [a, b]);
+  assert.equal(visits, 6);
+});
+
 test('page expressions parse as standalone JavaScript', () => {
   assert.doesNotThrow(() => new Function(`return (${MARKDOWN_FN})`));
-  assert.doesNotThrow(() => new Function(`return ${TEXT_EXPRESSION}`));
+  assert.doesNotThrow(() => new Function(`return ${textExpression(100001)}`));
 });
 
 test('Markdown rendering covers headings, links, lists and buttons', () => {
@@ -65,4 +79,17 @@ test('Markdown stops traversing after the requested prefix', () => {
   assert.equal(summary.value, longText.nodeValue.slice(0, 100));
   assert.equal(summary.truncated, true);
   assert.equal(summary.charsExact, false);
+});
+
+test('Markdown keeps paragraph breaks across empty, inline and newline-only fragments', () => {
+  const render = new Function(`return (${MARKDOWN_FN})`)();
+  const text = nodeValue => ({ nodeType: 3, nodeValue });
+  const el = (tagName, ...childNodes) => ({ nodeType: 1, tagName, childNodes });
+  const body = el('BODY', text('first'), el('BR'), el('SCRIPT'), el('BR'), el('BR'),
+    el('SPAN', text('\n\nsecond\n')), el('BR'), el('P', text('third')), text('last'));
+  const expected = 'first\n\nsecond\n\nthird\n\nlast';
+  assert.deepEqual(render(body, expected.length, true), { value: expected, chars: expected.length, truncated: false });
+  const rows = Array.from({ length: 8000 }, (_, i) => el('P', text(`第 ${i} 段😀`)));
+  assert.equal(render(el('BODY', ...rows), 1000000, true, true).value,
+    rows.map(row => row.childNodes[0].nodeValue).join('\n\n'));
 });

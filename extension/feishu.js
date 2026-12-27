@@ -324,20 +324,23 @@ export async function feishuPageEntry(options) {
       addMissing({ kind: 'block', blockIndex: index, reason: 'unsupported_block_type', sourceType: kind.sourceType });
       return { type: 'unsupported', sourceType: kind.sourceType, text, markdown: escapeText(text) };
     }
-    let markdown = normalizeInline(inlineMarkdown(element));
     const text = cleanPlain(rawText(element));
-    if (/^UL$|^OL$/.test(tag) && element.children?.length) {
-      // A list container without an explicit block id: preserve items rather
-      // than flattening them into an unreadable string.
+    const list = tag === 'UL' || tag === 'OL';
+    if (list && element.children?.length) {
+      // Render the items instead of visiting each image twice. inlineMarkdown
+      // registers image resources, even if the caller discards its output.
       const items = [...element.children].filter(child => tagOf(child) === 'LI' && visible(child));
       if (items.length) {
-        markdown = items.map((item, i) => {
-          const ordered = tag === 'OL';
+        const ordered = tag === 'OL';
+        const markdown = items.map((item, i) => {
           const prefix = ordered ? `${i + 1}. ` : '- ';
           return prefix + normalizeInline(inlineMarkdown(item)).replace(/\n/g, '\n  ');
         }).join('\n');
+        return { type: kind.type, ordered, text, markdown };
       }
-    } else if (kind.type === 'list_item') {
+    }
+    let markdown = normalizeInline(inlineMarkdown(element));
+    if (!list && kind.type === 'list_item') {
       if (element.querySelector?.('ul,ol')) {
         addWarning('nested_list_flattened');
         markdown = markdown.replace(/\n/g, ' ');
@@ -567,6 +570,51 @@ export async function feishuPageEntry(options) {
     };
     const mimeAllowed = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
     const extFor = mime => ({ 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' }[mime]);
+    // Check headers first, then enforce both budgets on the decoded stream.
+    // Content-Length can be absent, compressed or smaller than the actual body.
+    const downloadImage = async (source, remaining) => {
+      const now = Date.now();
+      const timeLeft = Math.min(2500, deadline - now);
+      if (timeLeft <= 0) return { reason: 'image_budget_timeout' };
+      const signal = AbortSignal.timeout(timeLeft);
+      const response = await fetch(source.url, {
+        credentials: source.sameOrigin ? 'same-origin' : 'omit', redirect: 'error', signal,
+      });
+      const reader = response.body?.getReader();
+      let finished = false;
+      try {
+        if (!response.ok) return { reason: `image_http_${response.status}` };
+        const mime = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+        if (!mimeAllowed.has(mime)) return { reason: 'image_type_unsupported' };
+        if (!reader) return { reason: 'image_unavailable' };
+        const cap = Math.min(MAX_IMAGE_BYTES, remaining);
+        const oversize = remaining < MAX_IMAGE_BYTES ? 'image_budget_exceeded' : 'image_too_large';
+        const length = Number(response.headers.get('content-length'));
+        if (length > cap && !response.headers.get('content-encoding')) return { reason: oversize };
+        let data = new Uint8Array(Math.min(cap, 16384));
+        let size = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          // Queued chunks may keep resolving before the abort timer can fire.
+          if (signal.aborted || Date.now() >= now + timeLeft) return { reason: 'image_timeout' };
+          if (done) { finished = true; break; }
+          if (size + value.byteLength > cap) return { reason: oversize };
+          if (size + value.byteLength > data.length) {
+            const next = new Uint8Array(Math.min(cap, Math.max(data.length * 2, size + value.byteLength)));
+            next.set(data);
+            data = next;
+          }
+          data.set(value, size);
+          size += value.byteLength;
+        }
+        return { mime, bytes: data.subarray(0, size), reason: '' };
+      } finally {
+        // An already aborted fetch may reject cancellation. Keep the original
+        // reason and don't wait for network teardown to finish the export.
+        if (reader && !finished) reader.cancel().catch(() => {});
+        reader?.releaseLock();
+      }
+    };
     const signatureOk = (mime, bytes) => {
       if (mime === 'image/png') return bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a;
       if (mime === 'image/jpeg') return bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
@@ -591,7 +639,8 @@ export async function feishuPageEntry(options) {
       let fetched;
       try {
         const raw = image.src;
-        if (!raw) reason = 'image_source_missing';
+        if (imageBytesUsed >= MAX_IMAGE_TOTAL) reason = 'image_budget_exceeded';
+        else if (!raw) reason = 'image_source_missing';
         else {
           const resolved = new URL(raw, location.href);
           if (resolved.protocol === 'data:') {
@@ -605,8 +654,8 @@ export async function feishuPageEntry(options) {
                 const binary = atob(encoded);
                 if (binary.length > MAX_IMAGE_BYTES) reason = 'image_too_large';
                 else {
-                bytes = new Uint8Array(binary.length);
-                for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+                  bytes = new Uint8Array(binary.length);
+                  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
                 }
               }
             }
@@ -617,40 +666,14 @@ export async function feishuPageEntry(options) {
             fetched = { url: resolved.href, sameOrigin: resolved.origin === location.origin };
           } else reason = resolved.protocol === 'https:' ? 'image_host_not_allowed' : 'image_url_unsupported';
         }
-        if (fetched && !reason) {
-          if (Date.now() >= deadline) reason = 'image_budget_timeout';
-          else {
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), Math.max(300, Math.min(2500, deadline - Date.now())));
-            try {
-              const response = await fetch(fetched.url, {
-                credentials: fetched.sameOrigin ? 'same-origin' : 'omit', redirect: 'error', signal: controller.signal,
-              });
-              if (!response.ok) reason = `image_http_${response.status}`;
-              else {
-                mime = String(response.headers?.get?.('content-type') || '').split(';')[0].trim().toLowerCase();
-                if (!mimeAllowed.has(mime)) {
-                  const blob = await response.blob();
-                  mime = String(blob.type || '').split(';')[0].trim().toLowerCase();
-                  if (!mimeAllowed.has(mime)) reason = 'image_type_unsupported';
-                  else if (blob.size > MAX_IMAGE_BYTES) reason = 'image_too_large';
-                  else bytes = new Uint8Array(await blob.arrayBuffer());
-                } else {
-                  const blob = await response.blob();
-                  if (blob.size > MAX_IMAGE_BYTES) reason = 'image_too_large';
-                  else bytes = new Uint8Array(await blob.arrayBuffer());
-                }
-              }
-            } finally { clearTimeout(timer); }
-          }
-        }
+        if (fetched) ({ reason, mime, bytes } = await downloadImage(fetched, MAX_IMAGE_TOTAL - imageBytesUsed));
         if (bytes && !reason) {
           if (!signatureOk(mime, bytes)) reason = 'image_signature_mismatch';
           else if (imageBytesUsed + bytes.length > MAX_IMAGE_TOTAL) reason = 'image_budget_exceeded';
           else imageBytesUsed += bytes.length;
         }
       } catch (error) {
-        reason = /abort/i.test(String(error?.name || error?.message || '')) ? 'image_timeout' : 'image_fetch_failed';
+        reason = /abort|timeout/i.test(String(error?.name || error?.message || '')) ? 'image_timeout' : 'image_fetch_failed';
       }
       if (reason || !bytes) {
         addMissing({ kind: 'image', index: image.index, reason: reason || 'image_unavailable' });

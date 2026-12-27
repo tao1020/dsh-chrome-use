@@ -1,4 +1,4 @@
-import { DEEP_SELECTOR_HELPER, MARKDOWN_FN } from './page-content.js';
+import { DEEP_SELECTOR_HELPER, MARKDOWN_FN, textExpression } from './page-content.js';
 import { maskText } from './mask-text.js';
 
 const LIMIT = 1_000_000;
@@ -10,7 +10,7 @@ export function clearContent(state) {
 }
 
 // Limit the CDP result in the renderer, not just the model-facing slice.
-function expressionFor(selector, format, limit, complete) {
+function expressionFor(selector, format, limit, complete, protectedInput) {
   return `(() => {
     ${DEEP_SELECTOR_HELPER}
     const selector = ${JSON.stringify(selector)};
@@ -21,7 +21,7 @@ function expressionFor(selector, format, limit, complete) {
     const capped = value => ({ value: value.slice(0, limit), chars: value.length, truncated: value.length > limit });
     if (format === 'html') return capped(String(root.outerHTML ?? ''));
     if (format === 'text') return capped(String(root.innerText ?? ''));
-    if (format === 'markdown') return (${MARKDOWN_FN})(root, limit, true, complete);
+    if (format === 'markdown') return (${MARKDOWN_FN})(root, limit, true, complete, ${protectedInput});
     const blocks = [];
     let used = 2, omitted = false;
     const append = item => {
@@ -58,7 +58,11 @@ function expressionFor(selector, format, limit, complete) {
           if (!complete && text.length > 2000) omitted = true;
           const extra = tag === 'img' ? { src: element.currentSrc || element.src } : tag === 'a' ? { href: element.href } : {};
           if (complete && (text.length > limit || (extra.src || extra.href || '').length > limit)) return { error: 'CONTENT_LIMIT' };
-          if (!append({ tag, text: complete ? text : text.slice(0, 2000), ...extra })) return { error: 'CONTENT_LIMIT' };
+          const prefix = complete || text.length <= 2000 ? text : text.slice(0, 2000).replace(/[\\uD800-\\uDBFF]$/, '');
+          if (!append({ tag, text: prefix, ...extra })) return { error: 'CONTENT_LIMIT' };
+          // Only a prefix was requested. Once even the closing bracket falls
+          // outside it, later blocks cannot change any returned character.
+          if (!complete && used > limit) { omitted = true; break outer; }
         }
       }
     }
@@ -118,6 +122,23 @@ function variants(secrets, format) {
   return [...values].sort((a, b) => b.length - a.length);
 }
 
+// Text snapshots also include readable child frames. As in readContent, only
+// an over-read length crosses into the renderer, never the matching strings.
+// execute() guards the entire read, including the initial URL/title lookup.
+export async function readSnapshotText(state, format, cdp) {
+  const patterns = variants(state.secrets, format);
+  const max = 100000;
+  const limit = max + (patterns[0]?.length ?? 1);
+  const expression = format === 'text' ? textExpression(limit)
+    : `(${MARKDOWN_FN})(document.body, ${limit}, true, false, ${patterns.length > 0})`;
+  const result = await cdp('Runtime.evaluate', { expression, returnByValue: true });
+  const value = result.result?.value;
+  const text = format === 'text' ? value : value?.value;
+  if (result.exceptionDetails || typeof text !== 'string') throw new Error(`SNAPSHOT_${format.toUpperCase()}_FAILED: unreadable page content`);
+  const end = splitPair(text, max) ? max - 1 : max;
+  return { content: maskText(text, patterns, end), truncated: Boolean(value.truncated) || text.length > max };
+}
+
 export async function readContent(attached, args, cdp, getTab) {
   const { tabId, contentId, offset, format = 'markdown', selector = null, maxChars = 100000 } = args;
   const state = attached.get(tabId);
@@ -135,7 +156,7 @@ export async function readContent(attached, args, cdp, getTab) {
   // Read across the cut only far enough to mask a value straddling it.
   const limit = whole ? LIMIT : maxChars + (patterns[0]?.length ?? 0);
   if (limit > LIMIT) throw new Error(TOO_LARGE);
-  const result = await cdp('Runtime.evaluate', { expression: expressionFor(selector, format, limit, whole), returnByValue: true });
+  const result = await cdp('Runtime.evaluate', { expression: expressionFor(selector, format, limit, whole, patterns.length > 0), returnByValue: true });
   if (result.exceptionDetails) throw new Error('CONTENT_EXTRACTION_FAILED: check selector and page');
   const value = result.result?.value;
   if (value?.error === 'CONTENT_LIMIT') throw new Error(TOO_LARGE);
@@ -167,9 +188,15 @@ export async function readContent(attached, args, cdp, getTab) {
     text = scrub(text);
   }
   if (text.length > LIMIT) throw new Error(TOO_LARGE);
-  if (!complete) return { ...meta, content: text.slice(0, maxChars), truncated: value.truncated || text.length > maxChars,
-    chars: value.chars + text.length - value.value.length,
-    ...(value.charsExact === false || (patterns.length && value.truncated) ? { charsExact: false } : {}) };
+  if (!complete) {
+    const truncated = value.truncated || text.length > maxChars;
+    // The renderer may have already removed the second half of a pair.
+    let end = Math.min(text.length, maxChars);
+    if (truncated && /[\uD800-\uDBFF]/.test(text.charAt(end - 1))) end--;
+    return { ...meta, content: text.slice(0, end), truncated,
+      chars: value.chars + text.length - value.value.length,
+      ...(value.charsExact === false || (patterns.length && value.truncated) ? { charsExact: false } : {}) };
+  }
   clearContent(state);
   const page = text.length > maxChars ? retain(attached, state, meta, text) : { meta, text };
   return slice(page, 0, maxChars);

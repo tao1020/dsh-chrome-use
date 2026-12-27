@@ -269,7 +269,9 @@ test('all ordinary tabs are available without per-tab consent; internal pages st
   await assert.rejects(controller.execute('claim', { tabId: 8 }), /UNSUPPORTED_PAGE/);
 });
 test('detaching one tab keeps other attached tabs usable', async () => {
-  const { controller, calls } = fixture();
+  const { controller, calls } = fixture({ 'Runtime.evaluate': ({ expression }) => ({
+    result: { value: expression.includes('cloudflare-challenge') ? null : { value: '# Remaining tab', truncated: false } },
+  }) });
   await controller.execute('claim', { tabId: 7 });
   await controller.execute('claim', { tabId: 8 });
   assert.equal(controller.attached.size, 2);
@@ -277,7 +279,7 @@ test('detaching one tab keeps other attached tabs usable', async () => {
   assert.equal(controller.attached.has(7), false);
   assert.equal(controller.attached.has(8), true);
   assert.ok(calls.some(([method, target]) => method === 'detach' && target.tabId === 7));
-  assert.equal((await controller.execute('snapshot', { tabId: 8, format: 'markdown' })).format, 'markdown');
+  assert.equal((await controller.execute('snapshot', { tabId: 8, format: 'markdown' })).content, '# Remaining tab');
 });
 test('intentional detach notifies once even when Chrome emits no detach event', async () => {
   for (const emitsEvent of [false, true]) {
@@ -795,6 +797,47 @@ test('a redirect keeps one entry, the final request headers and the original sta
   assert.equal(detail.requestHeaders.authorization, '[redacted]');
 });
 
+test('a reused request ID cannot inherit response headers, timings or ordering from an earlier request', async () => {
+  const { controller, listeners } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const start = id => listeners.event({ tabId: 7 }, 'Network.requestWillBeSent', {
+    requestId: id, request: { method: 'GET', url: `https://example.org/${id}` },
+  });
+  start('reuse');
+  listeners.event({ tabId: 7 }, 'Network.responseReceived', {
+    requestId: 'reuse', response: { status: 200, headers: { 'X-Old': 'old' } },
+  });
+  listeners.event({ tabId: 7 }, 'Network.loadingFinished', { requestId: 'reuse' });
+  for (let i = 0; i < 199; i++) start(String(i));
+  start('reuse');
+  const fresh = await controller.execute('network', { tabId: 7, requestId: 'reuse', headers: true });
+  assert.deepEqual(fresh.responseHeaders, {});
+  assert.equal(fresh.ttfbMs, undefined);
+  assert.equal(fresh.durationMs, undefined);
+  start('last');
+  const history = await controller.execute('network', { tabId: 7, limit: 2 });
+  assert.equal(history.total, 200);
+  assert.deepEqual(history.requests.map(row => row.requestId), ['reuse', 'last']);
+  await assert.rejects(controller.execute('network', { tabId: 7, requestId: '0', headers: true }), /REQUEST_NOT_FOUND/);
+});
+
+test('a body read must not return data after its attachment or request ID changes', async () => {
+  for (const detach of [false, true]) {
+    const { controller, listeners } = fixture({ 'Network.getResponseBody': () => {
+      if (detach) listeners.detach({ tabId: 7 }, 'target_closed');
+      else start();
+      return { body: 'discard this body' };
+    } });
+    const start = () => listeners.event({ tabId: 7 }, 'Network.requestWillBeSent', {
+      requestId: 'one', request: { method: 'GET', url: 'https://example.org/new' },
+    });
+    await controller.execute('claim', { tabId: 7 });
+    start();
+    await assert.rejects(controller.execute('network', { tabId: 7, requestId: 'one' }),
+      detach ? /TAB_NOT_ATTACHED/ : /NETWORK_BODY_UNAVAILABLE/);
+  }
+});
+
 test('select sets the option through the page and reports its label', async () => {
   const { controller } = fixture();
   await controller.execute('claim', { tabId: 7 });
@@ -905,8 +948,8 @@ test('wait deep-scans shadow roots on a bounded rhythm while it keeps polling', 
   } finally {
     clearInterval(wake);
   }
-  const shallow = expressions.filter(text => text.includes('queryDeep(document, "#missing", false)'));
-  const deep = expressions.filter(text => text.includes('queryDeep(document, "#missing", true)'));
+  const shallow = expressions.filter(text => text.includes('queryDeep(document, "#missing", false, true)'));
+  const deep = expressions.filter(text => text.includes('queryDeep(document, "#missing", true, true)'));
   assert.ok(deep.length >= 1, 'the first round deep-scans');
   assert.ok(shallow.length > deep.length, `most polls stay on document.querySelector (shallow=${shallow.length}, deep=${deep.length})`);
   // timeoutMs 1000 is entirely inside the last-second tail, where a deep pass is
@@ -930,7 +973,7 @@ for (const action of ['wait', 'assert']) {
     const scans = [];
     api.debugger.sendCommand = async (_, method, params) => {
       if (method !== 'Runtime.evaluate') return {};
-      const deep = params.expression.includes('queryDeep(document, "#late", true)');
+      const deep = params.expression.includes('queryDeep(document, "#late", true, true)');
       if (elapsed === 1099) elapsed++; // The shallow CDP call crosses the deadline.
       if (deep) scans.push(elapsed);
       return { result: { value: deep && elapsed >= 1050 } };
@@ -966,7 +1009,7 @@ test('a wait shorter than the poll gap still deep-scans after the first round', 
   } finally {
     clearInterval(wake);
   }
-  const deep = expressions.filter(text => text.includes('queryDeep(document, "#late", true)'));
+  const deep = expressions.filter(text => text.includes('queryDeep(document, "#late", true, true)'));
   // 200ms is shorter than the 250ms gap itself, so on the throttled path only the
   // first round could ever deep-scan.
   // after the first: a shadow-root element appearing at 100ms would be missed and
@@ -992,7 +1035,7 @@ test('wait gone never decides absence from a shallow selector pass', async () =>
   assert.ok(expressions.length >= 3, `the absence wait polled more than once (polls=${expressions.length})`);
   // "Gone" is decided by a miss, so a shallow pass would call a live shadow-root
   // element gone. Every poll of an absence wait has to take the deep pass.
-  for (const expression of expressions) assert.match(expression, /queryDeep\(document, "#gone", true\)/);
+  for (const expression of expressions) assert.match(expression, /queryDeep\(document, "#gone", true, true\)/);
 });
 
 test('the text digest notices a same-length change in the middle', async () => {
@@ -1685,6 +1728,75 @@ test('snapshot text and markdown modes return page content and keep refs valid',
   await assert.rejects(controller.execute('snapshot', { tabId: 7, format: 'html' }), /INVALID_ARGUMENT/);
 });
 
+test('snapshot rejects unreadable text and a stale result after a frame change', async () => {
+  const { controller, listeners } = fixture({ 'Runtime.evaluate': ({ expression }) => {
+    if (expression.includes('cloudflare-challenge')) return { result: { value: null } };
+    if (expression.includes('walk(document, 0)')) {
+      listeners.event({ tabId: 7 }, 'Page.frameDetached', { frameId: 'child' });
+      return { result: { value: 'previous document' } };
+    }
+    return { result: { value: true } };
+  } });
+  await controller.execute('claim', { tabId: 7 });
+  await assert.rejects(controller.execute('snapshot', { tabId: 7, format: 'markdown' }), /SNAPSHOT_MARKDOWN_FAILED/);
+  await assert.rejects(controller.execute('snapshot', { tabId: 7, format: 'text' }), /PAGE_CHANGED/);
+});
+
+test('snapshot text and Markdown mask a protected value crossing the cut without sending it to page code', async () => {
+  const secret = 'synthetic-private';
+  const text = 'x'.repeat(99996) + secret + 'tail';
+  const document = { body: { nodeType: 3, innerText: text, nodeValue: text }, querySelectorAll: () => [] };
+  const { controller } = fixture({ 'Runtime.evaluate': ({ expression }) => {
+    if (expression.includes('cloudflare-challenge')) return { result: { value: null } };
+    assert.ok(!expression.includes(secret));
+    return { result: { value: new Function('document', `return ${expression}`)(document) } };
+  } });
+  await controller.execute('claim', { tabId: 7 });
+  controller.rememberSecret(7, secret);
+  for (const format of ['text', 'markdown']) {
+    const result = await controller.execute('snapshot', { tabId: 7, format });
+    assert.equal(result.content.length, 99996);
+    assert.equal(result.content.endsWith('xxxx'), true);
+    assert.equal(result.truncated, true);
+  }
+});
+
+test('failed page checks never prove absence for wait or assert', async () => {
+  const { controller } = fixture({ 'Runtime.evaluate': ({ expression }) => {
+    if (expression.includes('cloudflare-challenge')) return { result: { value: null } };
+    const document = { querySelector() { throw new DOMException('invalid selector', 'SyntaxError'); } };
+    try { return { result: { value: new Function('document', `return ${expression}`)(document) } }; }
+    catch (error) { return { exceptionDetails: { text: error.message } }; }
+  } });
+  await controller.execute('claim', { tabId: 7 });
+  for (const action of ['wait', 'assert']) {
+    await assert.rejects(controller.execute(action, { tabId: 7, selector: '[', gone: true }), /WAIT_SELECTOR_ERROR/);
+    await assert.rejects(controller.execute(action, { tabId: 7, predicate: 'missingCheck()', gone: true }), /WAIT_PREDICATE_ERROR/);
+  }
+});
+
+test('an assertion cannot pair an old DOM hit with the new tab URL', async () => {
+  const { controller, api, listeners } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  let lookups = 0;
+  api.tabs.get = async () => {
+    if (++lookups === 2) listeners.event({ tabId: 7 }, 'Page.navigatedWithinDocument', { frameId: 'main' });
+    return { url: lookups === 1 ? 'https://example.com/before' : 'https://example.com/after' };
+  };
+  await assert.rejects(controller.execute('assert', { tabId: 7, selector: '#ready' }), /PAGE_CHANGED/);
+});
+
+test('a wait rechecks the current document after a navigation during evaluation', async () => {
+  let checks = 0;
+  const { controller, listeners } = fixture({ 'Runtime.evaluate': () => {
+    if (++checks === 1) listeners.event({ tabId: 7 }, 'DOM.documentUpdated', {});
+    return { result: { value: true } };
+  } });
+  await controller.execute('claim', { tabId: 7 });
+  await controller.execute('wait', { tabId: 7, text: 'ready', timeoutMs: 1000 });
+  assert.equal(checks, 2);
+});
+
 test('find searches the whole tree by name and role and returns usable refs', async () => {
   const nodes = [
     { role: { value: 'link' }, name: { value: 'Docs home' }, backendDOMNodeId: 51 },
@@ -2056,6 +2168,75 @@ test('wait_response resolves a response that arrives after the call started', as
   assert.equal(response.method, 'GET');
   assert.equal(response.text, '{"ok":true}');
   assert.ok(response.waitedMs >= 0);
+});
+
+test('network and wait_response share UTF-8 decoding and private input masking', async () => {
+  const secret = '示例口令';
+  const text = `你好😀 ${secret}`;
+  let body = { body: Buffer.from(text).toString('base64'), base64Encoded: true };
+  const { controller, listeners } = fixture({ 'Network.getResponseBody': () => body });
+  await controller.execute('claim', { tabId: 7 });
+  controller.rememberSecret(7, secret);
+  const emit = (event, params) => listeners.event({ tabId: 7 }, `Network.${event}`, { requestId: 'r', ...params });
+  const pending = controller.execute('wait_response', { tabId: 7, status: 200, includeBody: true });
+  await new Promise(resolve => setImmediate(resolve));
+  emit('requestWillBeSent', { request: { url: 'https://example.org/items', method: 'GET' } });
+  emit('responseReceived', { response: { status: 200, mimeType: 'application/problem+json' } });
+  emit('loadingFinished');
+  assert.equal((await pending).text, '你好😀 ••••');
+  const read = () => controller.execute('network', { tabId: 7, requestId: 'r' });
+  const response = await read();
+  assert.equal(response.text, '你好😀 ••••');
+  assert.equal(response.bytes, Buffer.byteLength(text));
+  body = { body: '你好😀' };
+  assert.equal((await read()).bytes, 10);
+  body = { body: Buffer.from('A'.repeat(199999) + '😀tail').toString('base64'), base64Encoded: true };
+  const clipped = await read();
+  assert.equal(clipped.text.length, 199999);
+  assert.equal(clipped.truncated, true);
+  body = { body: 'not-base64!', base64Encoded: true };
+  await assert.rejects(read(), /NETWORK_BODY_UNAVAILABLE/);
+});
+
+test('network distinguishes an empty body from a malformed debugger response', async () => {
+  let body = { body: '' };
+  const { controller, listeners } = fixture({ 'Network.getResponseBody': () => body });
+  await controller.execute('claim', { tabId: 7 });
+  listeners.event({ tabId: 7 }, 'Network.requestWillBeSent', { requestId: 'r', request: { method: 'GET', url: 'https://example.org/' } });
+  const read = () => controller.execute('network', { tabId: 7, requestId: 'r' });
+  assert.equal((await read()).text, '');
+  for (body of [null, {}, { body: 42 }, { body: '', base64Encoded: 'no' }]) {
+    await assert.rejects(read(), /NETWORK_BODY_UNAVAILABLE/);
+  }
+});
+
+test('a later request cannot finish an earlier binary response wait with the same ID', async () => {
+  const { controller, listeners } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  const pending = controller.execute('wait_response', { tabId: 7, status: 200, includeBody: true });
+  const emit = (event, params) => listeners.event({ tabId: 7 }, `Network.${event}`, { requestId: 'same', ...params });
+  emit('requestWillBeSent', { request: { url: 'https://example.org/before', method: 'GET' } });
+  emit('responseReceived', { response: { status: 200, mimeType: 'image/png' } });
+  emit('requestWillBeSent', { request: { url: 'https://example.org/after', method: 'GET' } });
+  emit('loadingFinished');
+  await assert.rejects(pending, /NETWORK_BODY_UNAVAILABLE/);
+});
+
+test('waiting for a binary response never fetches its body and network counts padded bytes', async () => {
+  const { controller, listeners, calls } = fixture({ 'Network.getResponseBody': () => ({ body: 'AA==', base64Encoded: true }) });
+  await controller.execute('claim', { tabId: 7 });
+  const pending = controller.execute('wait_response', { tabId: 7, status: 200, includeBody: true });
+  await new Promise(resolve => setImmediate(resolve));
+  const emit = (event, params) => listeners.event({ tabId: 7 }, `Network.${event}`, { requestId: 'img', ...params });
+  emit('requestWillBeSent', { request: { url: 'https://example.org/pic', method: 'GET' } });
+  emit('responseReceived', { response: { status: 200, mimeType: 'image/png' } });
+  emit('loadingFinished');
+  assert.equal((await pending).binary, true);
+  assert.equal(calls.some(([method]) => method === 'Network.getResponseBody'), false);
+  const meta = await controller.execute('network', { tabId: 7, requestId: 'img' });
+  assert.equal(meta.bytes, 1);
+  assert.equal(meta.binary, true);
+  assert.equal(meta.text, undefined);
 });
 
 test('wait_response names the recent requests when nothing matches in time', async () => {
@@ -2915,22 +3096,51 @@ test('storage defaults to cookies for the tab origin and refuses another origin'
   await assert.rejects(controller.execute('storage', { tabId: 7, kind: 'cookies', url: 'https://evil.test/' }), /tab origin/);
 });
 
-test('storage reads localStorage and sessionStorage without writing', async () => {
-  const { controller, calls } = fixture({
-    'Runtime.evaluate': () => ({ result: { value: '{"theme":"dark","token":"abc"}' } }),
-  });
+test('storage reads only listed keys and never reads values by default', async () => {
+  const keys = ['theme', '__proto__', 'other'];
+  const lookups = [], reads = [];
+  const store = {
+    length: keys.length,
+    key(i) { lookups.push(i); return keys[i]; },
+    getItem(key) { reads.push(key); return key === 'theme' ? 'dark' : 'sample'; },
+  };
+  const { controller, calls } = fixture({ 'Runtime.evaluate': ({ expression }) => {
+    const value = new Function('localStorage', 'sessionStorage', `return ${expression}`)(store, store);
+    if (!reads.length) assert.doesNotMatch(JSON.stringify(value), /dark|sample/);
+    return { result: { value } };
+  } });
   await controller.execute('claim', { tabId: 7 });
-  const local = await controller.execute('storage', { tabId: 7, kind: 'local' });
-  assert.deepEqual(local.entries, { theme: '[redacted]', token: '[redacted]' });
+  const local = await controller.execute('storage', { tabId: 7, kind: 'local', limit: 2 });
+  assert.deepEqual(reads, []);
+  assert.deepEqual(lookups, [0, 1]);
+  assert.deepEqual(local.entries, { theme: '[redacted]', ['__proto__']: '[redacted]' });
   assert.equal(local.valuesRedacted, true);
-  assert.equal(local.total, 2);
+  assert.equal(local.total, 3);
   assert.match(local.note, /redacted/);
-  const revealed = await controller.execute('storage', { tabId: 7, kind: 'local', includeValues: true });
-  assert.deepEqual(revealed.entries, { theme: 'dark', token: 'abc' });
+  const revealed = await controller.execute('storage', { tabId: 7, kind: 'session', includeValues: true, limit: 2 });
+  assert.deepEqual(reads, ['theme', '__proto__']);
+  assert.deepEqual(revealed.entries, { theme: 'dark', ['__proto__']: 'sample' });
   assert.equal(revealed.valuesRedacted, false);
   const evaluate = calls.find(([method]) => method === 'Runtime.evaluate');
   assert.match(evaluate[1].expression, /localStorage/);
   assert.doesNotMatch(evaluate[1].expression, /setItem|removeItem|clear\(/);
+  assert.match(calls.at(-1)[1].expression, /sessionStorage/);
+});
+
+test('storage rejects malformed results and discards responses from a replaced document', async () => {
+  let value = { rows: [['unexpected']], total: 0 };
+  const { controller, listeners } = fixture({
+    'Runtime.evaluate': () => ({ result: { value } }),
+    'Network.getCookies': () => {
+      listeners.event({ tabId: 7 }, 'DOM.documentUpdated', {});
+      return { cookies: [] };
+    },
+  });
+  await controller.execute('claim', { tabId: 7 });
+  await assert.rejects(controller.execute('storage', { tabId: 7, kind: 'local' }), /STORAGE_UNAVAILABLE/);
+  value = { rows: [['key', 'unexpected value']], total: 1 };
+  await assert.rejects(controller.execute('storage', { tabId: 7, kind: 'session' }), /STORAGE_UNAVAILABLE/);
+  await assert.rejects(controller.execute('storage', { tabId: 7 }), /PAGE_CHANGED/);
 });
 
 test('paging walks the main document and subframes without repeating or losing elements', async () => {
@@ -3484,7 +3694,7 @@ test('private response, headers, tab titles and dialogs are masked per attachmen
   assert.ok(!response.url.includes(secret));
   emit('Page.javascriptDialogOpening', { type: 'prompt', message: secret, defaultPrompt: secret });
   const { requests, logs, dialog } = controller.attached.get(7);
-  assert.doesNotMatch(JSON.stringify({ requests, logs, dialog }), /sample-private/);
+  assert.doesNotMatch(JSON.stringify({ requests: [...requests.values()], logs, dialog }), /sample-private/);
   assert.equal(dialog.message, '••••');
 });
 
