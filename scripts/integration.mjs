@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { previewInfo } from '../src/preview-info.js';
+import { checkWorkbench } from './check-workbench.mjs';
 // Exercises the whole action chain claim -> fill -> click -> wait -> assert
 // against a real headless Chrome, the real unpacked extension and the fixture
 // server, with no network access.
@@ -160,7 +161,7 @@ let driver;
 let exited = null;
 const chromeLog = [];
 
-try {
+async function integration() {
   fixture = await startFixture(Number(process.env.FIXTURE_PORT) || FIXTURE_PORT).catch(error => {
     // A second run on the same machine must not turn into a false failure, and
     // the assertions never depend on the port, so take whatever one is free.
@@ -186,6 +187,10 @@ try {
   const debugPort = await freePort();
   chrome = spawn(binary, [
     '--headless=new',
+    // On a display-sleeping Mac the OS vsync clock can stop even for a
+    // visible headless tab, starving both screenshots and scroll events.
+    ...(process.platform === 'darwin' ? ['--disable-frame-rate-limit', '--disable-gpu-vsync',
+      '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'] : []),
     `--remote-debugging-port=${debugPort}`,
     `--user-data-dir=${profile}`,
     ...(legacy ? [`--load-extension=${extension}`] : ['--enable-unsafe-extension-debugging']),
@@ -353,6 +358,9 @@ try {
   })()`);
 
   await action('claim', { tabId });
+  if (process.argv.includes('--workbench')) {
+    return checkWorkbench({ action, pageEval, driverEval, tabId, stateDir: profile });
+  }
   await action('emulate', { tabId, width: 1200, height: 800, deviceScaleFactor: 2 });
   try {
     await pageEval(`(() => {
@@ -941,9 +949,14 @@ try {
   check(jpeg.format === 'jpeg' && jpeg.scale < 1 && /^\/9j\//.test(String(jpeg.data)),
     'the jpeg screenshot did not return scaled jpeg data');
   console.log(`integration ok: a click that opened a tab reported openedTabId; a jpeg screenshot came back at scale ${jpeg.scale}`);
+  await checkWorkbench({ action, pageEval, driverEval, tabId, stateDir: profile });
 
   console.log(`integration ok: extension ${expectedId} (v${packageVersion}) drove claim -> fill -> click -> wait -> assert through the extension page; plain, controlled, rich-text, date and subframe targets kept their text and a field that cancels typing was refused and the result appeared after ${waited.waitedMs}ms`);
   console.log('integration ok: a regular click stayed in the background; trusted input switched to the test tab');
+}
+
+try {
+  await integration();
 } catch (error) {
   // A test failure is a diagnosis, not a stack trace; exitCode keeps the
   // cleanup below running so no Chrome process or fixture socket is left behind.

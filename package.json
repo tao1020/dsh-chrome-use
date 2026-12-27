@@ -4,6 +4,9 @@
   "description": "Control Google Chrome tabs from DeepSeek Harness.",
   "type": "module",
   "main": "./src/index.js",
+  "bin": {
+    "dsh-chrome-use-mcp": "src/mcp.js"
+  },
   "exports": {
     ".": "./src/index.js",
     "./package.json": "./package.json",
@@ -53,7 +56,9 @@
     "integration": "node scripts/integration.mjs"
   },
   "dependencies": {
-    "ws": "8.22.0"
+    "fflate": "0.8.4",
+    "pngjs": "7.0.0",
+    "ws": "8.23.4"
   },
   "repository": {
     "type": "git",

@@ -1,6 +1,8 @@
 // Interaction patterns (drag, hover, select, upload, wait, dialogs) are adapted
 // from dsh-chrome-bridge (MIT, Copyright (c) 2026 OrderG-X). See THIRD_PARTY_NOTICES.md.
 import { validateArgs } from './protocol.js';
+import { isolatedPage, workflowPage } from './workflow-page.js';
+import { tablePage } from './table-page.js';
 import { PageRefs, resetReferences } from './page-refs.js';
 import { clearSnapshot, pagination } from './snapshot-cache.js';
 import { clearBaseline, projectSnapshot } from './ax-delta.js';
@@ -329,7 +331,7 @@ export async function bounded(promise, signal, label, milliseconds = 7000) {
 // Feishu reads/exports are in this set because they may scroll a virtualized
 // document and request its images. The guard confirms protected origins and
 // enforces the emergency pause before any of those side effects.
-const MUTATING_ACTIONS = new Set(['click', 'fill', 'fill_many', 'select', 'key', 'paste', 'upload', 'drag', 'batch', 'feishu_read', 'feishu_export']);
+const MUTATING_ACTIONS = new Set(['click', 'fill', 'fill_many', 'select', 'key', 'paste', 'upload', 'drag', 'batch', 'feishu_read', 'feishu_export', 'workflow_page', 'table_page']);
 const PROTECTION_MS = 15 * 60 * 1000;
 const OBSERVED_ACTIONS = new Set(['click', 'fill', 'fill_many', 'select', 'key', 'upload', 'drag', 'scroll', 'scroll_to', 'evaluate']);
 
@@ -385,6 +387,8 @@ export class BrowserController {
     this.chooserPendingMs = 30000;
     this.chooserWaitMs = 500;
     this.attached = new Map();
+    this.tabOperations = new Map();
+    this.demos = new Map(); // A live tab can outlast a debugger attachment.
     // The emergency shortcut pauses every page-changing action until the user
     // resumes; a handoff blocks one tab while the user takes over.
     this.paused = false;
@@ -410,6 +414,7 @@ export class BrowserController {
       this.api.tabs.get(tabId).then(() => notify(true), () => notify(false));
     });
     api.tabs.onRemoved.addListener(tabId => {
+      this.demos.delete(tabId);
       const wasAttached = discardAttachment(this.attached, tabId);
       const wasLive = this.liveDetached.delete(tabId);
       // A removed tab can never be reclaimed. Report it when it was attached or
@@ -462,6 +467,14 @@ export class BrowserController {
   async detachTab(tabId, reason = 'released') {
     const state = this.attached.get(tabId);
     clearTimeout(state?.chooserTimer);
+    const demo = this.demos.get(tabId);
+    if (state && demo?.origin) {
+      const { origin, token } = demo;
+      const signal = AbortSignal.timeout(1000);
+      const result = await isolatedPage((method, params) => this.command(tabId, method, params, signal), workflowPage, { op: 'cancel', token }, origin)
+        .catch(() => { /* Navigation destroys the world; detached recorders also expire on a timer. */ });
+      if (result?.status === 'canceled' && this.demos.get(tabId) === demo) this.demos.delete(tabId);
+    }
     if (state?.domBindingInstalled || state?.domObserver) await releaseAgent(state, this.command.bind(this, tabId));
     // Release must restore the user's tab even when the caller forgets chrome_emulate reset.
     if (state?.emulation) await this.clearEmulation(tabId, AbortSignal.timeout(1500), true);
@@ -1765,10 +1778,32 @@ export class BrowserController {
       ? this.attached.get(tabId) : undefined;
     const { revision, frameRevision, urlRevision, secrets } = source ?? {};
     const waitStarted = options.stats && ['wait', 'assert', 'wait_response'].includes(action) ? performance.now() : undefined;
+    let entered = false;
+    let reservation;
     try {
+      // Reserve synchronously: even a trusted CDP event can accept the banner.
+      // Ordinary calls still overlap (e.g. a response waiter and its click).
+      const starting = action === 'workflow_page' && raw?.op === 'start';
+      const ending = action === 'workflow_page' && ['stop', 'cancel'].includes(raw?.op);
+      if (tabId !== undefined) {
+        const busy = this.tabOperations.get(tabId) ?? 0;
+        if (!busy && this.demos.get(tabId)?.expiresAt <= Date.now()) this.demos.delete(tabId);
+        const demo = this.demos.get(tabId);
+        if (demo && (busy || !(action === 'release' || (ending && raw.token === demo.token)))) {
+          throw new Error('RECORDING_ACTIVE: stop or cancel the user demonstration before acting on this tab');
+        }
+        if (starting) {
+          if (busy) throw new Error('RECORDING_BUSY: wait for outstanding tab operations before recording');
+          reservation = { token: raw.token };
+          this.demos.set(tabId, reservation);
+        }
+        this.tabOperations.set(tabId, busy + 1);
+        entered = true;
+      }
       // Read-only tools must not pay an extra await before they install their
       // listeners; only page-changing actions are gated.
-      if (tabId !== undefined && (MUTATING_ACTIONS.has(action) || this.attached.get(tabId)?.handoff)) await this.guard(tabId, action, signal);
+      const finishingDemo = ending && this.demos.has(tabId);
+      if (tabId !== undefined && !finishingDemo && (MUTATING_ACTIONS.has(action) || this.attached.get(tabId)?.handoff)) await this.guard(tabId, action, signal);
       const result = action === 'click' && raw?.expect !== undefined
         ? await this.clickWithExpectation(raw, signal, options)
         : await this.perform(action, raw, signal, options);
@@ -1800,6 +1835,12 @@ export class BrowserController {
       this.recordAction(tabId, action, raw, { ok: false, failure: error.failure });
       throw error;
     } finally {
+      if (entered) {
+        const remaining = this.tabOperations.get(tabId) - 1;
+        if (remaining) this.tabOperations.set(tabId, remaining);
+        else this.tabOperations.delete(tabId);
+        if (reservation && !reservation.expiresAt && this.demos.get(tabId) === reservation) this.demos.delete(tabId);
+      }
       if (waitStarted !== undefined) options.stats.pageWaitMs = Math.round(performance.now() - waitStarted);
     }
   }
@@ -2047,6 +2088,24 @@ export class BrowserController {
 
   // Mask anything remembered as secret in the outputs that carry page text.
   redactResult(tabId, action, result) {
+    if (action === 'table_page' || action === 'workflow_page') {
+      const scrub = this.secretMask(tabId);
+      if (!scrub) return result;
+      // A masked selector or route could target a different record. Do not
+      // save it; table cells may be masked but completeness is then unknown.
+      if (result.route && scrub(result.route) !== result.route) throw new Error('PRIVATE_INPUT_IN_ROUTE');
+      if (result.steps?.some(step => [step.name, step.selector].some(v => v && scrub(v) !== v))) {
+        return { status: 'blocked', skipped: result.steps.length };
+      }
+      if (!result.rows) return result;
+      let redacted = false;
+      const mask = value => {
+        const text = scrub(value);
+        if (text !== value) redacted = true;
+        return text;
+      };
+      return { ...result, headers: result.headers.map(mask), rows: result.rows.map(row => row.map(mask)), redacted };
+    }
     // Content pages were already masked before serialization and slicing.
     if (action === 'content' || action === 'cdp') return result;
     if (action === 'feishu_export' && result?.resources) {
@@ -2891,6 +2950,23 @@ export class BrowserController {
     if (action === 'content') {
       return readContent(this.attached, args, cdp,
         () => bounded(this.api.tabs.get(tabId), signal, 'tabs.get'));
+    }
+    if (action === 'table_page') {
+      return isolatedPage(cdp, tablePage, args, new URL(tabInfo.url).origin);
+    }
+    if (action === 'workflow_page') {
+      const origin = new URL(tabInfo.url).origin;
+      const demo = this.demos.get(tabId);
+      if (args.op === 'perform' && args.value) this.rememberSecret(tabId, args.value);
+      // Once evaluation is sent, a lost reply does not prove the banner is absent.
+      const expiresAt = Date.now() + 300000;
+      const dispatch = (method, params) => {
+        if (args.op === 'start' && method === 'Runtime.evaluate') Object.assign(demo, { origin, expiresAt });
+        return cdp(method, params);
+      };
+      const result = await isolatedPage(dispatch, workflowPage, args.op === 'start' ? { ...args, expiresAt } : args, origin);
+      if (demo && this.demos.get(tabId) === demo && ['canceled', 'recorded', 'expired'].includes(result.status)) this.demos.delete(tabId);
+      return result;
     }
     if (action === 'feishu_read') return this.readFeishu(tabId, args, cdp, signal, tabInfo, attachment);
     if (action === 'feishu_export') return this.exportFeishu(tabId, args, cdp, signal, tabInfo, attachment);

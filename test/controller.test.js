@@ -59,6 +59,73 @@ function fixture(overrides = {}) {
   };
   return { controller: new BrowserController(api), api, calls, listeners, groups };
 }
+async function demoFixture() {
+  const built = fixture({
+    'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main', url: 'https://example.com/' } } }),
+    'Page.createIsolatedWorld': () => ({ executionContextId: 42 }),
+    'Runtime.evaluate': ({ expression }) => ({ result: { value: { status:
+      expression.includes('"op":"start"') ? 'awaiting_user' : expression.includes('"op":"stop"') ? 'recorded' : 'canceled' } } }),
+  });
+  const run = (action, args) => built.controller.execute(action, { tabId: 7, ...args });
+  await run('claim');
+  const demo = (op, token = 'demo') => run('workflow_page', { op, token });
+  return { ...built, run, demo };
+}
+
+test('demo reserves the tab before confirmation through stop/cancel, never another tab', async () => {
+  const { run, demo, calls, controller } = await demoFixture();
+  await run('claim', { tabId: 8 });
+  for (const op of ['stop', 'cancel']) {
+    const starting = demo('start');
+    await assert.rejects(run('key', { key: 'Enter' }), /RECORDING_ACTIVE/);
+    assert.equal((await starting).status, 'awaiting_user');
+    const count = calls.length;
+    await assert.rejects(demo('cancel', 'wrong'), /RECORDING_ACTIVE/);
+    await assert.rejects(demo('start'), /RECORDING_ACTIVE/);
+    await assert.rejects(demo('perform'), /RECORDING_ACTIVE/);
+    await assert.rejects(run('evaluate', { expression: 'true' }), /RECORDING_ACTIVE/);
+    await assert.rejects(run('cdp', { method: 'Input.dispatchMouseEvent' }), /RECORDING_ACTIVE/);
+    assert.equal(calls.length, count);
+    await run('cdp', { tabId: 8, method: 'Page.getFrameTree' });
+    controller.paused = true;
+    const ending = demo(op);
+    await assert.rejects(run('key', { key: 'Enter' }), /RECORDING_ACTIVE/);
+    assert.equal((await ending).status, op === 'stop' ? 'recorded' : 'canceled');
+    controller.paused = false;
+    await run('cdp', { method: 'Page.getFrameTree' });
+  }
+});
+
+test('demo unlocks after a rejected start but not after losing the page reply', async () => {
+  const { run, demo, controller, api } = await demoFixture();
+  controller.paused = true;
+  await assert.rejects(demo('start'), /PAUSED/);
+  controller.paused = false;
+  const send = api.debugger.sendCommand;
+  api.debugger.sendCommand = async (...args) => {
+    if (args[1] === 'Runtime.evaluate') throw new Error('lost reply');
+    return send(...args);
+  };
+  await assert.rejects(demo('start'), /lost reply/);
+  api.debugger.sendCommand = send;
+  await assert.rejects(run('click', { ref: 'e1' }), /RECORDING_ACTIVE/);
+  await demo('cancel');
+  await run('cdp', { method: 'Page.getFrameTree' });
+});
+
+test('demo refuses overlapping automation and expires even without a stop request', async t => {
+  const { run, demo } = await demoFixture();
+  const pending = run('cdp', { method: 'Page.getFrameTree' });
+  await assert.rejects(demo('start'), /RECORDING_BUSY/);
+  await pending;
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  await demo('start');
+  t.mock.timers.tick(299999);
+  await assert.rejects(run('cdp', { method: 'Page.getFrameTree' }), /RECORDING_ACTIVE/);
+  t.mock.timers.tick(1);
+  await run('cdp', { method: 'Page.getFrameTree' });
+});
+
 // Emulates a same-site subframe for the isolated-world path: the count query,
 // the paged collector and the action guard all run through Runtime.evaluate.
 function frameWorld(names) {

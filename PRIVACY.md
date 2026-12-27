@@ -2,7 +2,7 @@
 
 ## 访问范围
 
-dsh-chrome-use 用于让你配置的 DeepSeek Harness 操作本机 Chrome。扩展需要 `debugger`、`tabs`、`tabGroups`、`storage`、`alarms`、`downloads`、`webNavigation`、`contextMenus`、`offscreen`、`clipboardWrite` 和 `clipboardRead` 权限，分别用于调试网页、选择标签页、把新页面放进同名标签页组、保存配对状态、恢复连接、读取下载记录、诊断调试器附加失败，以及提供标签页右键菜单里的「复制 DSH Chrome Use 引用」。
+dsh-chrome-use 用于让你配置的 DeepSeek Harness 或 MCP 客户端操作本机 Chrome。扩展需要 `debugger`、`tabs`、`tabGroups`、`storage`、`alarms`、`downloads`、`webNavigation`、`contextMenus`、`offscreen`、`clipboardWrite` 和 `clipboardRead` 权限，分别用于调试网页、选择标签页、把新页面放进同名标签页组、保存配对状态、恢复连接、读取下载记录、诊断调试器附加失败，以及提供标签页右键菜单里的「复制 DSH Chrome Use 引用」。
 
 `webNavigation` 只在调试器附加失败、且 Chrome 提示页面中存在其他扩展的页面时使用：读取当前标签页的 frame 列表（URL、frameId、parentFrameId），用于告诉你哪个扩展的哪个 frame 拦截了调试。其他时候不读取，也不记录浏览历史。
 
@@ -27,6 +27,12 @@ dsh-chrome-use 用于让你配置的 DeepSeek Harness 操作本机 Chrome。扩�
 工具返回的页面文字、标题、URL、截图路径和调试信息会进入 Harness 会话。Harness 可能将这些内容发送给你选择的模型提供方。截图由其他图像工具读取后，也可能发送给模型提供方。模型服务和 Harness 自身的数据处理方式由它们各自的设置与政策决定。
 
 ## 本地保存
+
+调用工作流、回执、表格或诊断工具时，配对主机会在插件状态目录的 `workbench/` 下按会话保存文件。这些文件不会自动清理。只在获准的页面使用，分享前检查截图、页面路径、控件文字、表格和日志，不能依赖自动脱敏来清除所有个人信息。MCP 客户端和模型服务也可能记录调用参数和返回结果。
+
+录制只监听指定页面中用户主动开始后发生的点击和控件变更，最多 5 分钟、50 步。保存工作流会记录页面来源与路径、选择器、按钮名称、参数名和预期条件，不保存输入框或选项的值。执行回执记录操作类型、标签页编号、时间和状态，不记录输入参数。页面仍可看到你输入的内容。避免在登录、支付和涉及隐私的页面录制或回放。
+
+表格导出保存单元格文字。前端诊断可能保存操作前后的截图、差异图、页面结构摘要、请求状态和控制台摘要，即使测试失败也可能留下证据。截图中的可见内容不会自动打码；忽略区域只影响差异计算。不要用这些功能测试真实密码或密钥。
 
 配对信息保存在 Chrome 扩展存储，以及 Harness 所在机器的 `~/.dsh/dsh-chrome-use/pairing.json`。使用自定义端口或自动选择到非 18791 端口时，配对信息在 `~/.dsh/dsh-chrome-use/port-<端口>/pairing.json`；上次成功端口记录在 `~/.dsh/dsh-chrome-use/port.json`。截图保存在 `~/.dsh/dsh-chrome-use/screenshots/`，导出文件在 `~/.dsh/dsh-chrome-use/exports/`；这两个目录不随端口变化，需要你自行删除。飞书 Markdown 导出保存在 `~/.dsh/dsh-chrome-use/exports/feishu/export-*/`，含 `document.md`、可用的 `images/` 和 `manifest.json`，每个导出目录权限为仅当前用户可读，不会自动上传或删除。Harness 可能保存会话历史。
 

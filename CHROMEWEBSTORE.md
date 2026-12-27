@@ -21,6 +21,9 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 它把 Chrome 接到本机 DeepSeek Harness，不用复制链接，也不用重复登录；首次配对后保存连接凭据，后续自动重连。
 
 能做什么
+• 在指定页面点“开始录制”，示范按钮、文本框和下拉框操作，核对步骤后再回放。录制不保存输入值，执行回执保存在配对主机上
+• 把分页表格或虚拟滚动列表导出为 JSON、CSV 或 XLSX，报告缺失的行和中断原因
+• 在一次操作前后截图，对比像素和控件变化，结合网络请求、控制台错误和测试条件生成本地报告
 • 只读出页面变化，分段读取长文和表格，预览局部截图
 • 按条件执行多步操作，核对点击和填写结果，断线后不会自动重复提交
 • 在后台点击常规按钮和选择下拉选项。需要真实输入时，自动切到目标标签页
@@ -49,11 +52,11 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 
 调试时 Chrome 会显示调试提示，点击时页面会短暂显示蓝色箭头。扩展弹窗列出每个端口的连接状态，可单独连接或忘记，也可以随时断开全部连接。
 
-使用前需要在同一台电脑安装 DeepSeek Harness 和本仓库提供的 Harness 插件。扩展不提供模型服务，不包含模型 API Key。你选择的模型服务可能处理工具返回的网页内容。
+使用前需要安装 DeepSeek Harness 和本仓库提供的插件，或用兼容的 MCP 客户端启动本包提供的 stdio 服务。扩展不提供模型服务，不包含模型 API Key。你选择的模型服务可能处理工具返回的网页内容。
 
 **Category**：Developer Tools
 
-**Single Purpose**：为用户配置的本机 DeepSeek Harness 提供 Chrome 页面操作和调试能力。
+**Single Purpose**：为用户配对的本机助手提供 Chrome 页面操作和调试能力。
 
 **Primary Language**：中文（简体）
 
@@ -96,6 +99,8 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 
 ### Data Collection
 
+仅在用户要求时录制当前页面的步骤、导出表格或采集诊断证据。工作流中的控件名称、页面路径和选择器可能含业务信息；截图可能含页面上可见的个人数据。结果保存在配对主机上，不自动删除或提交给作者。录制最长 5 分钟，不记录键盘输入内容，用户可以在页面上停止录制。
+
 **Does the extension collect user data?** No（扩展本身不向作者或第三方服务器传输数据）
 
 扩展默认只连接本机 `127.0.0.1` 上的 Harness。页面文字、标题、URL、截图路径和调试信息会进入 Harness 会话。截图默认保存在本机，指定 `inline=true` 且成功添加附件时，图片也会进入会话。Harness 可能把会话内容发送给你选择的模型提供方。
@@ -111,7 +116,7 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 | Personal communications | No | No | — | No |
 | Location | No | No | — | No |
 | Web history | No（只按请求读取当前标签页标题/URL） | No | 选择操作对象 | No |
-| User activity | No（点击/输入只作用于用户指定的页面） | No | 执行用户要求的操作 | No |
+| User activity | 仅按请求记录指定页面的操作步骤 | 仅传给配对主机（可选内网） | 预览、重放及核对执行回执 | No |
 | Website content | No（仅本机处理；填写进阶服务器地址后除外） | 默认 No；启用进阶服务器地址时 Yes（只发往用户指定的内网机器） | 读取页面结构、截图、控制台/网络日志 | No（不发给作者或第三方） |
 | Clipboard | 复制引用时写入，仅在调用 `chrome_paste` 时读取 | 粘贴回复不含原文，目标网页可以发送输入内容 | 复制标签页引用或按要求粘贴到指定输入框 | 扩展不向作者发送，目标网页可以读取粘贴内容 |
 
@@ -146,6 +151,7 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
+| 未发布 | 2026-12-27 | 录制回放、执行回执、表格导出、操作前后对比与本地测试报告，支持配对的 MCP 客户端。无新增权限。 | 开发中 |
 | 未定 | 2026-12-27 | 加快长文和 JSON 摘要读取，修复中文响应乱码、截断处的敏感输入回显和页面切换时的误判。默认只读取网页存储的键名，飞书图片超限时停止下载并标明缺失原因。无新增权限。 | 未发布 |
 | 0.32.1 | 2026-12-27 | Harness 插件按当前模型处理截图。添加附件失败时保留本地路径。Chrome 扩展仅同步版本号，无新增权限。 | 待发布 |
 | 0.32.0 | 2026-12-25 | 新增飞书 docx/wiki 只读块读取、检索和 Markdown 导出；官方插件管理页“设置”标签复用连接状态、配对与更新检查；包含 0.31.1 对嵌套开放 Shadow DOM 的修复。无新增权限。 | 已上线 |
