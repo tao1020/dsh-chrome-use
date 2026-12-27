@@ -87,6 +87,8 @@ const HINTS = {
   WAIT_CONDITION: { retry: 'fix-args', hint: 'Give exactly one of ref, selector, text, urlContains, predicate or networkIdle; changed=true needs selector or ref and cannot be combined with gone.' },
   WAIT_CHANGED_SOURCE_MISSING: { retry: 'snapshot', hint: 'Nothing matched when chrome_wait was called, so there was no text to compare against; wait for the element first.' },
   WAIT_CHANGED_ERROR: { retry: 'fix-args' },
+  WAIT_SELECTOR_ERROR: { retry: 'fix-args', hint: 'Check the CSS selector. An unreadable condition does not prove absence.' },
+  WAIT_FAILED: { retry: 'inspect', hint: 'Inspect the page before relying on the condition.' },
   CDP_METHOD_BLOCKED: { retry: 'fix-args', hint: 'That protocol method would break the debugger domains, the emulation state or the mock layer; use the matching chrome_* tool instead.' },
   WAIT_PREDICATE_ERROR: { retry: 'fix-args' },
   ASSERT_FAILED: { retry: 'inspect', hint: 'The assertion did not hold; the page may not have finished updating.' },

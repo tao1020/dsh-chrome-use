@@ -24,7 +24,11 @@ export function start(port = FIXTURE_PORT, host = FIXTURE_HOST) {
     res.setHeader('Cache-Control', 'no-store');
     const url = new URL(req.url, `http://${host}:${boundPort}`);
     if (url.pathname === '/expected-error') { res.writeHead(503); res.end('intentional test error'); return; }
-    if (url.pathname === '/json') { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ ok: true, source: 'fixture' })); return; }
+    if (url.pathname === '/json') {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.end(JSON.stringify({ ok: true, source: 'fixture', ...(url.searchParams.get('case') === 'click-expectation' && { message: '本机测试😀' }) }));
+      return;
+    }
     if (url.pathname === '/slow') {
       const ms = Math.min(Math.max(Number(url.searchParams.get('ms')) || 500, 0), 5000);
       setTimeout(() => { res.setHeader('Content-Type', 'text/plain; charset=utf-8'); res.end(`slow response after ${ms}ms`); }, ms);

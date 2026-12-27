@@ -3,10 +3,10 @@
 // The Markdown form is deliberately approximate; readability-style
 // main-content detection and boilerplate removal are out of scope.
 
-export const TEXT_EXPRESSION = `(() => {
+export const textExpression = limit => `(() => {
   let text = '';
   let hasBody = false;
-  const limit = 100001;
+  const limit = ${limit};
   const walk = (doc, depth) => {
     if (!doc || depth > 2 || text.length >= limit) return;
     const body = doc.body;
@@ -24,7 +24,7 @@ export const TEXT_EXPRESSION = `(() => {
   return text;
 })()`;
 
-export const MARKDOWN_FN = String.raw`function(root, maxChars = 100001, metadata = false, complete = false) {
+export const MARKDOWN_FN = String.raw`function(root, maxChars = 100001, metadata = false, complete = false, protectedInput = false) {
   const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'CANVAS', 'IFRAME', 'HEAD', 'META', 'LINK']);
   const blocks = new Set(['DIV', 'SECTION', 'ARTICLE', 'MAIN', 'HEADER', 'FOOTER', 'ASIDE', 'FORM', 'FIELDSET', 'FIGURE', 'DETAILS', 'SUMMARY']);
   const clean = value => String(value ?? '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
@@ -42,8 +42,9 @@ export const MARKDOWN_FN = String.raw`function(root, maxChars = 100001, metadata
   // Keep room for formatting and whitespace normalization at the boundary.
   const limit = maxChars + 256;
   const bound = (value, available) => {
-    if (value.length > available) stopped = true;
-    return value.slice(0, available);
+    if (value.length <= available) return value;
+    stopped = true;
+    return value.slice(0, /[\uD800-\uDBFF]/.test(value[available - 1]) ? available - 1 : available);
   };
   const walk = (node, available, depth) => {
     if (++visited > 20000 || depth > 512 || available <= 0) { stopped = true; return ''; }
@@ -60,16 +61,31 @@ export const MARKDOWN_FN = String.raw`function(root, maxChars = 100001, metadata
     if (skip.has(tag) || !visible(node)) return '';
     const inner = () => {
       let output = '';
+      // Inspect only the new fragment. Reading the accumulated string's tail
+      // after each append can force V8 to flatten every prefix of a long page.
+      let breaks = 0;
       for (const child of node.childNodes) {
         if (output.length >= available || visited >= 20000) { stopped = true; break; }
         const fragment = walk(child, available - output.length, depth + 1).replace(/\n{3,}/g, '\n\n');
-        const joined = output.endsWith('\n\n') ? fragment.replace(/^\n+/, '') : output.endsWith('\n') ? fragment.replace(/^\n{2,}/, '\n') : fragment;
-        output += bound(joined, available - output.length);
+        const joined = breaks === 2 ? fragment.replace(/^\n+/, '') : breaks === 1 ? fragment.replace(/^\n{2,}/, '\n') : fragment;
+        const piece = bound(joined, available - output.length);
+        if (!piece) continue;
+        breaks = piece === '\n' ? breaks + 1 : piece.endsWith('\n\n') ? 2 : piece.endsWith('\n') ? 1 : 0;
+        output += piece;
       }
       return output;
     };
     if (/^H[1-6]$/.test(tag)) return '\n\n' + '#'.repeat(Number(tag[1])) + ' ' + clean(inner()) + '\n\n';
-    if (tag === 'PRE') return '\n\n~~~\n' + bound(String(node.innerText ?? ''), complete ? available : 5000) + '\n~~~\n\n';
+    if (tag === 'PRE') {
+      const code = String(node.innerText ?? '');
+      // An internal cut followed by a closing fence cannot be repaired by
+      // worker-side lookahead. Never put a protected value in the page script.
+      if (!complete && protectedInput && code.length > 5000) {
+        stopped = true;
+        return '\n\n[Long code block omitted; use chrome_content with contentId=new]\n\n';
+      }
+      return '\n\n~~~\n' + bound(code, complete ? available : 5000) + '\n~~~\n\n';
+    }
     if (blocks.has(tag) || tag === 'P' || tag === 'BLOCKQUOTE' || tag === 'TABLE' || tag === 'UL' || tag === 'OL' || tag === 'DL') return '\n\n' + inner() + '\n\n';
     if (tag === 'BR') return '\n';
     if (tag === 'HR') return '\n\n---\n\n';
@@ -103,7 +119,8 @@ export const MARKDOWN_FN = String.raw`function(root, maxChars = 100001, metadata
   };
   const body = root || document.body;
   const rendered = body ? walk(body, limit, 0).replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim() : '';
-  const value = rendered.slice(0, maxChars);
+  const cut = rendered.length > maxChars && /[\uD800-\uDBFF]/.test(rendered[maxChars - 1]) ? maxChars - 1 : maxChars;
+  const value = rendered.slice(0, cut);
   return metadata ? { value, chars: rendered.length, truncated: stopped || rendered.length > maxChars, ...(!stopped ? {} : { charsExact: false }) } : value;
 }`;
 
@@ -144,22 +161,32 @@ export const DEEP_SELECTOR_HELPER = String.raw`function* openShadowRoots(root) {
     }
   }
 }
-const queryDeep = (root, selector, deep = true) => {
-  try { const direct = root.querySelector(selector); if (direct) return direct; } catch { return null; }
-  if (!deep) return null;
-  for (const shadow of openShadowRoots(root)) {
-    try { const hit = shadow.querySelector(selector); if (hit) return hit; } catch { return null; }
-  }
+const queryDeep = (root, selector, deep = true, strict = false) => {
+  try {
+    const direct = root.querySelector(selector);
+    if (direct || !deep) return direct;
+    for (const shadow of openShadowRoots(root)) {
+      const hit = shadow.querySelector(selector);
+      if (hit) return hit;
+    }
+  } catch (error) { if (strict) throw error; }
   return null;
 };
 const queryDeepAll = (root, selector, limit = 200, deep = true) => {
-  const found = [];
-  const push = node => { if (found.length >= limit) return; if (!found.includes(node)) found.push(node); };
-  try { for (const node of root.querySelectorAll(selector)) push(node); } catch { return []; }
-  if (!deep || found.length >= limit) return found;
-  for (const shadow of openShadowRoots(root)) {
-    try { for (const node of shadow.querySelectorAll(selector)) push(node); } catch { return found; }
-    if (found.length >= limit) break;
+  if (limit <= 0) return [];
+  const found = new Set();
+  const collect = scope => {
+    for (const node of scope.querySelectorAll(selector)) {
+      found.add(node);
+      if (found.size >= limit) break;
+    }
+  };
+  try { collect(root); } catch { return []; }
+  if (deep && found.size < limit) {
+    for (const shadow of openShadowRoots(root)) {
+      try { collect(shadow); } catch { break; }
+      if (found.size >= limit) break;
+    }
   }
-  return found;
+  return [...found];
 };`;
