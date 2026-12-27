@@ -7,6 +7,7 @@
 // Actions that inject input into the page. For these a timeout means Chrome may
 // already have acted, so the code must not say "nothing happened".
 export const INPUT_ACTIONS = new Set([
+  'feishu_edit',
   'workflow_page', 'table_page', 'workflow', 'action_diff', 'test_report', 'table_export',
   'click', 'fill', 'fill_many', 'paste', 'key', 'hover', 'select', 'upload', 'drag', 'scroll', 'scroll_to', 'activate', 'close', 'navigate',
 ]);
@@ -17,6 +18,7 @@ export const INPUT_ACTIONS = new Set([
 export const CDP_INPUT_METHOD = /^(?:Input\.|Page\.(?:handleJavaScriptDialog|dispatchKeyEvent|dispatchMouseEvent))/;
 
 export function needsInputLock(action, args) {
+  if (action === 'feishu_edit') return args?.op === 'apply';
   return ['fill', 'paste', 'key', 'hover', 'drag', 'scroll', 'activate', 'close'].includes(action)
     || (action === 'cdp' && CDP_INPUT_METHOD.test(String(args?.method ?? '')));
 }

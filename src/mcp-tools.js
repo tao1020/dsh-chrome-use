@@ -87,6 +87,12 @@ export function createToolRegistry({
           connected: status.connected,
         });
       }
+      case 'feishu_read': {
+        const result = await ctx.bridge.call(action, args, owner, ctx.signal);
+        // The standalone surface exposes neither editing nor file export.
+        if (!result.capabilities) return result;
+        return { ...result, capabilities: { ...result.capabilities, write: false, exportMarkdown: false } };
+      }
       case 'doctor': {
         if (args.tabId === undefined) {
           let stateDirWritable = true;

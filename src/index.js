@@ -16,6 +16,7 @@ import { createKeepAwake } from './keep-awake.js';
 import { bridgeOptions } from './bridge-options.js';
 import { createRequire } from 'node:module';
 import { exportFeishuMarkdown } from './feishu-export.js';
+import { runFeishuEdit } from './feishu-input.js';
 import { workbench, workbenchActions } from './workbench.js';
 
 // The issue report quotes the version the user is actually running.
@@ -74,8 +75,8 @@ const uploadRoots = async () => Promise.all([homedir(), tmpdir(), '/tmp', '/priv
 }));
 const inside = (root, path) => path === root || path.startsWith(root + sep);
 
-// chrome_upload is the one tool that turns a model-chosen string into a local
-// file read. Keep it to ordinary files under the user's home or temp roots and
+// Uploads and Feishu drafts turn a model-chosen string into a local file read.
+// Keep it to ordinary files under the user's home or temp roots and
 // refuse hidden paths, so a page cannot talk the model into ~/.ssh or ~/.dsh.
 export async function validateUploadPaths(paths) {
   const roots = await uploadRoots();
@@ -247,6 +248,7 @@ export async function apply(ctx) {
         if (definition.name === 'chrome_setup') return extensionSetup();
         if (definition.name === 'chrome_status') return { ...bridge.status(), allowedActions: allowed ? [...allowed].sort() : null };
         if (definition.name === 'chrome_pair') return bridge.pair();
+        if (definition.name === 'chrome_feishu_edit') return runFeishuEdit(bridge, args, exec, allowed, validateUploadPaths);
         if (definition.name === 'chrome_upload') {
           if (args.path && args.paths) throw new Error('UPLOAD_TARGET: give path or paths, not both');
           const files = args.paths ?? (args.path ? [args.path] : []);
@@ -268,6 +270,9 @@ export async function apply(ctx) {
           return { host, note: host.connected ? 'The extension is connected. Pass tabId to inspect one claimed tab.' : 'The extension is not connected: open Chrome with the extension installed and pair with chrome_pair.' };
         }
         const result = await bridge.call(definition.name.slice(7), args, exec.agent?.id, exec.signal);
+        if (definition.name === 'chrome_feishu_read' && result.capabilities && allowed && !allowed.has('feishu_edit')) {
+          return { ...result, capabilities: { ...result.capabilities, write: false } };
+        }
         if (definition.name === 'chrome_doctor') {
           return { ...result, host: hostDoctor({ stateDir, pluginVersion, status: bridge.status(), allowed }) };
         }
