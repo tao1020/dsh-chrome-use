@@ -996,7 +996,7 @@ module.exports.apply = function(ctx) {
     // through ctx.get(); accept either so the menu is not silently empty.
     const triggers = scope.inputTriggers ?? (typeof scope.get === 'function' ? scope.get('inputTriggers') : undefined);
     if (!triggers || typeof triggers.registerSource !== 'function') return;
-    ctx.effect(() => {
+    scope.effect(() => {
       try {
         return triggers.registerSource(createMentionSource(scope, t));
       } catch (error) {
