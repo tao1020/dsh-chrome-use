@@ -1,6 +1,6 @@
 # Chrome Web Store 条目 — dsh-chrome-use
 
-> Last Updated: 2026-12-25
+> Last Updated: 2026-12-27
 >
 > 本文件是 Chrome 应用商店（CWS）条目的唯一事实源：简介、详细描述、权限说明、数据披露、版本历史都以这里为准。更新商店条目前先改这里，再复制到开发者后台。
 
@@ -88,9 +88,9 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 | `downloads` | permissions | 按用户要求列出下载记录，确认文件是否保存成功；不修改下载内容，也不上传文件。 |
 | `webNavigation` | permissions | 仅当调试器附加失败、且 Chrome 明确提示页面里存在其他扩展的页面（`chrome-extension://`）时，读取**当前这个标签页**的 frame 列表（URL、frameId、parentFrameId），用于告诉用户是哪个扩展、哪个 frame 拦截了调试。不在其他时机读取，不记录浏览历史。 |
 | `contextMenus` | permissions | 只在标签页右键菜单里增加「复制 DSH Chrome Use 引用」一项，方便用户把一个标签页的引用粘到 Harness 对话里。不修改其他菜单，也不读取菜单之外的操作。 |
-| `offscreen` | permissions | 仅在你点击「复制 DSH Chrome Use 引用」时创建一个不显示界面的扩展页面，用来调用系统剪贴板；它不读取页面内容，也不会在后台自动创建。 |
-| `clipboardWrite` | permissions | 只把你在菜单里主动复制的那一条标签页引用写入系统剪贴板，以及在 `chrome_paste` 失败时不做任何剪贴板写入。 |
-| `clipboardRead` | permissions | 只服务 `chrome_paste`：当你要求 Agent 把系统剪贴板里的密码或令牌粘贴进指定输入框时，扩展读取这段文本并直接注入页面，只把字符数回报给模型，不把内容写进对话、日志或任何上传请求；没有这次调用时不读取剪贴板。 |
+| `offscreen` | permissions | 复制标签页引用或调用 `chrome_paste` 时，扩展通过不可见的页面访问系统剪贴板。 |
+| `clipboardWrite` | permissions | 只把你在右键菜单中选择复制的那条标签页引用写入系统剪贴板。 |
+| `clipboardRead` | permissions | 只在调用 `chrome_paste` 时读取文本，粘贴到指定输入框。粘贴回复报告状态和长度，不含原文。目标网页可以读取、显示或发送输入内容。 |
 
 ## Privacy & Data Use
 
@@ -98,7 +98,7 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 
 **Does the extension collect user data?** No（扩展本身不向作者或第三方服务器传输数据）
 
-扩展默认只连接本机 `127.0.0.1` 上的用户自己的 Harness。页面文字、标题、URL、截图和调试信息会经本机回环进入用户的 Harness 会话；之后是否发送给用户选择的模型提供方，由用户自己的 Harness 配置和模型服务政策决定，扩展不参与、也无法控制。
+扩展默认只连接本机 `127.0.0.1` 上的 Harness。页面文字、标题、URL、截图路径和调试信息会进入 Harness 会话。截图默认保存在本机，指定 `inline=true` 且成功添加附件时，图片也会进入会话。Harness 可能把会话内容发送给你选择的模型提供方。
 
 0.18.0 起，用户可以在弹窗的「进阶：服务器地址」里改连同一内网内的另一台机器的 Harness（例如 Chrome 跑在远程桌面上）。该字段只接受环回和内网地址，域名和公网 IP 会被拒绝；填写后页面内容会以明文 WebSocket 发往该地址，地址由用户自己输入，也可以随时清空回到默认。扩展不内置统计、广告或远程上报。
 
@@ -113,7 +113,7 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 | Web history | No（只按请求读取当前标签页标题/URL） | No | 选择操作对象 | No |
 | User activity | No（点击/输入只作用于用户指定的页面） | No | 执行用户要求的操作 | No |
 | Website content | No（仅本机处理；填写进阶服务器地址后除外） | 默认 No；启用进阶服务器地址时 Yes（只发往用户指定的内网机器） | 读取页面结构、截图、控制台/网络日志 | No（不发给作者或第三方） |
-| Clipboard | No（只写不读） | No | 用户点击菜单时写入一条标签页引用 | No |
+| Clipboard | 复制引用时写入，仅在调用 `chrome_paste` 时读取 | 粘贴回复不含原文，目标网页可以发送输入内容 | 复制标签页引用或按要求粘贴到指定输入框 | 扩展不向作者发送，目标网页可以读取粘贴内容 |
 
 ### Data Use Certification
 
@@ -146,7 +146,8 @@ https://chromewebstore.google.com/detail/anobmlnjdeahldefeikjdmmnckphpdhc
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
-| 0.32.0 | 2026-12-25 | 新增飞书 docx/wiki 只读块读取、检索和 Markdown 导出；官方插件管理页“设置”标签复用连接状态、配对与更新检查；包含 0.31.1 对嵌套开放 Shadow DOM 的修复。无新增权限。 | 待发布 |
+| 0.32.1 | 2026-12-27 | Harness 插件按当前模型处理截图。添加附件失败时保留本地路径。Chrome 扩展仅同步版本号，无新增权限。 | 待发布 |
+| 0.32.0 | 2026-12-25 | 新增飞书 docx/wiki 只读块读取、检索和 Markdown 导出；官方插件管理页“设置”标签复用连接状态、配对与更新检查；包含 0.31.1 对嵌套开放 Shadow DOM 的修复。无新增权限。 | 已上线 |
 | 0.31.1 | 2026-12-25 | 修复选择器漏掉嵌套开放 Shadow DOM 内元素的问题。无新增权限。 | 并入 0.32.0（未单独发布） |
 | 0.31.0 | 2026-12-24 | 重连失败后同步标签页占用状态，区分窗口失焦与控件失效并返回 `INPUT_DOCUMENT_NOT_FOCUSED`，避免误重试输入；设置页检查更新遇到异常响应时提示“无法识别版本号”。无新增权限。 | 已上线（2026-12-24） |
 | 0.30.1 | 2026-12-21 | 修复 `chrome_handoff` 交接说明较长时横幅不显示的问题。无新增权限。 | 待发布 |
