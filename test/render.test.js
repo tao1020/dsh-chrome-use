@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { assertImageRoute, renderOutput } from '../src/index.js';
+import { assertImageRoute, inlineScreenshot, renderOutput } from '../src/index.js';
 import { clearBaseline, projectSnapshot } from '../extension/ax-delta.js';
 
 const exec = config => ({ agent: { session: { requestHeader: () => ({ config }) } } });
@@ -101,6 +101,51 @@ test('AX delta rejects a patch larger than the compact table and escapes inserte
   clearBaseline(state);
 });
 
+const saved = { kind: 'full page', path: '/tmp/long.png', mimeType: 'image/png', bytes: 3, note: 'Saved locally.' };
+const withAttachments = saveImages => ({ get: key => key === 'attachments' ? { saveImages } : undefined });
+
+test('a rejected or empty attachment leaves a usable local-only screenshot, with no retry or error detail', async () => {
+  for (const result of [undefined, [], [{}], Error('private error: 4000x16001 exceeds limit')]) {
+    let calls = 0;
+    const context = withAttachments(async () => { calls++; if (result instanceof Error) throw result; return result; });
+    const value = await inlineScreenshot(context, { signal: new AbortController().signal }, saved, Buffer.alloc(3));
+    assert.equal(calls, 1);
+    assert.equal(value.path, saved.path);
+    assert.equal(value.inline, false);
+    assert.equal(value.code, 'SCREENSHOT_INLINE_UNAVAILABLE');
+    assert.doesNotMatch(JSON.stringify(value), /private error/);
+    assert.deepEqual(renderOutput('chrome_screenshot', value).map(b => b.type), ['text']);
+  }
+});
+
+test('attachment cancellation wins over local-only fallback and success', async () => {
+  for (const reject of [false, true]) {
+    const controller = new AbortController();
+    const context = withAttachments(async () => {
+      controller.abort();
+      if (reject) throw Error('rejected');
+      return [{ attachmentId: 'example', mediaType: 'image/png' }];
+    });
+    await assert.rejects(inlineScreenshot(context, { signal: controller.signal }, saved, Buffer.alloc(3)), { name: 'AbortError' });
+  }
+});
+
+test('saved screenshots follow the live route and use only the native attachment for model input', async () => {
+  const request = { ...exec({ provider: 'p', model: 'm' }), signal: new AbortController().signal };
+  const unsupported = await inlineScreenshot(ctx({ inputModalities: ['text'] }), request, saved, Buffer.alloc(3));
+  assert.equal(unsupported.code, 'SCREENSHOT_INLINE_UNSUPPORTED');
+  assert.equal(unsupported.path, saved.path);
+  const image = { attachmentId: 'example', mediaType: 'image/png', width: 200, height: 300 };
+  const bytes = Buffer.alloc(3);
+  const context = withAttachments(async input => {
+    assert.deepEqual(input, [{ data: bytes, mediaType: 'image/png', name: 'screenshot.png' }]);
+    return [image];
+  });
+  const value = await inlineScreenshot(context, request, saved, bytes);
+  assert.equal(value.image, image);
+  assert.equal(value.path, saved.path);
+});
+
 test('an inline screenshot renders as a text block plus an image block', () => {
   const image = { attachmentId: 'sha256:abc', mediaType: 'image/png', bytes: 12, width: 3, height: 4, name: 'screenshot.png' };
   const blocks = renderOutput('chrome_screenshot', { path: '/tmp/a.png', kind: 'viewport', image });
@@ -108,6 +153,44 @@ test('an inline screenshot renders as a text block plus an image block', () => {
   assert.equal(blocks[1].type, 'image');
   assert.deepEqual(blocks[1].attachment, image);
   assert.equal(JSON.parse(blocks[0].text.split('\n').slice(1).join('\n')).image, undefined);
+});
+
+test('only screenshots project native attachment dimensions, without copying arbitrary properties', () => {
+  const image = { attachmentId: 'sha256:abc', mediaType: 'image/png', bytes: 32, width: 320, height: 1024,
+    originalDimensions: { width: 960, height: 3072 }, coordinateSpace: { width: 480, height: 1536 } };
+  const value = { image: { ...image, path: 'private', coordinateSpace: { ...image.coordinateSpace, extra: true } } };
+  assert.deepEqual(renderOutput('chrome_screenshot', value)[1].attachment, image);
+  assert.deepEqual(renderOutput('chrome_evaluate', value).map(b => b.type), ['text']);
+  value.image.originalDimensions.height = -1;
+  assert.equal(renderOutput('chrome_screenshot', value)[1].attachment.originalDimensions, undefined);
+});
+
+test('image checks follow the current child route and never mix partial or inherited headers', async () => {
+  const calls = [];
+  const context = { get: () => ({ resolveModelInfo: async (provider, model) => { calls.push([provider, model]); } }) };
+  const child = exec({ provider: 'parent', model: 'old' });
+  child.agent.options = { provider: 'child', model: 'base' };
+  child.agent.model = { current: () => ({ provider: 'selected', model: 'new' }) };
+  await assertImageRoute(context, child);
+  delete child.agent.model;
+  child.agent.session.inheritedEventCount = 3;
+  await assertImageRoute(context, child);
+  child.agent.session = exec({ provider: 'partial' }).agent.session;
+  await assertImageRoute(context, child);
+  assert.deepEqual(calls, [['selected', 'new'], ['child', 'base'], ['child', 'base']]);
+});
+
+test('image route lookup propagates cancellation on both resolve and reject', async () => {
+  for (const reject of [false, true]) {
+    const controller = new AbortController();
+    const request = { ...exec({ provider: 'p', model: 'm' }), signal: controller.signal };
+    const context = { get: () => ({ resolveModelInfo: async () => {
+      controller.abort();
+      if (reject) throw Error('unavailable');
+    } }) };
+    await assert.rejects(assertImageRoute(context, request), { name: 'AbortError' });
+    await assert.rejects(assertImageRoute({}, request), { name: 'AbortError' });
+  }
 });
 
 test('inline screenshots are refused when the route declares text-only input', async () => {

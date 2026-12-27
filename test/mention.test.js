@@ -229,6 +229,28 @@ test('a harness that only exposes services through ctx.get still gets the @ sour
   assert.equal(sources[0].trigger, '@');
 });
 
+test('removing the optional trigger service disposes its source before a remount', async () => {
+  let entry, mount, dispose;
+  vm.runInNewContext(await readFile(new URL('../src/client.js', import.meta.url), 'utf8'), { window: { __ModuleLoader__: { load(value) { entry = value; } } }, setTimeout, clearTimeout, console });
+  const plugin = entry.factory(() => ({ createElement: () => null }));
+  const sources = new Set();
+  const ctx = {
+    effect(fn) { fn(); },
+    locale: { register() {}, bind() { return key => key; } },
+    remote: { $mount: async () => () => {} },
+    inject(deps, fn) { if (deps.includes('inputTriggers')) mount = fn; },
+  };
+  plugin.apply(ctx);
+  for (let i = 0; i < 2; i++) {
+    mount({ ...ctx, effect(fn) { dispose = fn(); }, inputTriggers: { registerSource(source) {
+      sources.add(source); return () => sources.delete(source);
+    } } });
+    assert.equal(sources.size, 1);
+    dispose();
+    assert.equal(sources.size, 0);
+  }
+});
+
 test('a duplicate group name from another plugin does not break the settings page', async () => {
   let entry;
   vm.runInNewContext(await readFile(new URL('../src/client.js', import.meta.url), 'utf8'), { window: { __ModuleLoader__: { load(value) { entry = value; } } }, setTimeout, clearTimeout, console });
