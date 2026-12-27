@@ -374,7 +374,8 @@ export async function feishuPageEntry(options) {
     const pageScroller = document.scrollingElement || document.documentElement;
     return isScrollable(pageScroller) ? pageScroller : null;
   };
-  const settle = () => new Promise(resolve => setTimeout(resolve, 60));
+  const settleMs = 60;
+  const settle = () => new Promise(resolve => setTimeout(resolve, settleMs));
   const inspect = () => {
     const page = pageState();
     const editor = page.editor;
@@ -395,6 +396,8 @@ export async function feishuPageEntry(options) {
       ok: exists, href: `${location.origin}${location.pathname}`, title: page.title, pageState: 'document',
       objectType: 'docx', structure: exists ? 'verified' : 'unknown', blockCount: visibleBlocks.length,
       hiddenBlocks: hidden, editorSelector: editor.selector,
+      editable: visibleBlocks.some(el => ['text', 'paragraph'].includes(el.dataset?.blockType) &&
+        el.dataset.recordId && el.querySelector?.('.ace-line')?.isContentEditable === true),
       status: exists ? (hidden ? 'partial' : 'ok') : 'unknown',
       ...(exists ? {} : { reason: 'FEISHU_BLOCKS_NOT_FOUND' }),
       missing: hidden ? [{ kind: 'block', reason: 'hidden_or_collapsed_blocks', count: hidden }] : [], warnings: [],
@@ -404,8 +407,8 @@ export async function feishuPageEntry(options) {
     const page = pageState();
     const initial = page.editor;
     if (!initial) return { ...inspect(), blocks: [], markdown: '', resources: [] };
-    let root = initial.root;
-    const scroller = findScroller(root);
+    const root = initial.root;
+    let scroller = findScroller(root);
     const warningsLocal = warnings;
     const missingLocal = missing;
     let visibleCount = 0;
@@ -419,6 +422,38 @@ export async function feishuPageEntry(options) {
     let rootLost = false;
     const byId = new Map();
     const ordered = [];
+    let changes = 0;
+    // Private evidence for the controller, never part of public block refs.
+    const evidence = element => {
+      if (!options.verifyEdit) return {};
+      const values = selector => descendants(element, selector).filter(visible);
+      return { proof: {
+        links: values('a[href]').map(a => a.href),
+        images: values('img').map(img => Boolean(img.complete && img.naturalWidth > 0 && /^https:/.test(img.currentSrc || img.src))),
+        rows: values('tr').map(row => [...row.cells].map(cell => cleanPlain(rawText(cell)))),
+        bold: values('strong,b').map(el => cleanPlain(rawText(el))),
+        code: values('code').map(el => cleanPlain(rawText(el))),
+      } };
+    };
+    // Some tables mount their rows before the cells have content. Accept only
+    // additive hydration, never a rewrite of cells we already collected.
+    const hydrateTable = (element, old, signature) => {
+      if (old.type !== 'table' || old.truncated || element.querySelector?.('img') || old.markdown.includes('\uE000')) return false;
+      const fresh = renderTable(element, blockHint(element));
+      const cells = fresh.text.split('\n').map(row => row.split('\t'));
+      if (fresh.type !== 'table' || fresh.text.length <= old.text.length ||
+          !old.text.split('\n').every((row, r) => cells[r] && row.split('\t').every((cell, c) =>
+            c < cells[r].length && (!cell || cell === cells[r][c])))) return false;
+      const total = charsUsed + fresh.text.length + fresh.markdown.length - old.text.length - old.markdown.length;
+      if (total > cfg.maxChars || Math.max(fresh.text.length, fresh.markdown.length) > limits.blockChars) {
+        budgetHit = true;
+        return false;
+      }
+      Object.assign(old, fresh, evidence(element), { domSignature: signature });
+      charsUsed = total;
+      changes++;
+      return true;
+    };
     const domSignature = element => {
       const images = tagOf(element) === 'IMG' ? [element] : [...(element.querySelectorAll?.('img') || [])];
       return `${blockHint(element)}\u0000${cleanPlain(rawText(element))}\u0000${images.map(image =>
@@ -436,7 +471,8 @@ export async function feishuPageEntry(options) {
         visibleCount++;
         if (byId.has(id)) {
           const old = byId.get(id);
-          if (domSignature(element) !== old.block.domSignature) {
+          const signature = domSignature(element);
+          if (signature !== old.block.domSignature && !hydrateTable(element, old.block, signature)) {
             gapSuspected = true;
             addMissing({ kind: 'block', blockIndex: old.index, reason: 'block_changed_during_scroll', sourceType: id });
           }
@@ -464,14 +500,34 @@ export async function feishuPageEntry(options) {
         }
         if (block.type === 'unsupported') unsupportedCount++;
         charsUsed += mass;
-        const stored = { ...block, id, stable: true, index, domSignature: signature };
+        const stored = { ...block, id, stable: true, index, domSignature: signature,
+          record: element.getAttribute?.('data-record-id') || null, ...evidence(element) };
         byId.set(id, { block: stored, index });
         ordered.push(stored);
+        changes++;
       }
       return seenThisPass;
     };
+    // A not-yet-scrollable editor is not proof of a short document. Wait for
+    // a quiet tail and rediscover the scroll parent as the virtualizer mounts.
+    const quietMs = 300;
+    if (cfg.scroll && !scroller) {
+      // Bound the number of polls even if the wall clock stops or goes back.
+      let polls = 0, quietPolls = 0;
+      const maxPolls = Math.ceil(cfg.budgetMs / settleMs);
+      let signature = root.textContent;
+      while (!scroller && quietPolls * settleMs < quietMs && polls < maxPolls && Date.now() < deadline) {
+        await settle();
+        polls++;
+        scroller = findScroller(root);
+        const next = root.textContent;
+        quietPolls = next === signature ? quietPolls + 1 : 0;
+        signature = next;
+      }
+      if (polls >= maxPolls || Date.now() >= deadline) scrollBudgetHit = true;
+    }
     const initialScroll = scroller?.scrollTop ?? 0;
-    let bottomReached = !scroller;
+    let bottomReached = !scroller && !scrollBudgetHit;
     let scrollAttempted = false;
     let scrollSteps = 0;
     if (!(scroller && cfg.scroll)) addPass();
@@ -484,29 +540,26 @@ export async function feishuPageEntry(options) {
           try { scroller.scrollTop = 0; } catch { rootLost = true; }
           await settle();
           let previousPass = addPass();
-          let stableBottomPasses = 0;
+          let quietSince;
           while (!rootLost && !budgetHit && Date.now() < deadline && scrollSteps < cfg.maxSteps) {
             const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
             const atBottom = scroller.scrollTop >= maxScroll - 1;
             if (atBottom) {
-              stableBottomPasses++;
-              if (stableBottomPasses >= 2) { bottomReached = true; break; }
+              quietSince ??= Date.now();
+              if (Date.now() - quietSince >= quietMs && previousPass.length) { bottomReached = true; break; }
               await settle();
               scrollSteps++;
-              const before = ordered.length;
+              const before = changes;
               const pass = addPass();
-              if (!pass.length) { rootLost = rootLost || root?.isConnected === false; }
-              if (ordered.length !== before) {
-                stableBottomPasses = 0;
-                previousPass = pass.length ? pass : previousPass;
-              } else previousPass = pass;
-              if (scroller.scrollHeight - scroller.clientHeight > maxScroll + 1) {
-                stableBottomPasses = 0;
+              if (changes !== before || !pass.length || pass.at(-1) !== previousPass.at(-1) ||
+                  Math.abs(scroller.scrollHeight - scroller.clientHeight - maxScroll) > 1) {
+                quietSince = undefined;
               }
+              previousPass = pass;
               if (Date.now() >= deadline || scrollSteps >= cfg.maxSteps) { scrollBudgetHit = true; break; }
               continue;
             }
-            stableBottomPasses = 0;
+            quietSince = undefined;
             const before = ordered.length;
             const next = Math.min(maxScroll, scroller.scrollTop + Math.max(160, Math.floor(scroller.clientHeight * 0.6)));
             const oldTop = scroller.scrollTop;
@@ -553,6 +606,11 @@ export async function feishuPageEntry(options) {
     if (hiddenCount) addMissing({ kind: 'block', reason: 'hidden_or_collapsed_blocks', count: hiddenCount });
     if (gapSuspected) addWarning('scroll_overlap_unconfirmed');
     if (unsupportedCount) addWarning('unsupported_blocks_preserved_as_text');
+    for (const block of ordered) {
+      if (block.type === 'table' && block.text.split('\n').some(row => !row.trim())) {
+        addMissing({ kind: 'block', blockIndex: block.index, reason: 'table_empty_row_unverified' });
+      }
+    }
 
     // Resolve image placeholders after collecting all blocks once. Resource data
     // is never logged; the host writes validated bytes to its private export dir.
@@ -712,6 +770,7 @@ export async function feishuPageEntry(options) {
       (hiddenCount > 0) || unsupportedCount > 0 || budgetHit || warningsLocal.length > 0;
     const publicBlocks = ordered.map(block => ({
       id: block.id, index: block.index, type: block.type, stable: true,
+      ...(block.record ? { record: block.record } : {}), ...(block.proof ? { proof: block.proof } : {}),
       ...(block.level ? { level: block.level } : {}),
       ...(block.ordered !== undefined ? { ordered: block.ordered } : {}),
       ...(block.sourceType ? { sourceType: block.sourceType } : {}),
@@ -748,7 +807,11 @@ export async function feishuPageEntry(options) {
 }
 
 export function clearFeishu(state) {
-  if (state) delete state.feishu;
+  if (!state) return;
+  clearTimeout(state.feishuEditTimer);
+  delete state.feishuEditTimer;
+  delete state.feishuEdit;
+  delete state.feishu;
 }
 
 function publicBlock(snapshot, block) {
@@ -785,7 +848,7 @@ function queryKey(query) {
 export function feishuFingerprint(page) {
   return JSON.stringify({
     status: page.status,
-    blocks: (page.blocks ?? []).map(block => [block.id, block.type, block.level ?? null, block.ordered ?? null, block.sourceType ?? null, block.text, block.markdown]),
+    blocks: (page.blocks ?? []).map(block => [block.id, block.record, block.type, block.level ?? null, block.ordered ?? null, block.sourceType ?? null, block.text, block.markdown]),
     missing: page.missing ?? [],
     warnings: page.warnings ?? [],
   });
@@ -798,6 +861,7 @@ export function createFeishuSnapshot(state, args, page, now = Date.now()) {
     expires: now + FEISHU_SNAPSHOT_TTL_MS,
     fingerprint: feishuFingerprint(page),
     docKey: args.pageKey,
+    complete: page.status === 'ok' && page.coverage?.bottomReached === true,
     blocks: page.blocks ?? [],
     tokens: new Map(),
     byPointer: new Map(),

@@ -339,6 +339,86 @@ test('virtual scrolling collects in document order, deduplicates ids and restore
   assert.ok(noScroll.missing.some(item => item.reason === 'scroll_not_enabled'));
 });
 
+// Drive the serialized page entry with a local clock, never browser/network state.
+async function timedSnapshot(fixture, tick, options = {}) {
+  let now = 0;
+  const run = new Function('document', 'location', 'Date', 'setTimeout', 'options', 'fetch',
+    `return (${feishuPageEntry})(options)`);
+  return run(fixture.document, fixture.location, { now: () => now }, (resolve, delay) => {
+    now += delay;
+    tick(now);
+    resolve();
+  }, { op: 'snapshot', scroll: true, ...options }, undefined);
+}
+
+test('initial mount waits stay bounded on a frozen clock, even if the editor keeps changing', async () => {
+  const fixture = documentFixture('https://fixture.feishu.cn/docx/Synthetic', []);
+  const line = element(fixture.document, 'p', { 'data-block-id': 'first' }, 'start');
+  fixture.render.append(line);
+  const run = new Function('document', 'location', 'Date', 'setTimeout',
+    `return (${feishuPageEntry})({ op: 'snapshot', budgetMs: 500 })`);
+  let polls = 0;
+  const result = await run(fixture.document, fixture.location, { now: () => 0 }, resolve => {
+    assert.ok(++polls <= 9, 'poll count exceeded the 500 ms budget');
+    line.append(element(fixture.document, 'span', {}, 'more'));
+    resolve();
+  });
+  assert.equal(result.status, 'partial');
+  assert.equal(result.coverage.bottomReached, false);
+  assert.ok(result.missing.some(m => m.reason === 'scroll_budget_exhausted'));
+});
+
+test('a late mounting virtual editor is not complete at the first ten blocks', async () => {
+  const url = 'https://fixture.feishu.cn/docx/Synthetic';
+  const doc = documentFixture(url, []).document;
+  const blocks = Array.from({ length: 61 }, (_, i) => {
+    const attrs = { 'data-block-id': `item-${i}` };
+    if (i >= 10 && i % 5 === 0 && i < 55 || i === 9) {
+      return element(doc, 'table', attrs, element(doc, 'tr', {}, element(doc, 'td', {}, `row ${i}`)));
+    }
+    if ([12, 22, 32].includes(i)) return element(doc, 'img', { ...attrs, alt: `diagram ${i}` });
+    return element(doc, i % 6 === 0 && i < 60 ? 'h2' : 'p', attrs, `text ${i}`);
+  });
+  const mounted = blocks.slice(0, 10);
+  const fixture = documentFixture(url, [], { virtual: { blocks: mounted, viewportRows: 10, rowHeight: 40 } });
+  const result = await timedSnapshot(fixture, now => {
+    if (now >= 240 && mounted.length === 10) mounted.push(...blocks.slice(10));
+  });
+  assert.equal(result.blockCount, 61, JSON.stringify(result.coverage));
+  assert.equal(result.status, 'ok');
+  assert.deepEqual(result.blocks.map(b => b.id), blocks.map(b => b.getAttribute('data-block-id')));
+  assert.equal(result.blocks.filter(b => b.type === 'table').length, 10);
+  assert.equal(result.blocks.filter(b => b.type === 'image').length, 3);
+  assert.equal(result.coverage.bottomReached, true);
+  assert.equal(fixture.document.querySelector('.docx-scroll').scrollTop, 0);
+});
+
+test('the previous bottom can grow and empty table rows can hydrate after initial scroll', async () => {
+  const url = 'https://fixture.feishu.cn/wiki/Synthetic';
+  const doc = documentFixture(url, []).document;
+  const empty = element(doc, 'td', {});
+  const paragraph = i => element(doc, 'p', { 'data-block-id': `p${i}` }, `line ${i}`);
+  const blocks = [paragraph(1), paragraph(2), paragraph(3), paragraph(4),
+    element(doc, 'table', { 'data-block-id': 'table' }, element(doc, 'tr', {}, element(doc, 'td', {}, 'header')), element(doc, 'tr', {}, empty))];
+  const fixture = documentFixture(url, [], { virtual: { blocks, viewportRows: 4, rowHeight: 80, initialScroll: 32 } });
+  const initial = await timedSnapshot(fixture, () => {});
+  assert.equal(initial.status, 'partial');
+  assert.ok(initial.missing.some(m => m.reason === 'table_empty_row_unverified'));
+  const result = await timedSnapshot(fixture, now => {
+    if (now >= 300 && blocks.length === 5) {
+      empty.append(element(doc, 'span', {}, 'late value'));
+      blocks.push(paragraph(6));
+    }
+  });
+  assert.equal(result.status, 'ok');
+  assert.match(result.markdown, /late value[\s\S]+line 6/);
+  assert.equal(fixture.document.querySelector('.docx-scroll').scrollTop, 32);
+  const exhausted = await timedSnapshot(fixture, () => {}, { maxSteps: 2 });
+  assert.equal(exhausted.status, 'partial');
+  assert.equal(exhausted.coverage.bottomReached, false);
+  assert.equal(fixture.document.querySelector('.docx-scroll').scrollTop, 32);
+});
+
 test('login, permission and unknown pages do not pretend to be readable documents', async () => {
   const loginFixture = documentFixture('https://pingcap-cn.feishu.cn/docx/DocToken1234', []);
   loginFixture.document.body.replaceChildren(element(loginFixture.document, 'input', { type: 'password' }));

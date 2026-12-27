@@ -47,14 +47,26 @@ test('registration goes through the plugin lifetime and exposes the skill to the
   for (const skill of registered.values()) assert.equal(typeof skill.source, 'string');
 });
 
-test('Feishu skill explains read-only boundaries and cursor misuse', () => {
+test('Feishu skill preserves read and export safeguards alongside experimental edits', () => {
   assert.equal(feishuDocsSkill.source, 'runtime');
-  assert.match(feishuDocsSkill.description, /只读/);
+  assert.match(feishuDocsSkill.description, /实验性编辑/);
   assert.ok(feishuDocsSkill.description.length <= 500);
-  for (const text of ['chrome_feishu_read', 'chrome_feishu_export', 'nextCursor', 'partial', '没有新增、更新、删除', '不可信']) {
+  for (const text of ['chrome_feishu_read', 'chrome_feishu_export', 'nextCursor', 'FEISHU_CURSOR_EXPIRED', '不支持删除、评论', '不可信']) {
     assert.match(feishuDocsSkill.content, new RegExp(text));
   }
   assert.match(feishuDocsSkill.content, /不要回退到通用填写、页面脚本、原始 CDP/);
+});
+
+test('Feishu edits require exact targets, authorized files and a one-shot preview', () => {
+  assert.ok(CAPABILITIES.some(([, anchor]) => anchor === 'chrome_feishu_edit'));
+  const guide = feishuDocsSkill.content;
+  for (const term of ['chrome_feishu_edit', '/drive/home/', 'parent="personal"', 'title', '同一租户', '不要重建',
+    'append', 'insertAfter', 'replace', 'blockRef', 'expectedText', 'markdown', 'path', 'images', 'image:1',
+    '256 KB', '12 张', '2 MB', '3.5 MB', '`upload`', '`claim`']) {
+    assert.ok(guide.includes(term), `missing edit guidance: ${term}`);
+  }
+  assert.match(guide, /明确同意后.*60 秒内仅传 `op="apply"`、原 `tabId` 和返回的 `previewId`/);
+  assert.match(guide, /保存信号.*回读.*partial.*unknown.*不要重放/);
 });
 
 test('skill carries the string source required when DSH loads it', () => {

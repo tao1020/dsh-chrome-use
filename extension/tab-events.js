@@ -2,6 +2,7 @@ import { clearSnapshot } from './snapshot-cache.js';
 import { clearContent } from './content-pages.js';
 import { clearBaseline } from './ax-delta.js';
 import { clearSecrets } from './private-echo.js';
+import { clearFeishu } from './feishu.js';
 
 // Waiters belong to one debugger attachment, not a reusable numeric tab ID.
 export function waitForTabEvent(state, match, timeout, signal, { duringInput = false } = {}) {
@@ -37,6 +38,7 @@ export function discardAttachment(attached, tabId) {
   const state = attached.get(tabId);
   if (!state) return false;
   state.detached = true;
+  clearFeishu(state);
   clearSecrets(state);
   clearContent(state);
   clearBaseline(state);

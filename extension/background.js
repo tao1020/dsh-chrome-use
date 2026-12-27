@@ -958,7 +958,7 @@ async function handleCommand(client, message) {
   const action = message.action;
   let args;
   try {
-    args = validateArgs(`chrome_${action}`, message.args);
+    args = validateArgs(`chrome_${action}`, message.args, undefined, true);
   } catch (error) {
     sendResult(client, message, failResult(action, message, error));
     return;

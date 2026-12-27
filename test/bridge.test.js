@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { WebSocket } from 'ws';
 import { Bridge } from '../src/bridge.js';
 import { decodePairingCode, encodePairingCode } from '../extension/pairing-code.js';
-import { PARALLEL_TABS, HANDOFF_WAIT, FEISHU_DOCS, WORKBENCH } from '../extension/protocol.js';
+import { PARALLEL_TABS, HANDOFF_WAIT, FEISHU_DOCS, FEISHU_EDIT, WORKBENCH } from '../extension/protocol.js';
 
 const origin = `chrome-extension://${'a'.repeat(32)}`;
 async function fixture(t, options = {}) {
@@ -1013,6 +1013,18 @@ test('Feishu actions are refused before dispatch to an old extension', async t =
       if (supported) await call;
       else await assert.rejects(call, /ACTION_NOT_ALLOWED: upgrade the extension for Feishu document access; no request sent/);
     }
+    await assert.rejects(bridge.call('feishu_edit', { tabId: 7, op: 'append', markdown: 'private' }, 'a'), /upgrade the extension for Feishu edits/);
     assert.deepEqual(sent.map(item => item.action), supported ? ['claim', 'feishu_read', 'feishu_export'] : ['claim']);
   }
+});
+
+test('Feishu editing requires the claimed chat even with edit support', async t => {
+  const bridge = await fixture(t);
+  const { ws } = await socket(bridge, { type: 'pair', code: bridge.pair().code, features: [PARALLEL_TABS, FEISHU_EDIT] });
+  const { sent } = hold(ws, () => false);
+  await bridge.call('claim', { tabId: 7 }, 'a');
+  const args = { tabId: 7, op: 'append', markdown: 'first' };
+  await assert.rejects(bridge.call('feishu_edit', args, 'b'), /TAB_NOT_OWNED/);
+  await bridge.call('feishu_edit', args, 'a');
+  assert.deepEqual(sent.map(item => item.action), ['claim', 'feishu_edit']);
 });
