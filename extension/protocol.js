@@ -1,4 +1,5 @@
 // Shared wire contract; this module has no Node or Chrome side effects.
+import { diagnosticsTools } from './diagnostics-tools.js';
 // Default bridge port. A second harness can move its bridge with
 // DSH_CHROME_USE_PORT and pair the extension with that port.
 export const PORT = 18791;
@@ -19,6 +20,7 @@ export const VISUAL_PREVIEW = 'visual-preview-v1';
 export const PASTE_ONCE = 'paste-once-v1';
 export const VERIFIED_FILL = 'verified-fill-v1';
 export const FEISHU_DOCS = 'feishu-docs-v1';
+export const WORKBENCH = 'workbench-v1';
 // The extension honours a handoff command's own deadline <PRIVYX_PERSON_533EC90E570AC78E> its timeoutSec
 // instead of the generic command deadline; older extensions cut handoff off at DEADLINE_MS.
 export const HANDOFF_WAIT = 'handoff-wait';
@@ -26,7 +28,7 @@ export const HANDOFF_WAIT = 'handoff-wait';
 // capabilities it knows about and names the ones this extension does not offer,
 // so an older build explains itself instead of failing mysteriously.
 export const CAPABILITIES = [
-  CONTENT_PAGES, VISUAL_PREVIEW, PASTE_ONCE, VERIFIED_FILL, FEISHU_DOCS,
+  CONTENT_PAGES, VISUAL_PREVIEW, PASTE_ONCE, VERIFIED_FILL, FEISHU_DOCS, WORKBENCH,
   PARALLEL_TABS, 'snapshot-region', 'ref-healing', 'network-filters', 'network-mock', 'storage-inspection',
   'subframe-access', 'capability-report', 'background-click', 'fill-many', 'click-expectation',
   'snapshot-cursor', 'command-timings', 'clipboard-paste', 'observe-diff', 'action-batch',
@@ -92,7 +94,33 @@ const mockRule = {
   additionalProperties: false,
 };
 const tool = (name, description, properties = {}, required = []) => ({ name: `chrome_${name}`, description, parameters: { type: 'object', properties, required, additionalProperties: false } });
+const workflowStep = { type: 'object', required: ['action', 'selector'], additionalProperties: false, properties: {
+  action: { type: 'string', enum: ['click', 'fill', 'select'] }, selector,
+  name: text(80, false), param: text(40, false), expect: { ...selector, description: 'Unique CSS target that must become visible after this step.' },
+} };
+// Wire-only primitives are not advertised as tools. Host orchestration controls
+// their operation, route and target, and checks every nested permission.
+const tableSelectors = { selector, scroller: selector, next: selector };
+const PRIVATE = [tool('table_page', '', {
+  ...tableSelectors, tabId, op: { type: 'string', enum: ['read','scroll','next'] }, route: text(2048, false), top: { type: 'number', minimum: 0 },
+}, ['tabId','selector','op']), tool('workflow_page', '', {
+  tabId, op: { type: 'string', enum: ['start','cancel','stop','route','check','perform','verify'] },
+  token: text(36, false), route: text(2048, false), step: workflowStep, value: text(),
+}, ['tabId', 'op'])];
 export const TOOLS = [
+  ...diagnosticsTools,
+  tool('table_export', 'Save HTML table or ARIA grid locally as JSON, CSV or XLSX. Give next for a Next button OR scroller for a virtual list. This may click or scroll. keyColumn is a zero-based unique key; supply expectedRows to check completeness.', {
+    tabId, ...tableSelectors, format: { type: 'string', enum: ['json','csv','xlsx'] },
+    keyColumn: { type: 'integer', minimum: 0, maximum: 199 }, expectedRows: { type: 'integer', minimum: 0 },
+    maxPages: { type: 'integer', minimum: 1, maximum: 100 }, maxRows: { type: 'integer', minimum: 1, maximum: 20000 },
+  }, ['tabId', 'selector', 'format']),
+  tool('workflow', 'Record a user demo (start, then stop/cancel with token), save or inspect steps, preview a workflowId on a claimed tab, then run or resume the reviewed receiptId. Never use for sensitive actions. Click needs exact name; fill/select need param from params. No input values saved.', {
+    op: { type: 'string', enum: ['start','stop','cancel','save','inspect','preview','run','resume'] }, tabId,
+    workflowId: text(36, false), receiptId: text(36, false), token: text(36, false), route: text(2048, false),
+    steps: { type: 'array', minItems: 1, maxItems: 50, items: workflowStep },
+    params: { type: 'array', maxItems: 50, items: { type: 'object', required: ['key','value'], additionalProperties: false, properties: { key: text(40, false), value: text() } } },
+  }, ['op']),
+  tool('receipt', 'Read a durable local execution receipt or the 20 most recent ones. Unknown is not permission to repeat a write. No page access.', { receiptId: text(36, false) }),
   tool('setup', 'Return the Chrome Web Store install link and pairing steps for the extension. Call when the user asks to install it. Chrome installs from the store without any download or unpacked-folder step.'),
   tool('status', 'Check the local browser connection. No page data is read.'),
   tool('performance', 'Report recent browser-command timings for this chat without reading Chrome. Pass reset=true just before a task to start a new measurement.', { reset: { type: 'boolean' } }),
@@ -309,7 +337,7 @@ function validateResume({ resume, plan, steps }, allowed) {
 }
 
 export function validateArgs(name, args, allowed) {
-  const spec = TOOLS.find(t => t.name === name);
+  const spec = TOOLS.find(t => t.name === name) ?? PRIVATE.find(t => t.name === name);
   if (!spec) throw new Error('UNKNOWN_TOOL');
   if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('INVALID_ARGUMENTS: expected an object');
   // Callers may hand over a frozen object, so normalize into a fresh copy.

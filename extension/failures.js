@@ -7,6 +7,7 @@
 // Actions that inject input into the page. For these a timeout means Chrome may
 // already have acted, so the code must not say "nothing happened".
 export const INPUT_ACTIONS = new Set([
+  'workflow_page', 'table_page', 'workflow', 'action_diff', 'test_report', 'table_export',
   'click', 'fill', 'fill_many', 'paste', 'key', 'hover', 'select', 'upload', 'drag', 'scroll', 'scroll_to', 'activate', 'close', 'navigate',
 ]);
 

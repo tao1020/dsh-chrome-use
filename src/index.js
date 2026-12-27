@@ -16,6 +16,7 @@ import { createKeepAwake } from './keep-awake.js';
 import { bridgeOptions } from './bridge-options.js';
 import { createRequire } from 'node:module';
 import { exportFeishuMarkdown } from './feishu-export.js';
+import { workbench, workbenchActions } from './workbench.js';
 
 // The issue report quotes the version the user is actually running.
 const pluginVersion = createRequire(import.meta.url)('../package.json').version;
@@ -231,6 +232,10 @@ export async function apply(ctx) {
       execute: wrapExecute(async (raw, exec) => {
         const args = validateArgs(definition.name, raw, allowed);
         exec.signal.throwIfAborted();
+        const action = definition.name.slice(7);
+        if (workbenchActions.has(action)) {
+          return workbench(action, args, { bridge, stateDir, allowed, owner: exec.agent?.id, signal: exec.signal });
+        }
         if (definition.name === 'chrome_keep_awake') {
           if (args.off) {
             const stopped = keepAwake.stop();
