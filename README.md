@@ -2,7 +2,7 @@
 
 让 DeepSeek Harness 读取、操作和调试本机 Google Chrome。
 
-同一个扩展和数据通道也能给 Codex、OpenCode、Workbody 等其他 Harness 使用：本包面向 DeepSeek Harness，其他 Harness 通过独立 JSON 运行器接入同一个 bridge，权限、端口和标签页规则完全一样。
+Codex、OpenCode 等支持 MCP 的客户端也可以通过 `dsh-chrome-use-mcp` 连接同一个 Chrome 扩展。手工联调可以使用独立 JSON 运行器。
 
 ## 安装
 
@@ -191,9 +191,9 @@ DSH_CHROME_USE_PORT=18793 DSH_CHROME_USE_NAME=Codex dsh
 
 ### 6. Codex、OpenCode、Workbody 和其他 Harness
 
-本包是 DSH/Cordis 插件。`package.json` 没有 MCP 入口，也没有命令行入口；把 npm 包装进 Codex 或 OpenCode，不会自动出现 `chrome_*` 工具。
+本包同时提供 DSH/Cordis 插件和独立 MCP 服务。使用 MCP 时，在客户端选择 stdio，将启动命令设为已安装的 `dsh-chrome-use-mcp`。如果同时运行 DSH 插件，请为 MCP 进程设置独立的 `DSH_CHROME_USE_PORT`（例如 `18793`），再用 `chrome_pair` 与扩展配对。
 
-不过扩展本身不挑 Harness：任何能连上 bridge 的客户端，都能操作同一个 Chrome。Codex、OpenCode、Workbody 这类 Harness 用独立 JSON 运行器启动同一个 bridge 即可，配对、端口、标签页租约和留言规则都和 DeepSeek Harness 一样，多个 Harness 还能同时连。具体步骤见 [独立 JSON 运行器](docs/standalone-runner.md)。
+独立 MCP 只开放部分 `chrome_*` 工具。飞书文档仅支持 `chrome_feishu_read`，不提供编辑或导出。需要手工发送 JSON 命令时，请用[独立 JSON 运行器](docs/standalone-runner.md)，它不是 MCP 服务。
 
 ### 7. 跨机器连接（进阶可选项，只允许内网）
 
@@ -243,7 +243,7 @@ ssh -L 18791:127.0.0.1:18791 user@server
 
 Let DeepSeek Harness read, operate and debug the Google Chrome on your machine.
 
-The same extension and data channel also work for Codex, OpenCode, Workbody and other harnesses: this package targets DeepSeek Harness, and other harnesses attach to the same bridge through the standalone JSON runner, with identical permissions, ports and tab rules.
+MCP clients such as Codex and OpenCode can connect to the same Chrome extension through `dsh-chrome-use-mcp`. A separate JSON runner is available for manual testing.
 
 ### 9. 空闲标签页自动关闭（默认开启）
 
@@ -385,9 +385,9 @@ Harnesses can also leave each other messages in the background: `chrome_send_mes
 
 ### 6. Codex, OpenCode, Workbody and other harnesses
 
-This package is a DSH/Cordis plugin. `package.json` has no MCP entry point and no command-line entry point; dropping the npm package into Codex or OpenCode will not make `chrome_*` tools appear.
+This package includes both a DSH/Cordis plugin and a standalone MCP server. Configure your MCP client to launch the installed `dsh-chrome-use-mcp` command over stdio. If the DSH plugin is also running, give the MCP process its own `DSH_CHROME_USE_PORT` (for example, `18793`), then use `chrome_pair` to pair it with the extension.
 
-The extension itself does not care which harness is on the other end: any client that can reach the bridge can drive the same Chrome. Harnesses such as Codex, OpenCode and Workbody start the same bridge with the standalone JSON runner, and get the same pairing, ports, tab leases and messaging rules as DeepSeek Harness; several harnesses can stay connected at once. See [Standalone JSON runner](docs/standalone-runner.md).
+The standalone MCP server exposes a subset of the `chrome_*` tools. For Feishu documents it offers only `chrome_feishu_read`, not editing or export. For manual JSON commands, use the [standalone JSON runner](docs/standalone-runner.md), which is not an MCP server.
 
 ### 7. Connecting across machines (optional, private networks only)
 

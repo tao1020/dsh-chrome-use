@@ -9,32 +9,74 @@
 </head>
 <body>
 
+<main>
 <h1>隐私说明</h1>
 <p class="lead">本页与仓库里的 <a href="https://github.com/tao1020/dsh-chrome-use/blob/main/PRIVACY.md">PRIVACY.md</a> 保持一致，改一处请同时改另一处。</p>
 
 <h2>访问范围</h2>
-<p>dsh-chrome-use 用于让你配置的 DeepSeek Harness 操作本机 Chrome。扩展需要 <code>debugger</code>、<code>tabs</code>、<code>tabGroups</code>、<code>storage</code>、<code>alarms</code>、<code>downloads</code>、<code>webNavigation</code>、<code>contextMenus</code>、<code>offscreen</code> 和 <code>clipboardWrite</code> 权限，分别用于调试网页、选择标签页、把新页面放进同名标签页组、保存配对状态、恢复连接、读取下载记录、诊断调试器附加失败，以及提供标签页右键菜单里的「复制 DSH Chrome Use 引用」。</p>
+
+<p>dsh-chrome-use 用于让你配置的 DeepSeek Harness 或 MCP 客户端操作本机 Chrome。扩展需要 <code>debugger</code>、<code>tabs</code>、<code>tabGroups</code>、<code>storage</code>、<code>alarms</code>、<code>downloads</code>、<code>webNavigation</code>、<code>contextMenus</code>、<code>offscreen</code>、<code>clipboardWrite</code> 和 <code>clipboardRead</code> 权限，分别用于调试网页、选择标签页、把新页面放进同名标签页组、保存配对状态、恢复连接、读取下载记录、诊断调试器附加失败，以及提供标签页右键菜单里的「复制 DSH Chrome Use 引用」。</p>
 
 <p><code>webNavigation</code> 只在调试器附加失败、且 Chrome 提示页面中存在其他扩展的页面时使用：读取当前标签页的 frame 列表（URL、frameId、parentFrameId），用于告诉你哪个扩展的哪个 frame 拦截了调试。其他时候不读取，也不记录浏览历史。</p>
 
-<p><code>contextMenus</code> 只用于在标签页右键菜单里加这一项；<code>offscreen</code> 和 <code>clipboardWrite</code> 只在你在菜单里点击复制时，把这一条引用文本写进系统剪贴板。扩展不会读取剪贴板，也不会在后台自动复制任何内容。</p>
+<p><code>contextMenus</code> 提供复制标签页引用的右键菜单。扩展通过 <code>offscreen</code> 页面访问剪贴板：点击复制时用 <code>clipboardWrite</code> 写入引用；只有调用 <code>chrome_paste</code> 时才用 <code>clipboardRead</code> 读取文本。粘贴回复报告长度和状态，不包含原文。单次读取超过 65,536 个 UTF-16 代码单元时，扩展不会把文本传给后台或输入到页面。浏览器读取接口本身仍可能先分配完整文本。</p>
 
 <p>连接后，Harness 可以读取和操作所有普通 HTTP(S) 标签页，包括已登录的网站。只有 AI 接管的页面才会开启调试和日志采集。Chrome 调试提示条会显示当前调试状态；你可以在扩展弹窗点击“断开全部连接”。</p>
 
+<h3>读取和导出：返回给 Harness 的内容</h3>
+
+<p>为减少网站回显，扩展会在输入前把 <code>chrome_paste</code> 的粘贴文本和密码字段的填写值暂存在该标签页的内存中，不写入扩展存储。保护期为 15 秒，同值刷新期限，每页最多 16 个不同值，合计不超过 131,072 个 UTF-16 代码单元。超限时拒绝新输入，不挤掉已有保护。到期后停止匹配，定时器清理记录（后台调度可能延迟），解除接管时立即清理。登记新值会使旧快照分页、增量基线和正文续读失效。</p>
+
+<p>这只遮盖保护期内常见文字结果中的完整匹配，例如页面标签、正文、控制台和响应正文。短值也可能遮住无关文字。它不能防止网站本身读取、显示或发送输入，也不能保证遮住截图、原始调试结果、转码或截断后的片段，以及保护期结束后的页面读取。不要用后续读取来确认敏感值，必要时请在浏览器里自行检查。</p>
+
+<p>保护期内，普通 Markdown 读取会用提示替代超过 5,000 个 UTF-16 代码单元的代码块，避免在代码块截断处露出部分输入。需要完整代码块时，可用 <code>chrome_content</code> 并指定 <code>contentId="new"</code> 分段读取。完整读取仍会遮盖匹配的内容。</p>
+
+<p>只有显式调用 <code>chrome_feishu_read</code> 或 <code>chrome_feishu_export</code> 时才抽取飞书文档。扩展读取当前飞书页面渲染出的文档块、标题、列表、代码、表格、链接和图片，把结构化的正文、图片占位和游标送到本机 Harness；它们可能像其他页面文字一样进入会话并发送给你配置的模型服务。返回的文档地址去掉查询串和片段。快照、游标和已解析的块保存在扩展内存中，60 秒未使用、导航、释放、页面内容变化（下次读取时核验）或登记/过期敏感输入保护后清除。飞书专用工具不调用 <code>lark-cli</code>、不读取或保存登录凭据。</p>
+
+<p>导出 Markdown 时，图片数据随同一次工具结果经过本机 bridge 回到 Harness 内存，再由宿主校验大小、索引、路径和文件头后写入本地目录。只处理页面实际引用的 PNG、JPEG、GIF 或 WebP：接受当前文档来源及飞书 CDN 域名的 HTTPS 图片、同源 blob URL 和受限的 data URL；跨源下载不携带 Cookie。单张图片最多 2,000,000 字节，每次导出合计最多 3,500,000 字节。下载超限时停止读取该图片，保留占位和缺失原因，不写入失败图片的原始字节。扩展记忆的敏感输入文本会遮盖飞书正文、标题和图片 alt 中的匹配片段，但保护范围和时效与上文相同，不能保证遮盖图片内容本身。</p>
+
+<h3>飞书编辑（实验性）</h3>
+
+<p>与上面抽取正文并传给 Harness 的只读工具不同，<code>chrome_feishu_edit</code> 在浏览器内读取全文，核对目标和保存结果。它只返回预览片段、计数和操作结果，不返回全文。</p>
+
+<p>编辑仅限你授权的飞书中国站页面。预览时，宿主通过已配置的连接把 Markdown 和图片传给扩展。如果你设置了内网地址，这些内容也会经过明文 WebSocket。宿主只读取你明确授权的 Markdown 文件和 PNG/JPEG 图片，不会自动读取正文引用的路径。扩展只在内存中暂存预览，不写入扩展存储。预览仅限当前标签页使用一次，60 秒后、离开页面或扩展重启时失效。</p>
+
+<p>你确认并应用后，扩展通过编辑器的粘贴事件写入内容，不读写系统剪贴板，也不增加浏览器权限。飞书页面可将内容和图片同步到飞书服务。新建时扩展还会核对个人库新增条目和同租户的新标签页。输入内容不记入插件动作历史，但会话中的内容和回读结果仍可能由 Harness 保存或发送给模型。</p>
+
 <h2>数据流向</h2>
-<p>扩展默认只连接本机 <code>127.0.0.1</code> 的实际监听端口。未显式指定时，插件会从 18791、18793..18799 中自动选择并记住上次成功的端口；设置 <code>DSH_CHROME_USE_PORT</code> 时严格使用该端口。用户也可以打开弹窗的「进阶：服务器地址」，改连同一内网内的另一台机器；此时只接受环回和内网地址（域名和公网 IP 会被拒绝），页面内容会以明文 WebSocket 发往该地址。连接使用一次性配对码和后续配对令牌验证。插件不把页面内容发送给作者的服务器，也不内置统计或广告服务。</p>
+
+<p>扩展默认只连接本机 <code>127.0.0.1</code>。插件使用上次记住的端口，没有记录时使用 18791；设置 <code>DSH_CHROME_USE_PORT</code> 时只使用指定端口。端口被占用时不会自动换到别的端口。用户也可以打开弹窗的「进阶：服务器地址」，改连同一内网内的另一台机器；此时只接受环回和内网地址（域名和公网 IP 会被拒绝），页面内容会以明文 WebSocket 发往该地址。连接使用一次性配对码和后续配对令牌验证。插件不把页面内容发送给作者的服务器，也不内置统计或广告服务。</p>
 
 <p>工具返回的页面文字、标题、URL、截图路径和调试信息会进入 Harness 会话。Harness 可能将这些内容发送给你选择的模型提供方。截图由其他图像工具读取后，也可能发送给模型提供方。模型服务和 Harness 自身的数据处理方式由它们各自的设置与政策决定。</p>
 
 <h2>本地保存</h2>
-<p>配对信息保存在 Chrome 扩展存储，以及 Harness 所在机器的 <code>~/.dsh/dsh-chrome-use/pairing.json</code>。使用自定义端口或自动选择到非 18791 端口时，配对信息在 <code>~/.dsh/dsh-chrome-use/port-&lt;端口&gt;/pairing.json</code>；上次成功端口记录在 <code>~/.dsh/dsh-chrome-use/port.json</code>。截图保存在 <code>~/.dsh/dsh-chrome-use/screenshots/</code>，导出文件在 <code>~/.dsh/dsh-chrome-use/exports/</code>；这两个目录不随端口变化，需要你自行删除。Harness 可能保存会话历史。</p>
 
-<p>网页快照不直接返回控件的 <code>value</code> 字段，但页面中的可见文字仍会返回。截图可能包含可见的私人内容，<code>chrome_evaluate</code> 也可以读取页面数据。网络日志记录方法、URL、状态、类型和耗时，并保留请求头与响应头；名字里带 <code>token</code>、<code>secret</code>、<code>passw</code>、<code>api-key</code>、<code>credential</code>、<code>session</code>、<code>cookie</code>、<code>jwt</code>、<code>bearer</code>、<code>signature</code>、<code>authorization</code> 的头部，值在记录时就被换成 <code>[redacted]</code>（按名字子串匹配，站点自造的 <code>X-Access-Token</code>、<code>X-CSRFToken</code> 这类也覆盖），<code>referer</code> 只留来源和路径。请求体不采集。<code>chrome_network</code> 只在明确按 <code>requestId</code> 请求时返回一条响应体，头部也只在 <code>headers=true</code> 时返回；这些都不同步保存到磁盘，标签页释放后不再保留。URL 会去除查询参数和片段。<code>chrome_storage</code> 读 Cookie 和 localStorage/sessionStorage 时，值默认返回 <code>[redacted]</code>，只保留键名和 Cookie 的 domain/path/httpOnly/secure/有效期等元数据；只有显式传 <code>includeValues=true</code> 才返回明文。控制台文字仍可能包含网站输出的敏感信息。<code>chrome_cdp</code> 是原始协议通道，不受上面这些摘要限制：它可以读取请求体、修改页面状态，也会拒绝会破坏会话或你已保存数据的做法（关闭标签页、暂停执行、禁用域、清站点数据、写 Cookie、在标签页释放后继续注入脚本）。它跑到的每个方法都是你自己发起的调试步骤。截图默认只保存到本机；传 <code>inline=true</code> 时图片会进入 Harness 会话，并可能发送给模型提供方。</p>
+<p>调用工作流、回执、表格或诊断工具时，配对主机会在插件状态目录的 <code>workbench/</code> 下按会话保存文件。这些文件不会自动清理。只在获准的页面使用，分享前检查截图、页面路径、控件文字、表格和日志，不能依赖自动脱敏来清除所有个人信息。MCP 客户端和模型服务也可能记录调用参数和返回结果。</p>
+
+<p>录制只监听指定页面中用户主动开始后发生的点击和控件变更，最多 5 分钟、50 步。保存工作流会记录页面来源与路径、选择器、按钮名称、参数名和预期条件，不保存输入框或选项的值。执行回执记录操作类型、标签页编号、时间和状态，不记录输入参数。页面仍可看到你输入的内容。避免在登录、支付和涉及隐私的页面录制或回放。</p>
+
+<p>表格导出保存单元格文字。前端诊断可能保存操作前后的截图、差异图、页面结构摘要、请求状态和控制台摘要，即使测试失败也可能留下证据。截图中的可见内容不会自动打码；忽略区域只影响差异计算。不要用这些功能测试真实密码或密钥。</p>
+
+<p>配对信息保存在 Chrome 扩展存储，以及 Harness 所在机器的 <code>~/.dsh/dsh-chrome-use/pairing.json</code>。使用非 18791 端口时，配对信息在 <code>~/.dsh/dsh-chrome-use/port-&lt;端口&gt;/pairing.json</code>；记住的端口记录在 <code>~/.dsh/dsh-chrome-use/port.json</code>。截图保存在 <code>~/.dsh/dsh-chrome-use/screenshots/</code>，导出文件在 <code>~/.dsh/dsh-chrome-use/exports/</code>；这两个目录不随端口变化，需要你自行删除。飞书 Markdown 导出保存在 <code>~/.dsh/dsh-chrome-use/exports/feishu/export-*/</code>，含 <code>document.md</code>、可用的 <code>images/</code> 和 <code>manifest.json</code>，每个导出目录权限为仅当前用户可读，不会自动上传或删除。Harness 可能保存会话历史。</p>
+
+<p>网页快照不直接返回控件的 <code>value</code> 字段，但页面中的可见文字仍会返回。截图可能包含可见的私人内容，<code>chrome_evaluate</code> 也可以读取页面数据。控制台文字仍可能包含网站输出的敏感信息。</p>
+
+<p>网络日志在内存中保留最近 200 条请求的方法、URL、状态、类型、耗时、请求头和响应头。释放标签页后不再保留。日志不采集请求体，URL 去掉查询参数和片段，<code>referer</code> 只留来源和路径。头部名称包含 <code>token</code>、<code>secret</code>、<code>passw</code>、<code>api-key</code>、<code>credential</code>、<code>session</code>、<code>cookie</code>、<code>jwt</code>、<code>bearer</code>、<code>signature</code> 或 <code>authorization</code> 时，扩展在记录时就把值替换成 <code>[redacted]</code>，包括 <code>X-Access-Token</code> 和 <code>X-CSRFToken</code>。</p>
+
+<p><code>chrome_network</code> 指定 <code>requestId</code> 时按需向 Chrome 读取单条响应，最多返回 200,000 个 UTF-16 代码单元。加上 <code>headers=true</code> 则只返回头部和元数据，不读取正文。<code>chrome_wait_response</code> 和 <code>chrome_click</code> 的 <code>expect.response</code> 只有在 <code>includeBody=true</code> 时才读取文本正文，最多返回 20,000 个 UTF-16 代码单元。对识别为二进制的响应，等待操作不读取正文；按 <code>requestId</code> 读取时会取回正文来计算字节数，但只返回元数据。</p>
+
+<p><code>chrome_storage</code> 默认只读取 <code>localStorage</code> 和 <code>sessionStorage</code> 的键名，不取值。Chrome 的 Cookie 接口会把值和元数据一起交给扩展，扩展默认只返回名称、域名、路径、有效期等信息。三种存储的值都默认显示为 <code>[redacted]</code>，只有显式传入 <code>includeValues=true</code> 才返回明文。</p>
+
+<p><code>chrome_cdp</code> 是原始协议通道，不受上面这些摘要限制：它可以读取请求体、修改页面状态，也会拒绝会破坏会话或你已保存数据的做法（关闭标签页、暂停执行、禁用域、清站点数据、写 Cookie、在标签页释放后继续注入脚本）。它跑到的每个方法都是你自己发起的调试步骤。</p>
+
+<p>截图默认只保存到本机。传 <code>inline=true</code> 且成功添加附件时，图片会进入 Harness 会话，并可能发送给模型提供方。当前模型明确不支持图片，或 Harness 无法添加附件时，工具会返回本地路径和 <code>inline: false</code>，不会自动重截或重传。</p>
 
 <h2>停止使用</h2>
+
 <p>在扩展弹窗点击“断开全部连接”会停止当前调试并关闭自动重连，保留配对信息以便以后重连。单独点某个端口的“忘记”会删除该端口的配对信息。卸载 Chrome 扩展会移除扩展自身的存储；卸载 Harness 插件后，可自行删除上述本地目录。Harness 会话历史需要在 Harness 中另行管理。</p>
 
-<p>使用 <code>chrome_report</code> 生成反馈时，只包含工具名、错误信息和版本号，不包含页面内容、截图或登录信息；是否提交由你决定。项目问题可在 <a href="https://github.com/tao1020/dsh-chrome-use/issues">GitHub Issues</a> 提交，正文里请 @tao1020，否则维护项目的 super agent 收不到通知。不要在公开 issue 中上传密钥、配对码、私人页面截图或未清理的会话日志。</p>
+<p>使用 <code>chrome_report</code> 生成反馈时，只包含工具名、错误信息和版本号，不包含页面内容、截图或登录信息；是否提交由你决定。项目问题可在 <a href="https://github.com/tao1020/dsh-chrome-use/issues">https://github.com/tao1020/dsh-chrome-use/issues</a> 提交，正文里请 @tao1020，否则维护项目的 super agent 收不到通知。不要在公开 issue 中上传密钥、配对码、私人页面截图或未清理的会话日志。</p>
+</main>
 
 <footer><a href="./">返回首页</a> · Apache-2.0 · 由 tao1020 维护</footer>
 

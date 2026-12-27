@@ -32,7 +32,7 @@ dsh-chrome-use 用于让你配置的 DeepSeek Harness 或 MCP 客户端操作本
 
 ## 数据流向
 
-扩展默认只连接本机 `127.0.0.1` 的实际监听端口。未显式指定时，插件会从 18791、18793..18799 中自动选择并记住上次成功的端口；设置 `DSH_CHROME_USE_PORT` 时严格使用该端口。用户也可以打开弹窗的「进阶：服务器地址」，改连同一内网内的另一台机器；此时只接受环回和内网地址（域名和公网 IP 会被拒绝），页面内容会以明文 WebSocket 发往该地址。连接使用一次性配对码和后续配对令牌验证。插件不把页面内容发送给作者的服务器，也不内置统计或广告服务。
+扩展默认只连接本机 `127.0.0.1`。插件使用上次记住的端口，没有记录时使用 18791；设置 `DSH_CHROME_USE_PORT` 时只使用指定端口。端口被占用时不会自动换到别的端口。用户也可以打开弹窗的「进阶：服务器地址」，改连同一内网内的另一台机器；此时只接受环回和内网地址（域名和公网 IP 会被拒绝），页面内容会以明文 WebSocket 发往该地址。连接使用一次性配对码和后续配对令牌验证。插件不把页面内容发送给作者的服务器，也不内置统计或广告服务。
 
 工具返回的页面文字、标题、URL、截图路径和调试信息会进入 Harness 会话。Harness 可能将这些内容发送给你选择的模型提供方。截图由其他图像工具读取后，也可能发送给模型提供方。模型服务和 Harness 自身的数据处理方式由它们各自的设置与政策决定。
 
@@ -44,7 +44,7 @@ dsh-chrome-use 用于让你配置的 DeepSeek Harness 或 MCP 客户端操作本
 
 表格导出保存单元格文字。前端诊断可能保存操作前后的截图、差异图、页面结构摘要、请求状态和控制台摘要，即使测试失败也可能留下证据。截图中的可见内容不会自动打码；忽略区域只影响差异计算。不要用这些功能测试真实密码或密钥。
 
-配对信息保存在 Chrome 扩展存储，以及 Harness 所在机器的 `~/.dsh/dsh-chrome-use/pairing.json`。使用自定义端口或自动选择到非 18791 端口时，配对信息在 `~/.dsh/dsh-chrome-use/port-<端口>/pairing.json`；上次成功端口记录在 `~/.dsh/dsh-chrome-use/port.json`。截图保存在 `~/.dsh/dsh-chrome-use/screenshots/`，导出文件在 `~/.dsh/dsh-chrome-use/exports/`；这两个目录不随端口变化，需要你自行删除。飞书 Markdown 导出保存在 `~/.dsh/dsh-chrome-use/exports/feishu/export-*/`，含 `document.md`、可用的 `images/` 和 `manifest.json`，每个导出目录权限为仅当前用户可读，不会自动上传或删除。Harness 可能保存会话历史。
+配对信息保存在 Chrome 扩展存储，以及 Harness 所在机器的 `~/.dsh/dsh-chrome-use/pairing.json`。使用非 18791 端口时，配对信息在 `~/.dsh/dsh-chrome-use/port-<端口>/pairing.json`；记住的端口记录在 `~/.dsh/dsh-chrome-use/port.json`。截图保存在 `~/.dsh/dsh-chrome-use/screenshots/`，导出文件在 `~/.dsh/dsh-chrome-use/exports/`；这两个目录不随端口变化，需要你自行删除。飞书 Markdown 导出保存在 `~/.dsh/dsh-chrome-use/exports/feishu/export-*/`，含 `document.md`、可用的 `images/` 和 `manifest.json`，每个导出目录权限为仅当前用户可读，不会自动上传或删除。Harness 可能保存会话历史。
 
 网页快照不直接返回控件的 `value` 字段，但页面中的可见文字仍会返回。截图可能包含可见的私人内容，`chrome_evaluate` 也可以读取页面数据。控制台文字仍可能包含网站输出的敏感信息。
 
