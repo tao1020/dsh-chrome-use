@@ -602,3 +602,12 @@ test('checkpoint id is required to be private-session absolute and rejects a sym
   await assert.rejects(result, /DIAGNOSTICS_UNSAFE_PATH/);
   assert.deepEqual(await readdir(outside), []);
 });
+
+test('action diff and test report accept coordinates without an AX ref', async t => {
+  const dir = await makeSession(t);
+  for (const [name, action] of [['action_diff', { action: 'click', x: 0, y: 5 }], ['test_report', { action: { type: 'click', x: 0, y: 5 } }]]) {
+    const bridge = makeBridge({ page: makePage() });
+    await diagnostics(name, { tabId: 7, ...action, settleMs: 0 }, { call: bridge.call, dir, signal: SIGNAL });
+    assert.deepEqual(bridge.calls.filter(c => c.action === 'click').map(c => c.args), [{ tabId: 7, x: 0, y: 5, count: 1 }]);
+  }
+});

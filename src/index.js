@@ -16,6 +16,7 @@ import { createKeepAwake } from './keep-awake.js';
 import { bridgeOptions } from './bridge-options.js';
 import { createRequire } from 'node:module';
 import { exportFeishuMarkdown } from './feishu-export.js';
+import { createBitable } from './bitable.js';
 import { runFeishuEdit } from './feishu-input.js';
 import { workbench, workbenchActions } from './workbench.js';
 
@@ -213,6 +214,7 @@ export async function apply(ctx) {
   // successful auto port and falls back through loopback candidates.
   const bridge = new Bridge(bridgeOptions(process.env, stateDir));
   const keepAwake = createKeepAwake();
+  const bitable = createBitable(bridge);
   const allowed = parseAllowedActions(process.env.DSH_CHROME_USE_ALLOWED_ACTIONS);
   // Register startup itself with Cordis so shutdown also waits for a pending start.
   await ctx.effect(async () => {
@@ -248,6 +250,7 @@ export async function apply(ctx) {
         if (definition.name === 'chrome_setup') return extensionSetup();
         if (definition.name === 'chrome_status') return { ...bridge.status(), allowedActions: allowed ? [...allowed].sort() : null };
         if (definition.name === 'chrome_pair') return bridge.pair();
+        if (definition.name === 'chrome_feishu_bitable') return bitable(args, exec);
         if (definition.name === 'chrome_feishu_edit') return runFeishuEdit(bridge, args, exec, allowed, validateUploadPaths);
         if (definition.name === 'chrome_upload') {
           if (args.path && args.paths) throw new Error('UPLOAD_TARGET: give path or paths, not both');
