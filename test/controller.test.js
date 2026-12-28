@@ -4103,3 +4103,23 @@ test('diffEntries falls back to role and name when a snapshot renumbers refs', (
   assert.equal(diff.updated, 0);
   assert.deepEqual(diff.lines, ['+ button "Cancel"', '- textbox "Query"']);
 });
+
+test('viewport clicks are exclusive, bounded and trusted without an AX ref', async () => {
+  const { controller, calls } = fixture({ 'Page.getLayoutMetrics': () => ({ cssVisualViewport: { clientWidth: 50, clientHeight: 30 } }) });
+  await controller.execute('claim', { tabId: 7 });
+  for (const args of [{}, { x: 1 }, { y: 1 }, { x: 0, y: 0, ref: 'r1' }, { x: -1, y: 0 }, { x: 50, y: 1 }, { x: 0, y: 30 }]) {
+    await assert.rejects(controller.execute('click', { tabId: 7, ...args }), /ARGUMENT/);
+  }
+  await controller.execute('click', { tabId: 7, x: 0, y: 5.5, waitForNewTab: false });
+  const events = calls.filter(([method]) => method === 'Input.dispatchMouseEvent').map(([, p]) => [p.type, p.x, p.y]);
+  assert.deepEqual(events, ['mouseMoved', 'mousePressed', 'mouseReleased'].map(t => [t, 0, 5.5]));
+  assert.ok(!calls.some(([method]) => method === 'DOM.resolveNode'));
+});
+
+test('Base target sends only the claimed Feishu route without unrelated query parameters', async () => {
+  const { controller, api } = fixture();
+  await controller.execute('claim', { tabId: 7 });
+  await assert.rejects(controller.execute('bitable_target', { tabId: 7 }), /BITABLE_TARGET/);
+  api.tabs.get = async () => ({ id: 7, url: 'https://team.feishu.cn/wiki/abc?foo=1&table=tbl1&view=vew1#private' });
+  assert.deepEqual(await controller.execute('bitable_target', { tabId: 7 }), { url: 'https://team.feishu.cn/wiki/abc?table=tbl1&view=vew1' });
+});

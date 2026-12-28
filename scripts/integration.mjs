@@ -792,6 +792,20 @@ async function integration() {
   const before = await pageEval(`document.querySelector('#editors-result').textContent`);
   check(before === '结果：尚未提交', `the result element already changed before the click (${JSON.stringify(before)}), so the wait below would not prove anything`);
 
+  // Canvas cells have no AX node. Verify dispatch, not just the CDP acknowledgment.
+  await pageEval(`(() => {
+    const canvas = document.createElement('canvas');
+    canvas.id = 'xy-fixture';
+    canvas.style.cssText = 'position:fixed;left:0;top:0;width:80px;height:50px;z-index:2147483647';
+    canvas.dataset.hits = '';
+    canvas.onclick = e => { canvas.dataset.hits += [e.isTrusted, e.clientX, e.clientY].join(':'); };
+    document.body.append(canvas);
+    return true;
+  })()`);
+  await action('click', { tabId, x: 17, y: 23, waitForNewTab: false });
+  check(await pageEval(`document.querySelector('#xy-fixture').dataset.hits`) === 'true:17:23', 'missing, misplaced or repeated coordinate click');
+  await pageEval(`document.querySelector('#xy-fixture').remove()`);
+
   // The framed snapshot above replaced every ref from the first one, so ask for
   // a fresh list before clicking instead of reusing a stale ref.
   const finalSnapshot = await action('snapshot', { tabId, maxElements: 400 });

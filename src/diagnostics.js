@@ -230,8 +230,11 @@ function validateActionShape(input, typeKey, prefix = '') {
     }
   };
   if (type === 'click') {
-    if (input.ref === undefined) throw new Error(`MISSING_ARGUMENT: ${key('ref')}`);
-    forbidden(['selector', 'x', 'y', 'text', 'value']);
+    if (input.ref === undefined && input.x === undefined && input.y === undefined) throw new Error('MISSING_ARGUMENT: ref or x and y');
+    if (input.ref === undefined ? input.x === undefined || input.y === undefined : input.x !== undefined || input.y !== undefined) {
+      throw new Error('INVALID_ARGUMENT: click requires ref or both x and y');
+    }
+    forbidden(['selector', 'text', 'value']);
   } else if (type === 'fill') {
     if (input.ref === undefined) throw new Error(`MISSING_ARGUMENT: ${key('ref')}`);
     if (!('text' in input)) throw new Error(`MISSING_ARGUMENT: ${key('text')}`);
@@ -939,11 +942,10 @@ function buildActionPlan(source, typeKey, tabId) {
   let secretText = null;
   let ref = null;
   if (type === 'click') {
-    bridgeArgs.ref = source.ref;
-    bridgeArgs.count = 1;
-    target.ref = source.ref;
-    target.count = 1;
-    ref = source.ref;
+    const location = source.ref === undefined ? { x: source.x, y: source.y } : { ref: source.ref };
+    Object.assign(bridgeArgs, location, { count: 1 });
+    Object.assign(target, location, { count: 1 });
+    ref = source.ref ?? null;
     if (source.mode !== undefined) { bridgeArgs.mode = source.mode; target.mode = source.mode; }
     if (source.button !== undefined) { bridgeArgs.button = source.button; target.button = source.button; }
   } else if (type === 'fill') {

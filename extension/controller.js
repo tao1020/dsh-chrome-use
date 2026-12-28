@@ -332,7 +332,7 @@ export async function bounded(promise, signal, label, milliseconds = 7000) {
 // Feishu reads/exports are in this set because they may scroll a virtualized
 // document and request its images. The guard confirms protected origins and
 // enforces the emergency pause before any of those side effects.
-const MUTATING_ACTIONS = new Set(['click', 'fill', 'fill_many', 'select', 'key', 'paste', 'upload', 'drag', 'batch', 'feishu_read', 'feishu_export', 'feishu_edit', 'workflow_page', 'table_page']);
+const MUTATING_ACTIONS = new Set(['click', 'fill', 'fill_many', 'select', 'key', 'paste', 'upload', 'drag', 'batch', 'feishu_read', 'feishu_export', 'feishu_edit', 'bitable_target', 'workflow_page', 'table_page']);
 const PROTECTION_MS = 15 * 60 * 1000;
 const OBSERVED_ACTIONS = new Set(['click', 'fill', 'fill_many', 'select', 'key', 'upload', 'drag', 'scroll', 'scroll_to', 'evaluate']);
 
@@ -2606,12 +2606,14 @@ export class BrowserController {
       return pasteOnce(this, tabId, args.ref, signal);
     }
     if (action === 'click' || action === 'fill') {
-      if (this.isFrameRef(tabId, args.ref)) return this.frameAct(tabId, action, args, signal, options);
+      const point = action === 'click' && args.x !== undefined;
+      const urlRevision = attachment.urlRevision;
+      if (!point && this.isFrameRef(tabId, args.ref)) return this.frameAct(tabId, action, args, signal, options);
       // In foreground mode the documented path is a real mouse click: running
       // the in-page click too would make the model's only observe signal a
       // second, invisible click. In background mode it is the whole point.
       if (action === 'click' && !options.inputLocked) {
-        if (!this.foregroundMode && args.mode !== 'trusted' && !args.chooser && (args.button ?? 'left') === 'left' && (args.count ?? 1) === 1) {
+        if (!point && !this.foregroundMode && args.mode !== 'trusted' && !args.chooser && (args.button ?? 'left') === 'left' && (args.count ?? 1) === 1) {
           const result = await this.tryDomClick(tabId, args.ref, signal, options.beforeClick, args.waitForNewTab);
           if (result) return result;
         }
@@ -2620,11 +2622,18 @@ export class BrowserController {
       }
       // Hidden tabs can acknowledge mouse events without delivering them to the page.
       await this.reveal(tabId, signal);
-      const objectId = await this.element(tabId, args.ref, signal);
+      const objectId = point ? null : await this.element(tabId, args.ref, signal);
       try {
-        const location = await cdp('Runtime.callFunctionOn', { objectId, returnByValue: true, functionDeclaration: POINT_FN });
-        if (location.exceptionDetails) throw new Error(clip(location.exceptionDetails.exception?.description ?? 'ELEMENT_ERROR'));
-        const position = location.result.value;
+        let position;
+        if (point) {
+          const { cssVisualViewport: viewport } = await cdp('Page.getLayoutMetrics');
+          if (!(args.x < viewport?.clientWidth && args.y < viewport?.clientHeight)) throw new Error('INVALID_ARGUMENT: click outside viewport');
+          position = { x: args.x, y: args.y };
+        } else {
+          const location = await cdp('Runtime.callFunctionOn', { objectId, returnByValue: true, functionDeclaration: POINT_FN });
+          if (location.exceptionDetails) throw new Error(clip(location.exceptionDetails.exception?.description ?? 'ELEMENT_ERROR'));
+          position = location.result.value;
+        }
         if (action === 'fill') {
           const textField = ['INPUT', 'TEXTAREA'].includes(position.tag) && !position.readOnly && !['file', 'checkbox', 'radio', 'submit', 'button', 'hidden'].includes(position.type);
           if (!textField && !position.editable) throw new Error('NOT_TEXT_INPUT');
@@ -2647,6 +2656,13 @@ export class BrowserController {
         const buttons = button === 'left' ? 1 : button === 'right' ? 2 : 4;
         const state = this.attached.get(tabId);
         if (args.chooser) await this.armChooser(tabId, signal);
+        if (point) {
+          await this.guard(tabId, 'click', signal);
+          if (this.attached.get(tabId) !== attachment || attachment.revision !== revisionAtLookup ||
+              attachment.urlRevision !== urlRevision || attachment.dialog || attachment.handoff || this.paused) {
+            throw new Error('PAGE_CHANGED: inspect the viewport again');
+          }
+        }
         if (action === 'click') await options.beforeClick?.();
         const watched = await this.watchOpenedTab(tabId, () => this.dispatchWithDialog(state, () => Promise.all([
           cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: position.x, y: position.y, buttons: 0 }),
@@ -2662,8 +2678,8 @@ export class BrowserController {
         }
         return { tabId, action, button, count, completed: true, ...opened };
       } finally {
-        // Release remotely allocated handles even after a failed action. Detach also releases them on disconnect.
-        await this.command(tabId, 'Runtime.releaseObject', { objectId }, AbortSignal.timeout(1000)).catch(() => {});
+        // Coordinates do not allocate an element handle.
+        if (objectId) await this.command(tabId, 'Runtime.releaseObject', { objectId }, AbortSignal.timeout(1000)).catch(() => {});
       }
     }
     if (action === 'key') {
@@ -2971,6 +2987,13 @@ export class BrowserController {
       const result = await isolatedPage(dispatch, workflowPage, args.op === 'start' ? { ...args, expiresAt } : args, origin);
       if (demo && this.demos.get(tabId) === demo && ['canceled', 'recorded', 'expired'].includes(result.status)) this.demos.delete(tabId);
       return result;
+    }
+    if (action === 'bitable_target') {
+      const url = new URL(tabInfo.url);
+      if (url.protocol !== 'https:' || !url.hostname.endsWith('.feishu.cn') || url.port || url.username || url.password ||
+          !/^\/(base|wiki)\/[A-Za-z0-9]+\/?$/.test(url.pathname)) throw new Error('BITABLE_TARGET: open a Feishu Base or wiki table');
+      for (const key of [...url.searchParams.keys()]) if (!['table', 'view'].includes(key)) url.searchParams.delete(key);
+      return { url: url.origin + url.pathname + url.search };
     }
     if (action === 'feishu_read') return this.readFeishu(tabId, args, cdp, signal, tabInfo, attachment);
     if (action === 'feishu_export') return this.exportFeishu(tabId, args, cdp, signal, tabInfo, attachment);
