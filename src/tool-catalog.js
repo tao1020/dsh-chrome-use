@@ -35,7 +35,13 @@ export function registerCatalog(tools, definitions, mode, permitted) {
     parameters: { type: 'object', additionalProperties: false, required: ['tools'], properties: {
       tools: { type: 'array', items: { type: 'string', enum: names } },
     } },
-    output: { schema: { type: 'object', additionalProperties: true }, render: (_, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+    output: {
+      schema: { type: 'object', additionalProperties: false, required: ['requested', 'note'], properties: {
+        requested: { type: 'array', items: { type: 'string' } },
+        note: { type: 'string' },
+      } },
+      render: (_, value) => [{ type: 'text', text: JSON.stringify(value) }],
+    },
     async execute(args, { agent, signal }) {
       signal.throwIfAborted();
       if (!agent || typeof agent !== 'object') throw new Error('AGENT_REQUIRED: use static tools outside an Agent');
