@@ -3027,8 +3027,38 @@ export class BrowserController {
         const items = [];
         for (const container of containers) {
           const item = {};
+          // Share only root discovery within this row, never elements or values.
+          // Keep the underlying walk open when a selector returns an early hit.
+          let known, walk;
+          function* rowRoots() {
+            if (known) {
+              for (const shadow of known) {
+                if (shadow.isConnected === false) {
+                  walk = null;
+                  break;
+                }
+                yield shadow;
+              }
+            }
+            if (!walk) {
+              known = [];
+              walk = openShadowRoots(container);
+            }
+            for (let step = walk.next(); !step.done; step = walk.next()) {
+              // querySelectorAll returns a static list. A previous field getter
+              // may have replaced a host we had not reached when pausing.
+              if (step.value.isConnected === false) {
+                known = walk = null;
+                yield* openShadowRoots(container);
+                return;
+              }
+              known.push(step.value);
+              yield step.value;
+            }
+          }
+          const roots = specs.length > 1 ? rowRoots : openShadowRoots;
           for (const spec of specs) {
-            const el = queryDeep(container, spec.selector);
+            const el = queryDeep(container, spec.selector, true, false, roots);
             if (!el) { item[spec.name] = null; continue; }
             item[spec.name] = spec.attr ? el.getAttribute(spec.attr) : clean(el.innerText ?? el.textContent);
           }

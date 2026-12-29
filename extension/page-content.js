@@ -161,11 +161,11 @@ export const DEEP_SELECTOR_HELPER = String.raw`function* openShadowRoots(root) {
     }
   }
 }
-const queryDeep = (root, selector, deep = true, strict = false) => {
+const queryDeep = (root, selector, deep = true, strict = false, shadows = openShadowRoots) => {
   try {
     const direct = root.querySelector(selector);
     if (direct || !deep) return direct;
-    for (const shadow of openShadowRoots(root)) {
+    for (const shadow of shadows(root)) {
       const hit = shadow.querySelector(selector);
       if (hit) return hit;
     }
