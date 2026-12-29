@@ -1,4 +1,5 @@
 import { BrowserController, bounded } from './controller.js';
+import { initRust } from './rust-core.js';
 import { responsePrefix } from './private-echo.js';
 import { createIdleTabs, IDLE_ALARM, IDLE_CHECK_MINUTES, IDLE_CLOSE_SECONDS, MAX_IDLE_CLOSE_SECONDS, IDLE_SETTING, IDLE_TIMEOUT_SETTING } from './idle-tabs.js';
 import { TabLeases } from './leases.js';
@@ -574,6 +575,9 @@ async function storedHost() {
 async function startClient(client, { code, restoreEpoch, host: requestedHost, attempt = 0 } = {}) {
   const port = client.port;
   if (reconnects.draining(port)) await reconnects.wait(client);
+  // Do not hold a pairing slot while the optional worker module initializes.
+  // Re-read saved state and check revocation after this bounded wait.
+  const features = await initRust() ? [...CAPABILITIES, 'rust-wasm-v1'] : CAPABILITIES;
   const { connections, enabled } = await savedConnections();
   if (restoreEpoch !== undefined && !enabled) throw new Error(`COMMAND_CANCELED: automatic connection to port ${port} was disabled`);
   const known = connections.find(item => item.port === port);
@@ -624,7 +628,7 @@ async function startClient(client, { code, restoreEpoch, host: requestedHost, at
       let earlySize = 0;
       socket.onopen = () => {
         if (!isCurrent(client, socket)) return;
-        socket.send(JSON.stringify({ ...(code ? { type: 'pair', code } : { type: 'auth', token: saved.token }), version: chrome.runtime.getManifest().version, features: CAPABILITIES }));
+        socket.send(JSON.stringify({ ...(code ? { type: 'pair', code } : { type: 'auth', token: saved.token }), version: chrome.runtime.getManifest().version, features }));
       };
       socket.onmessage = async event => {
         if (!isCurrent(client, socket)) return;

@@ -839,10 +839,6 @@ function normalizedQuery(args) {
   };
 }
 
-function queryKey(query) {
-  return JSON.stringify(query);
-}
-
 // Compare the portion that determines reading completeness and content. URL is
 // checked separately by the controller's location and revision checks.
 export function feishuFingerprint(page) {
@@ -854,15 +850,46 @@ export function feishuFingerprint(page) {
   });
 }
 
+// Structured-clone scalars can be compared without serializing the whole
+// document on every continuation. Keep the JSON path for unexpected shapes.
+function scalarBlock(block) {
+  return (block.id == null || typeof block.id === 'string') && (block.record == null || typeof block.record === 'string') &&
+    typeof block.type === 'string' && (block.level == null || Number.isFinite(block.level)) &&
+    (block.ordered == null || typeof block.ordered === 'boolean') &&
+    (block.sourceType == null || typeof block.sourceType === 'string') &&
+    typeof block.text === 'string' && typeof block.markdown === 'string';
+}
+
+function metadataKey(page) {
+  return JSON.stringify({ status: page.status, missing: page.missing ?? [], warnings: page.warnings ?? [] });
+}
+
+function matchesSnapshot(snapshot, page) {
+  if (snapshot.fingerprint !== undefined) return snapshot.fingerprint === feishuFingerprint(page);
+  const blocks = page.blocks ?? [];
+  if (blocks.length !== snapshot.blocks.length || metadataKey(page) !== snapshot.metadataKey) return false;
+  for (let i = 0; i < blocks.length; i++) {
+    const a = snapshot.blocks[i], b = blocks[i];
+    if (!scalarBlock(b)) return feishuFingerprint({ blocks: snapshot.blocks }) === feishuFingerprint({ blocks });
+    if ((a.id ?? null) !== (b.id ?? null) || (a.record ?? null) !== (b.record ?? null) || a.type !== b.type ||
+        a.text !== b.text || a.markdown !== b.markdown || (a.level ?? null) !== (b.level ?? null) ||
+        (a.ordered ?? null) !== (b.ordered ?? null) || (a.sourceType ?? null) !== (b.sourceType ?? null)) return false;
+  }
+  return true;
+}
+
 export function createFeishuSnapshot(state, args, page, now = Date.now()) {
+  const blocks = page.blocks ?? [];
+  const scalar = blocks.every(scalarBlock);
   const snapshot = {
     id: crypto.randomUUID(),
     createdAt: now,
     expires: now + FEISHU_SNAPSHOT_TTL_MS,
-    fingerprint: feishuFingerprint(page),
+    fingerprint: scalar ? undefined : feishuFingerprint(page),
+    metadataKey: scalar ? metadataKey(page) : undefined,
     docKey: args.pageKey,
     complete: page.status === 'ok' && page.coverage?.bottomReached === true,
-    blocks: page.blocks ?? [],
+    blocks: scalar ? blocks.map(block => ({ ...block })) : blocks,
     tokens: new Map(),
     byPointer: new Map(),
   };
@@ -887,7 +914,7 @@ export function getFeishuSnapshot(state, args, page, now = Date.now()) {
     clearFeishu(state);
     throw new Error('FEISHU_DOC_CHANGED: the tab is on another document; start without cursor');
   }
-  if (existing.fingerprint !== feishuFingerprint(page)) {
+  if (!matchesSnapshot(existing, page)) {
     clearFeishu(state);
     throw new Error('FEISHU_DOC_CHANGED: document content or coverage changed; read again without cursor');
   }
@@ -900,18 +927,18 @@ function keyMismatch(a, b) {
 }
 
 function issueCursor(snapshot, pointer) {
-  const key = `${pointer.queryKey}:${pointer.offset}`;
+  // A snapshot belongs to one query. Its continuations already check that query.
+  const key = pointer.offset;
   const existing = snapshot.byPointer.get(key);
   if (existing) return existing;
   const token = crypto.randomUUID();
-  const entry = { ...pointer, cursor: token, queryKey: key };
-  snapshot.tokens.set(token, entry);
+  snapshot.tokens.set(token, pointer);
   snapshot.byPointer.set(key, token);
   if (snapshot.tokens.size > 128) {
     const oldest = snapshot.tokens.keys().next().value;
     const old = snapshot.tokens.get(oldest);
     snapshot.tokens.delete(oldest);
-    if (snapshot.byPointer.get(`${old.queryKey}:${old.offset}`) === oldest) snapshot.byPointer.delete(`${old.queryKey}:${old.offset}`);
+    snapshot.byPointer.delete(old.offset);
   }
   return token;
 }
@@ -925,48 +952,43 @@ export function pageFeishuRead(state, args, page, now = Date.now()) {
   } else {
     if (!page.ok || !['ok', 'partial'].includes(page.status)) return page;
     snapshot = createFeishuSnapshot(state, args, page, now);
-    pointer = { query: normalizedQuery(args), queryKey: queryKey(normalizedQuery(args)), docKey: pageKey, offset: 0 };
-    pointer.queryKey = queryKey(pointer.query);
+    pointer = { query: normalizedQuery(args), docKey: pageKey, offset: 0 };
   }
   const query = pointer.query;
   const maxChars = args.maxChars ?? 50000;
   const maxBlocks = args.maxBlocks ?? 80;
-  let rows;
-  if (query.op === 'blocks') {
-    rows = snapshot.blocks.map(block => ({ block, headingRef: undefined }));
-  } else {
-    const headingMatches = [];
+  let rows = snapshot.matches;
+  if (query.op === 'find' && !rows) {
+    const headingsOnly = query.text === null && query.type === null;
     rows = [];
     let currentHeading;
     const needle = query.text ? query.text.toLocaleLowerCase() : null;
     const headingNeedle = query.heading ? query.heading.toLocaleLowerCase() : null;
     for (const block of snapshot.blocks) {
-      const publicBlockInfo = publicBlock(snapshot, block);
       if (block.type === 'heading') {
         if (headingNeedle === null || block.text.toLocaleLowerCase().includes(headingNeedle)) {
-          currentHeading = publicBlockInfo;
-          if (query.text === null && query.type === null) headingMatches.push({ block, headingRef: undefined });
+          currentHeading = `fs:${snapshot.id}:${block.index}`;
+          if (headingsOnly) rows.push({ block, headingRef: null });
         } else if (headingNeedle !== null) {
           // A non-matching heading ends a matching section.
           currentHeading = null;
         }
       }
-      if (query.text === null && query.type === null) continue;
+      if (headingsOnly) continue;
       if (headingNeedle !== null && !currentHeading) continue;
       if (query.type !== null && block.type !== query.type) continue;
       if (needle !== null && !block.text.toLocaleLowerCase().includes(needle)) continue;
       rows.push({ block, headingRef: currentHeading });
     }
-    if (query.text === null && query.type === null) rows = headingMatches;
+    if (snapshot.fingerprint === undefined) snapshot.matches = rows;
   }
-  const total = rows.length;
+  const total = rows ? rows.length : snapshot.blocks.length;
   const returned = [];
   let used = 0;
   let index = pointer.offset;
-  while (index < rows.length && returned.length < maxBlocks) {
-    const row = rows[index];
-    const item = publicBlock(snapshot, row.block);
-    if (query.op === 'find') item.headingRef = row.headingRef?.blockRef ?? null;
+  while (index < total && returned.length < maxBlocks) {
+    const item = publicBlock(snapshot, rows ? rows[index].block : snapshot.blocks[index]);
+    if (rows) item.headingRef = rows[index].headingRef ?? null;
     const mass = item.text.length + item.markdown.length;
     if (used + mass > maxChars) {
       if (!returned.length) throw new Error(`FEISHU_PAGE_TOO_SMALL: one block needs ${mass} characters; raise maxChars up to 100000`);
@@ -976,8 +998,8 @@ export function pageFeishuRead(state, args, page, now = Date.now()) {
     used += mass;
     index++;
   }
-  const nextCursor = index < rows.length ? issueCursor(snapshot, {
-    query, queryKey: pointer.queryKey, docKey: pageKey, offset: index,
+  const nextCursor = index < total ? issueCursor(snapshot, {
+    query, docKey: pageKey, offset: index,
   }) : null;
   return {
     status: page.status,

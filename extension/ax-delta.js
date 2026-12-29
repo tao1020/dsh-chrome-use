@@ -67,5 +67,8 @@ export function projectSnapshot(state, args, result) {
   const encoder = new TextEncoder();
   const bytes = text => encoder.encode(text).length;
   if (bytes(JSON.stringify(delta)) >= units) return full;
-  return bytes(renderAx(patch)) * 1.1 < bytes(renderAx(full)) ? patch : full;
+  // Even an empty JSON row takes two brackets and a separator. Avoid
+  // rebuilding and encoding thousands of rows for a tiny/no-op delta.
+  const cost = bytes(renderAx(patch)) * 1.1;
+  return cost < 3 * rows.length || cost < bytes(renderAx(full)) ? patch : full;
 }

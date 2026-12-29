@@ -59,11 +59,19 @@ function escapeControls(text) {
 }
 
 export function renderAx(value, shareRefs = true) {
-  const original = JSON.stringify(value);
   const elements = table(value?.elements, shareRefs);
+  let original;
   if (elements) {
     const compact = JSON.stringify({ ...value, elements });
+    // Common AX shape: removing the two keys saves at least 14 units per
+    // row, less at most 5 for a missing ref and 2 for attribute braces. At
+    // 64 rows this covers the fixed table header (<256) and our 32-unit bar.
+    // Common values move to the header once instead of being duplicated.
+    if (value.elements.length >= 64 && value.elements.every(row => Object.hasOwn(row, 'name') && Object.hasOwn(row, 'role'))) {
+      return escapeControls(compact);
+    }
+    original = JSON.stringify(value);
     if (compact.length + 32 < original.length) return escapeControls(compact);
   }
-  return escapeControls(original);
+  return escapeControls(original ?? JSON.stringify(value));
 }

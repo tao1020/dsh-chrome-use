@@ -53,7 +53,7 @@ export function rpcError(id, code, message, data) {
 // is discarded up to its newline (reported once through onOverflow) so later
 // messages on the same stream still work.
 export class LineDecoder {
-  #parts = [];
+  #pending;
   #length = 0;
   #overflow = false;
 
@@ -67,33 +67,22 @@ export class LineDecoder {
 
   #append(piece) {
     if (!piece.length || this.#overflow) return;
-    if (this.#length + piece.length > this.maxBytes) {
+    const size = this.#length + piece.length;
+    if (size > this.maxBytes) {
       this.#overflow = true;
-      this.#parts = [];
+      this.#pending = undefined;
       this.#length = 0;
       return;
     }
-    this.#parts.push(piece);
-    this.#length += piece.length;
-  }
-
-  #takeLine() {
-    const buffer = this.#parts.length === 1 ? this.#parts[0] : Buffer.concat(this.#parts, this.#length);
-    this.#parts = [];
-    this.#length = 0;
-    const line = buffer.length && buffer[buffer.length - 1] === 0x0d ? buffer.subarray(0, buffer.length - 1) : buffer;
-    return line.toString('utf8');
-  }
-
-  #emitLine() {
-    if (this.#overflow) {
-      this.#overflow = false;
-      this.#parts = [];
-      this.#length = 0;
-      this.onOverflow?.();
-      return;
+    // Own the tail instead of pinning a whole input slab per fragment.
+    if (!this.#pending || size > this.#pending.length) {
+      const capacity = Math.max(size, (this.#pending?.length ?? 512) * 2);
+      const next = Buffer.allocUnsafe(Math.min(this.maxBytes, capacity));
+      this.#pending?.copy(next, 0, 0, this.#length);
+      this.#pending = next;
     }
-    this.onLine(this.#takeLine());
+    this.#pending.set(piece, this.#length);
+    this.#length = size;
   }
 
   push(chunk) {
@@ -102,25 +91,37 @@ export class LineDecoder {
     while (start < buffer.length) {
       const newline = buffer.indexOf(0x0a, start);
       if (newline < 0) {
-        this.#append(buffer.subarray(start));
+        this.#append(start ? buffer.subarray(start) : buffer);
         return;
       }
-      this.#append(buffer.subarray(start, newline));
-      this.#emitLine();
+      if (this.#length || this.#overflow) {
+        this.#append(buffer.subarray(start, newline));
+        this.#finish();
+      } else if (newline - start > this.maxBytes) this.onOverflow?.();
+      else {
+        // Complete lines need neither a subarray nor a batch of queued events.
+        const end = newline > start && buffer[newline - 1] === 13 ? newline - 1 : newline;
+        this.onLine(buffer.toString('utf8', start, end));
+      }
       start = newline + 1;
     }
   }
 
-  end() {
+  #finish() {
+    const buffer = this.#pending;
+    const length = this.#length;
+    this.#length = 0;
     if (this.#overflow) {
       this.#overflow = false;
-      this.#parts = [];
-      this.#length = 0;
       this.onOverflow?.();
-      return;
+    } else if (length) {
+      if (buffer.length > 64 * 1024) this.#pending = undefined;
+      this.onLine(buffer.toString('utf8', 0, length - (buffer[length - 1] === 13 ? 1 : 0)));
     }
-    if (!this.#length) return;
-    this.onLine(this.#takeLine());
+  }
+
+  end() {
+    this.#finish();
   }
 }
 

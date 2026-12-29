@@ -2,17 +2,21 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
-import { tableBytes } from './table-files.js';
+import { nativeCore } from './native.js';
+import { collectedBytes, tableBytes } from './table-files.js';
 
 export async function tableExport(args, { call, dir, signal, permit }) {
   const { tabId, selector, next, scroller, keyColumn, expectedRows, format, maxRows = 10000, maxPages = 40 } = args;
   if (next && scroller) throw new Error('INVALID_ARGUMENT: choose pagination or virtual scrolling');
   if (next) permit('click');
   if (scroller) permit('scroll');
-  let route, originalTop, headers, pages = 0, bytes = 0, duplicates = 0, cells = 0;
+  let route, originalTop, headers, firstWidth, pages = 0, bytes = 0, duplicates = 0, cells = 0;
   const page = (op, top) => call('table_page', { tabId, selector, op, ...(next && { next }), ...(scroller && { scroller }),
     ...(route && { route }), ...(top !== undefined && { top }) });
   const rows = [], seen = new Map(), reasons = new Set(), visited = new Set();
+  // JSON and native writers reuse the dedup strings. The JS CSV/XLSX
+  // writers need the original cells; avoid decoding all rows a second time.
+  const serialized = format === 'json' || Boolean(nativeCore());
   const bounded = Date.now() + 45000;
   // Re-read only. Never resend an advance after an ambiguous transition.
   async function settled(previous) {
@@ -52,7 +56,7 @@ export async function tableExport(args, { call, dir, signal, permit }) {
       headers ??= slice.headers;
       if (JSON.stringify(headers) !== JSON.stringify(slice.headers)) { reasons.add('headers_changed'); break; }
       for (const row of slice.rows) {
-        if (row.length !== (headers.length || rows[0]?.length || row.length)) reasons.add('uneven_columns');
+        if (row.length !== (headers.length || firstWidth || row.length)) reasons.add('uneven_columns');
         const full = JSON.stringify(row);
         if (keyColumn !== undefined || scroller) {
           const id = keyColumn === undefined ? full : row[keyColumn];
@@ -66,7 +70,8 @@ export async function tableExport(args, { call, dir, signal, permit }) {
         bytes += Buffer.byteLength(full);
         cells += row.length;
         if (rows.length === maxRows || bytes > 8000000 || cells > 200000) { reasons.add('row_or_size_limit'); break outer; }
-        rows.push(row);
+        firstWidth ??= row.length;
+        rows.push(serialized ? full : row);
       }
       if (!next && !scroller || slice.next === 'end' || scroller && slice.top >= slice.bottom - 1) break;
       if (slice.next === 'unavailable') { reasons.add('unsafe_or_missing_next'); break; }
@@ -91,7 +96,11 @@ export async function tableExport(args, { call, dir, signal, permit }) {
   signal.throwIfAborted();
   const path = join(dir, `${randomUUID()}.${format}`);
   await mkdir(dir, { recursive: true, mode: 0o700 });
-  await writeFile(path, tableBytes(format, headers ?? [], rows), { mode: 0o600, flag: 'wx', signal });
+  seen.clear();
+  visited.clear();
+  signal.throwIfAborted();
+  const data = serialized ? await collectedBytes(format, headers ?? [], rows, signal) : tableBytes(format, headers ?? [], rows);
+  await writeFile(path, data, { mode: 0o600, flag: 'wx', signal });
   return { status: reasons.size ? 'partial' : 'ok', reasons: [...reasons], path, pages, rows: rows.length,
-    columns: headers?.length || rows[0]?.length || 0, duplicates, expectedRows };
+    columns: headers?.length || firstWidth || 0, duplicates, expectedRows };
 }

@@ -357,6 +357,18 @@ async function integration() {
     return true;
   })()`);
 
+  const rustReady = await driverEval(`(async () => {
+    const { initRust, withScratch } = await import('./rust-core.js');
+    const { maskText } = await import('./mask-text.js');
+    if (!await initRust()) return false;
+    const scratch = withScratch(24000, (_, ptr, buffer) => new Uint8Array(buffer, ptr, 24000).fill(1));
+    if (maskText('demo,'.repeat(2000), ['demo']) !== '••••,'.repeat(2000) || scratch[0] !== 0) return false;
+    const rows = Array.from({ length: 100 }, (_, i) => ({ role: 'button', name: String(i) }));
+    const diff = globalThis.__dshIntegration.diffEntries(rows, rows.toReversed());
+    return !diff.lines.length && scratch[2] !== 0;
+  })()`);
+  check(rustReady, 'packaged Wasm did not execute observation and masking kernels inside Chrome');
+  console.log('integration ok: packaged Wasm executed both observation and masking in Chrome');
   await action('claim', { tabId });
   if (process.argv.includes('--workbench')) {
     return checkWorkbench({ action, pageEval, driverEval, tabId, stateDir: profile });

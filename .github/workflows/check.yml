@@ -24,9 +24,31 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.node == 24
         run: node scripts/bench-ax.mjs
       - run: npm pack --dry-run
+  accelerators:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Rebuild the packaged module with its pinned compiler
+        run: |
+          rustup toolchain install nightly-2025-02-28 --profile minimal --target wasm32-unknown-unknown
+          RUSTUP_TOOLCHAIN=nightly-2025-02-28 npm run build:rust -- wasm
+          git diff --exit-code -- extension/core.wasm
+      - run: cargo test --locked --manifest-path wasm/Cargo.toml
+      - run: cargo test --locked --manifest-path native/Cargo.toml
+      - run: npm run build:rust -- native
+      - run: npm test
+        env:
+          DSH_CHROME_USE_REQUIRE_RUST: '1'
+      - run: node scripts/bench-core.mjs --check
   package:
     runs-on: ubuntu-latest
-    needs: test
+    needs: [test, accelerators]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

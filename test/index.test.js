@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { apply, bridgeOptions } from '../src/index.js';
+import { Bridge } from '../src/bridge.js';
+import { nativeStatus } from '../src/native.js';
 
 // 0.19.0 shipped `export { bridgeOptions } from './bridge-options.js'` without a
 // local import, so the plugin threw ReferenceError on load and every chrome_*
@@ -17,6 +19,23 @@ test('apply wires the plugin without a ReferenceError', async () => {
   };
   await apply(ctx);
   assert.ok(registered > 0, 'apply should register the tool definitions');
+});
+
+test('the public status reports the selected host engine and teardown waits for the bridge', async t => {
+  const closing = Promise.withResolvers();
+  t.mock.method(Bridge.prototype, 'start', async () => {});
+  const stop = t.mock.method(Bridge.prototype, 'stop', () => closing.promise);
+  let teardown, status;
+  await apply({
+    effect: async start => { teardown = await start(); },
+    inject() {},
+    tools: { register(tool) { if (tool.name === 'chrome_status') status = tool; } },
+  });
+  const result = await status.execute({}, { signal: new AbortController().signal });
+  assert.equal(result.hostCore, nativeStatus());
+  assert.equal(teardown(), closing.promise);
+  assert.equal(stop.mock.callCount(), 1);
+  closing.resolve();
 });
 
 async function registered(t, allowed) {

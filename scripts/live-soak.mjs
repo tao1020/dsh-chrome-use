@@ -31,6 +31,8 @@ export async function runLiveSoak({ readyTab, workerEval, pageUrl, expectedId, d
     assert.ok(target, 'missing isolated popup');
     popup = await connect(target.webSocketDebuggerUrl);
     await message({ action: 'connect', port: bridge.port, code: bridge.pair().pairingCode });
+    assert.ok(bridge.status().features.includes('rust-wasm-v1'), 'MV3 worker did not load the bundled Rust module');
+    if (process.env.DSH_CHROME_USE_REQUIRE_RUST === '1') assert.equal(bridge.status().hostCore, 'rust-napi-v1');
     const tabs = [await open(`${pageUrl}?live=0`), await open(`${pageUrl}?live=1`)];
     const call = (index, action, args = {}) => bridge.call(action, { tabId: tabs[index], ...args }, `live-${index}`);
     const both = fn => Promise.all([fn(0), fn(1)]);

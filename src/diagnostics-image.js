@@ -1,3 +1,5 @@
+import { nativeCore, nativeJob } from './native.js';
+import { decodeCanonical } from './base64.js';
 import pngjs from 'pngjs';
 import { createHash } from 'node:crypto';
 
@@ -33,9 +35,8 @@ export function readPngInfo(bytes) {
 export function decodeScreenshot(data) {
   if (typeof data !== 'string' || !data.length) throw new Error('INVALID_SCREENSHOT: screenshot did not return base64 PNG data');
   if (data.length > MAX_PNG_BASE64) throw new Error('INVALID_SCREENSHOT: screenshot base64 exceeds the 7 MiB budget');
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(data) || data.length % 4 !== 0) throw new Error('INVALID_SCREENSHOT: invalid base64 PNG data');
-  const bytes = Buffer.from(data, 'base64');
-  if (!bytes.length || bytes.toString('base64') !== data) throw new Error('INVALID_SCREENSHOT: invalid base64 PNG data');
+  const bytes = decodeCanonical(data);
+  if (!bytes) throw new Error('INVALID_SCREENSHOT: invalid base64 PNG data');
   const info = readPngInfo(bytes);
   return { ...info, hash: sha256(bytes), bytes };
 }
@@ -53,10 +54,58 @@ function clampRegion(region, width, height) {
  * Changed pixels outside ignored regions are red; ignored regions are blue;
  * unchanged pixels are dimmed grayscale candidate pixels.
  */
-export function pixelDiff({ before, after, ignoreRegions = [], threshold = 8 }) {
+export function pixelDiff(options) {
+  const input = prepareComparison(options);
+  const core = comparisonCore(input);
+  return finishComparison(input, core ? core.pixelDiff(...nativeArgs(input)) : compareJs(input));
+}
+
+export async function pixelDiffAsync(options, signal) {
+  signal?.throwIfAborted?.();
+  const input = prepareComparison(options);
+  const core = comparisonCore(input);
+  const result = core
+    ? await nativeJob(signal, () => core.pixelDiffAsync(...nativeArgs(input)))
+    : compareJs(input);
+  return finishComparison(input, result);
+}
+
+function prepareComparison({ before, after, ignoreRegions = [], threshold = 8 }) {
   if (!Number.isFinite(threshold) || threshold < 0 || threshold > 255) throw new Error('INVALID_ARGUMENT: threshold out of range');
-  readPngInfo(before);
-  readPngInfo(after);
+  const { width: baseWidth, height: baseHeight } = readPngInfo(before);
+  const { width: nextWidth, height: nextHeight } = readPngInfo(after);
+  const width = Math.max(baseWidth, nextWidth);
+  const height = Math.max(baseHeight, nextHeight);
+  if (width * height > MAX_IMAGE_PIXELS) throw new Error('INVALID_PNG: comparison canvas exceeds the pixel/side budget');
+  const regions = [];
+  for (const region of Array.isArray(ignoreRegions) ? ignoreRegions : []) {
+    const clamped = clampRegion(region, width, height);
+    if (clamped.width < 1 || clamped.height < 1) continue;
+    regions.push(clamped);
+  }
+  return { before, after, baseWidth, baseHeight, nextWidth, nextHeight, width, height, threshold, regions };
+}
+
+// Select pngjs only for other PNG layouts or non-tool rectangle inputs.
+// Never retry a native decode error with the more permissive JS decoder.
+function comparisonCore({ before, after, regions }) {
+  const core = nativeCore();
+  if (!core) return null;
+  for (const bytes of [before, after]) {
+    const depth = bytes[24], color = bytes[25];
+    const depths = { 0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16] };
+    if (!depths[color]?.includes(depth) || bytes[26] || bytes[27] || bytes[28] > 1) throw new Error('INVALID_PNG: invalid IHDR');
+  }
+  const supported = bytes => bytes[24] === 8 && (bytes[25] === 2 || bytes[25] === 6) && bytes[28] === 0;
+  if (!supported(before) || !supported(after) || regions.some(r => !Object.values(r).every(Number.isInteger))) return null;
+  return core;
+}
+
+function nativeArgs({ before, after, threshold, regions }) {
+  return [before, after, threshold, regions];
+}
+
+function compareJs({ before, after, threshold, width, height, regions }) {
   let baseImage;
   let nextImage;
   try {
@@ -65,21 +114,8 @@ export function pixelDiff({ before, after, ignoreRegions = [], threshold = 8 }) 
   } catch (error) {
     throw new Error(`INVALID_PNG: ${error?.message ?? 'decode failed'}`);
   }
-  const baseWidth = baseImage.width;
-  const baseHeight = baseImage.height;
-  const nextWidth = nextImage.width;
-  const nextHeight = nextImage.height;
-  const width = Math.max(baseWidth, nextWidth);
-  const height = Math.max(baseHeight, nextHeight);
-  if (width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE || width * height > MAX_IMAGE_PIXELS) {
-    throw new Error('INVALID_PNG: comparison canvas exceeds the pixel/side budget');
-  }
   const mask = new Uint8Array(width * height);
-  const regions = [];
-  for (const region of Array.isArray(ignoreRegions) ? ignoreRegions : []) {
-    const clamped = clampRegion(region, width, height);
-    if (clamped.width < 1 || clamped.height < 1) continue;
-    regions.push(clamped);
+  for (const clamped of regions) {
     for (let y = clamped.y; y < clamped.y + clamped.height; y += 1) {
       const start = y * width + clamped.x;
       mask.fill(1, start, start + clamped.width);
@@ -141,6 +177,11 @@ export function pixelDiff({ before, after, ignoreRegions = [], threshold = 8 }) 
   } catch (error) {
     throw new Error(`DIAGNOSTICS_DIFF_FAILED: ${error?.message ?? 'encode failed'}`);
   }
+  return { diffPng, ignoredPixels, changedPixels, minX, minY, maxX, maxY };
+}
+
+function finishComparison({ width, height, baseWidth, baseHeight, nextWidth, nextHeight, threshold, regions },
+  { diffPng, ignoredPixels, changedPixels, minX, minY, maxX, maxY }) {
   const totalPixels = width * height;
   const comparedPixels = totalPixels - ignoredPixels;
   const stats = {

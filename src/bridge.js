@@ -9,6 +9,7 @@ import { portStateDir, preferencePath, readPreferredPort, writePreferredPort } f
 import { DEFAULT_HOST, normalizeServerHost } from '../extension/host.js';
 import { BrowserPerformance } from './performance.js';
 import { TabReads } from './tab-reads.js';
+import { nativeStatus } from './native.js';
 
 const equal = (a, b) => typeof a === 'string' && typeof b === 'string' && a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 const extensionOrigin = /^chrome-extension:\/\/[a-p]{32}$/;
@@ -199,6 +200,7 @@ export class Bridge {
       port: this.port,
       bindHost: this.bindHost,
       extensionVersion: this.peer?.extensionVersion ?? null,
+      hostCore: nativeStatus(),
       features: this.peer?.features ?? [],
       missingCapabilities: CAPABILITIES.filter(capability => !(this.peer?.features ?? []).includes(capability)),
       claimedTabs: [...this.claims.keys()],

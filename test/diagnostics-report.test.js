@@ -57,6 +57,23 @@ test('sanitizeDom removes active blocks/handlers and strips attribute URLs', () 
   assert.match(unclosed, /<div>ok/);
 });
 
+test('DOM redaction keeps preformatted changes but not form values or truncated secrets', () => {
+  const before = sanitizeDom('<pre>one\ntwo\tthree</pre>');
+  assert.equal(before, '<pre>one\ntwo\tthree</pre>');
+  assert.equal(diffDom(before, sanitizeDom('<pre>one two three</pre>')).changed, true);
+  assert.equal(sanitizeDom('Cookie: private\n<div>visible</div>'), '[redacted]\n<div>visible</div>');
+  for (const field of ['<input type="password" value="synthetic-one">',
+    '<INPUT title="a > b" VALUE=synthetic-two type="hidden">',
+    "<input name='csrf_token' value='synthetic-three'>", '<input value="synthetic-four',
+    '<input data-test=" value=sample" value="synthetic-five > six">',
+    '<textarea>synthetic-six\nmore</textarea>', '<textarea>synthetic-seven']) {
+    const clean = sanitizeDom(field);
+    assert.doesNotMatch(clean, /synthetic/);
+    assert.match(clean, /\[redacted\]/);
+  }
+  assert.match(sanitizeDom('<input id="x" value="old"><b>visible</b>'), /id="x".+<b>visible<\/b>/);
+});
+
 test('sanitizeJson redacts sensitive fields, limits depth/items, and skips prototype keys', () => {
   const value = JSON.parse('{"password":"pw1","nested":{"token":"tok1","text":"Bearer abcdef12345","keep":"ok"},"__proto__":{"polluted":true},"list":[1,2,3,4]}');
   const clean = sanitizeJson(value, { depth: 3, maxString: 100, maxItems: 2 });
