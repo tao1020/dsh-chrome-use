@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { parseFeishuPageUrl } from '../extension/feishu.js';
+import { decodeCanonical } from './base64.js';
 
 const MIME_EXT = {
   'image/png': 'png',
@@ -72,9 +73,10 @@ export function validateFeishuExport(payload) {
     if (!Object.hasOwn(MIME_EXT, item.mimeType)) fail('unsupported image MIME type');
     const path = expectedPath(item.index, item.mimeType);
     if (item.path !== path) fail('image path does not match its index and type');
-    if (typeof item.data !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(item.data)) fail('invalid image base64');
-    const bytes = Buffer.from(item.data, 'base64');
-    if (!bytes.length || bytes.length > MAX_IMAGE_BYTES || bytes.toString('base64') !== item.data) fail('image bytes exceed bounds or are not canonical base64');
+    if (typeof item.data !== 'string' || !item.data.length) fail('invalid image base64');
+    if (item.data.length > Math.ceil(MAX_IMAGE_BYTES / 3) * 4) fail('image bytes exceed bounds or are not canonical base64');
+    const bytes = decodeCanonical(item.data);
+    if (!bytes || bytes.length > MAX_IMAGE_BYTES) fail('image bytes exceed bounds or are not canonical base64');
     if (!imageSignatureMatches(item.mimeType, bytes)) fail('image signature does not match MIME type');
     if (item.bytes !== bytes.length) fail('image byte count mismatch');
     totalBytes += bytes.length;

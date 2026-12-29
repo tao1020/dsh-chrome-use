@@ -29,13 +29,7 @@ export class RebindCandidates {
 export function originallyUnique(saved, snapshot) {
   if (saved.canRebind) return true;
   if (!saved.source || snapshot?.id !== saved.source || snapshot.expiresAt <= Date.now()) return false;
-  let found = false;
-  for (const row of snapshot.pool) {
-    if (!row.backendNodeId || row.role !== saved.role || row.name !== saved.name) continue;
-    if (found) return false;
-    found = true;
-  }
-  return found;
+  return snapshot.pool.unique(saved);
 }
 
 export function assertCurrentRef(attached, tabId, state, ref, saved) {

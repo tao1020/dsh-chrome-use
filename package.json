@@ -21,7 +21,16 @@
     "CHANGELOG.md",
     "PRIVACY.md",
     "THIRD_PARTY_NOTICES.md",
-    "scripts/build-client.mjs"
+    "scripts/build-client.mjs",
+    "scripts/build-rust.mjs",
+    "native/Cargo.toml",
+    "native/Cargo.lock",
+    "native/build.rs",
+    "native/src",
+    "wasm/Cargo.toml",
+    "wasm/Cargo.lock",
+    "wasm/build.rs",
+    "wasm/src"
   ],
   "engines": {
     "node": ">=22",
@@ -49,6 +58,7 @@
     "package": "node scripts/package.mjs",
     "dev": "node scripts/dev.mjs",
     "build:client": "node scripts/build-client.mjs",
+    "build:rust": "node scripts/build-rust.mjs",
     "prepack": "npm run build:client",
     "smoke": "node scripts/smoke-extension.mjs",
     "publish:store": "node scripts/publish-store.mjs",

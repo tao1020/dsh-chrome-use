@@ -197,6 +197,36 @@ async function fixture(t, initial = {}) {
   };
 }
 
+test('canceling a pairing during optional compilation cannot consume or free the retry slot', async t => {
+  const { initRust } = await import('../extension/rust-core.js');
+  const gate = Promise.withResolvers();
+  // Node 22 also compiles Undici's parser on first access to WebSocket.
+  // Delay only the fixture, never the runtime's unrelated compilations.
+  const bytes = new Uint8Array(1);
+  const compile = WebAssembly.compile;
+  t.mock.method(WebAssembly, 'compile', (source, ...rest) => source === bytes ? gate.promise : compile(source, ...rest));
+  const loading = initRust(bytes);
+  const { message, socketCount, settled, setAutoReady, releaseReady } = await fixture(t, {
+    connections: Array.from({ length: 9 }, (_, i) => ({ port: 18820 + i, token: String(i).repeat(64) })), enabled: false,
+  });
+  setAutoReady(false);
+  const pair = port => message('connect', { port, code: '12345678' });
+  const first = pair(18802);
+  await settled();
+  await message('disconnect');
+  const retry = pair(18802);
+  await settled();
+  assert.equal(socketCount(18802), 0);
+  gate.reject(new Error('synthetic compile failure'));
+  assert.equal(await loading, false);
+  assert.match((await first).error, /COMMAND_CANCELED/);
+  await until(() => socketCount(18802) === 1);
+  assert.match((await pair(18803)).error, /TOO_MANY_CONNECTIONS/);
+  assert.equal(socketCount(18803), 0);
+  releaseReady(18802);
+  assert.equal((await retry).ok, true);
+});
+
 test('a stored host that no longer validates is dropped instead of dialled on loopback', async t => {
   const { sockets, message } = await fixture(t, {
     connections: [{ port: 18791, token: 'a'.repeat(64), host: 'example.com' }],

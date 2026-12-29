@@ -2,7 +2,7 @@ import { lstat, mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promi
 import { isAbsolute, join, parse as parsePath, resolve, sep } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { validateArgs } from '../extension/protocol.js';
-import { decodeScreenshot, pixelDiff, readPngInfo, sha256 } from './diagnostics-image.js';
+import { decodeScreenshot, pixelDiffAsync, readPngInfo, sha256 } from './diagnostics-image.js';
 import {
   clipText, redactUrl, redactText, sanitizeJson, sanitizeDom, diffAx, diffDom, diffLayout,
   diffNetwork, diffConsole, diffUrl, evaluateExpectations, isConsoleError, isConsoleWarning,
@@ -734,8 +734,8 @@ function differencesSummary(pixelStats, diffs) {
   };
 }
 
-function computeDiffs(before, after, ignoreRegions, threshold) {
-  const pixelResult = pixelDiff({ before: before.png, after: after.png, ignoreRegions, threshold });
+async function computeDiffs(before, after, ignoreRegions, threshold, signal) {
+  const pixelResult = await pixelDiffAsync({ before: before.png, after: after.png, ignoreRegions, threshold }, signal);
   return {
     pixelResult,
     diffs: {
@@ -791,7 +791,7 @@ async function finalizeOutcome(ctx, params) {
   let pixelResult = null;
   let diffs = null;
   if (before && after) {
-    const computed = computeDiffs(before, after, ignoreRegions, threshold);
+    const computed = await computeDiffs(before, after, ignoreRegions, threshold, ctx.signal);
     pixelResult = computed.pixelResult;
     diffs = computed.diffs;
   }

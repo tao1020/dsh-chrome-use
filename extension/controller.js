@@ -5,6 +5,8 @@ import { isolatedPage, workflowPage } from './workflow-page.js';
 import { tablePage } from './table-page.js';
 import { PageRefs, resetReferences } from './page-refs.js';
 import { clearSnapshot, pagination } from './snapshot-cache.js';
+import { AxPool, axRecord } from './ax-pool.js';
+import { diffEntries } from './observe-diff.js';
 import { clearBaseline, projectSnapshot } from './ax-delta.js';
 import { clearContent, readContent, readSnapshotText } from './content-pages.js';
 import { pasteOnce } from './paste-once.js';
@@ -346,24 +348,8 @@ function listedNode(node) {
   return !node.ignored && !['none', 'generic', 'InlineTextBox', 'StaticText'].includes(node.role?.value);
 }
 
-// Keep full labels for unique re-binding, but never retain input values or
-// the rest of the CDP tree for pagination.
-function axRecord(node, scrub) {
-  const record = { frameId: node.frameId, backendNodeId: node.backendDOMNodeId, role: node.role?.value, name: node.name?.value };
-  // A paged snapshot outlives the secret window. Never use the masked
-  // display string for re-binding: it could match a different control.
-  if (scrub) {
-    const displayName = scrub(record.name);
-    if (displayName !== record.name) record.displayName = displayName;
-  }
-  for (const p of node.properties ?? []) {
-    if (['checked', 'disabled', 'expanded', 'selected', 'required'].includes(p.name)) record[p.name] = p.value.value;
-  }
-  return record;
-}
-
 function axEntry(state, record, refs, candidates, source, previous, find = false) {
-  const { frameId, backendNodeId, role, name, displayName, ...properties } = record;
+  const { frameId, backendNodeId, role, name, displayName, flags } = record;
   const entry = { role: clip(role, 80), name: clip(displayName ?? name, 1000) };
   if (refs && backendNodeId) {
     const eligible = Boolean(role && name && displayName === undefined && (!frameId || frameId === state.mainFrameId));
@@ -371,7 +357,7 @@ function axEntry(state, record, refs, candidates, source, previous, find = false
       canRebind: eligible && candidates?.unique(record), source: eligible ? source : undefined }, previous, find);
   }
   if (frameId && state.mainFrameId && frameId !== state.mainFrameId) entry.frame = true;
-  return Object.assign(entry, properties);
+  return flags ? Object.assign(entry, flags) : entry;
 }
 
 export class BrowserController {
@@ -2137,33 +2123,7 @@ export class BrowserController {
   }
 
   diffEntries(before, after) {
-    // Refs can be renumbered by a fresh snapshot, so match by ref first and
-    // fall back to role+name for whatever is left.
-    const remaining = [...before];
-    const matched = new Map();
-    for (const entry of after) {
-      const at = remaining.findIndex(candidate => candidate.ref && candidate.ref === entry.ref);
-      if (at >= 0) matched.set(entry, remaining.splice(at, 1)[0]);
-    }
-    for (const entry of after) {
-      if (matched.has(entry)) continue;
-      const at = remaining.findIndex(candidate => candidate.role === entry.role && (candidate.name ?? '') === (entry.name ?? ''));
-      if (at >= 0) matched.set(entry, remaining.splice(at, 1)[0]);
-    }
-    const addedEntries = after.filter(entry => !matched.has(entry));
-    const lines = [];
-    for (const entry of addedEntries) lines.push(`+ ${entry.role} ${JSON.stringify(entry.name ?? '')}`);
-    for (const entry of remaining) lines.push(`- ${entry.role} ${JSON.stringify(entry.name ?? '')}`);
-    let updated = 0;
-    for (const [entry, old] of matched) {
-      const changes = ['name', 'value', 'checked', 'selected', 'disabled', 'expanded']
-        .filter(field => JSON.stringify(old[field]) !== JSON.stringify(entry[field]))
-        .map(field => `${field} ${JSON.stringify(old[field] ?? null)} → ${JSON.stringify(entry[field] ?? null)}`);
-      if (!changes.length) continue;
-      updated += 1;
-      lines.push(`~ ${entry.role} ${JSON.stringify(entry.name ?? '')}: ${changes.join(', ')}`);
-    }
-    return { added: addedEntries.length, removed: remaining.length, updated, lines };
+    return diffEntries(before, after);
   }
 
   async observeDiff(tabId, signal) {
@@ -2470,17 +2430,16 @@ export class BrowserController {
         ]);
         if (state.revision !== revision || state.frameRevision !== frameRevision) throw new Error('PAGE_CHANGED: take a fresh snapshot');
         const { nodes } = tree;
-        const pool = [];
-        let textUnits = args.region?.length ?? 0;
+        const pool = new AxPool(observation ? Math.min(limit, nodes.length) : nodes.length);
         const scrub = this.secretMask(tabId);
         for (const node of nodes) {
           if (!listedNode(node) || (region !== undefined && node.backendDOMNodeId === region)) continue;
           if (!includeFrames && node.frameId && state.mainFrameId && node.frameId !== state.mainFrameId) continue;
-          const row = axRecord(node, scrub);
-          textUnits += (row.name?.length ?? 0) + (row.role?.length ?? 0) + (row.frameId?.length ?? 0) + (row.displayName?.length ?? 0);
-          pool.push(row);
+          pool.add(node, scrub);
           if (observation && pool.length === limit) break;
         }
+        pool.seal();
+        let textUnits = pool.textUnits + (args.region?.length ?? 0);
         const frameTotals = [];
         let total = pool.length;
         const counts = observation && total === limit ? [] : await this.readSnapshotFrames(frames, frame => this.frameCount(tabId, frame, signal), signal);
@@ -2518,11 +2477,11 @@ export class BrowserController {
       const source = fullTree && (args.snapshotId || total > offset + limit) ? prefix : undefined;
       const candidates = fullTree && !source ? new RebindCandidates() : null;
       if (candidates) {
-        for (let i = offset; i < mainEnd; i++) candidates.add(pool[i]);
-        for (const row of pool) if (row.backendNodeId) candidates.count(row.role, row.name);
+        for (let index = offset; index < mainEnd; index++) candidates.add(pool.at(index));
+        pool.countCandidates(candidates);
       }
-      for (let index = offset; index < mainEnd; index += 1) {
-        entries.push(axEntry(state, pool[index], refs, candidates, source, previous));
+      for (let index = offset; index < mainEnd; index++) {
+        entries.push(axEntry(state, pool.at(index), refs, candidates, source, previous));
       }
       for (const [position, row] of frameRows.entries()) {
         if (row.status === 'rejected' || !row.value.contextId) {
@@ -2566,20 +2525,25 @@ export class BrowserController {
       const scrub = this.secretMask(tabId);
       for (const node of nodes) {
         if (!listedNode(node) || !node.backendDOMNodeId) continue;
-        if (options.exactTarget && (node.role?.value !== args.role || node.name?.value !== args.name)) continue;
-        if (role && String(node.role?.value ?? '').toLowerCase() !== role) continue;
-        if (name && !String(node.name?.value ?? '').toLowerCase().includes(name)) continue;
+        const nodeRole = node.role?.value;
+        const label = node.name?.value;
+        if (options.exactTarget) {
+          if (nodeRole !== args.role || label !== args.name) continue;
+        } else {
+          if (role && nodeRole !== role && String(nodeRole ?? '').toLowerCase() !== role) continue;
+          if (name && label !== name && !String(label ?? '').toLowerCase().includes(name)) continue;
+        }
         matched++;
         if (hits.length < max) {
           const record = axRecord(node, scrub);
           hits.push(record);
           candidates.add(record);
         }
-        candidates.count(node.role?.value, node.name?.value);
+        candidates.count(nodeRole, label);
       }
       const tab = await bounded(this.api.tabs.get(tabId), signal, 'tabs.get');
       if (this.attached.get(tabId) !== state || state.refs !== refs || state.frameRevision !== frameRevision || state.revision !== revision) throw new Error('PAGE_CHANGED: take a fresh snapshot');
-      if (options.exactTarget && (matched !== 1 || hits[0].displayName !== undefined || hits[0].disabled ||
+      if (options.exactTarget && (matched !== 1 || hits[0].displayName !== undefined || hits[0].flags?.disabled ||
         (hits[0].frameId && hits[0].frameId !== state.mainFrameId))) throw new Error('PLAN_TARGET: expected one enabled exact main-frame match');
       const changes = refs.changes;
       let elements;

@@ -1,5 +1,6 @@
 // Pure redaction, diff and safe-HTML helpers for the diagnostics tools.
 // Everything stored in checkpoints/reports passes through these functions.
+import { nativeCore } from './native.js';
 
 const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u0085\u2028-\u202e\u2066-\u2069]/g;
 const SENSITIVE_FIELD = /(?:pass(?:word|wd|code)?|pwd|secret|token|api[_-]?key|access[_-]?key|auth(?:orization)?|cookie|credential|private[_-]?key|session(?:[_-]?id)?)/i;
@@ -36,6 +37,10 @@ export function redactUrl(raw) {
 }
 
 export function redactText(value, maxLength = 2000) {
+  return redact(value, maxLength, false);
+}
+
+function redact(value, maxLength, preserveLines) {
   let text = String(value ?? '').replace(CONTROL_CHARS, ' ');
   text = text.replace(/https?:\/\/[^\s"'<>]+/gi, match => redactUrl(match));
   text = text.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[redacted-jwt]');
@@ -49,7 +54,7 @@ export function redactText(value, maxLength = 2000) {
   const kv = new RegExp(`(["']?)\\b${KEY}\\b\\1\\s*[:=]\\s*(?:"[^"]*"|'[^']*'|[^\\s,;<>"']+)`, 'gi');
   text = text.replace(kv, '[redacted]');
   // Keep line boundaries until Cookie headers have been removed.
-  text = text.replace(/[\r\n\t]/g, ' ');
+  if (!preserveLines) text = text.replace(/[\r\n\t]/g, ' ');
   return Number.isFinite(maxLength) ? text.slice(0, maxLength) : text;
 }
 
@@ -76,6 +81,13 @@ export function sanitizeJson(value, options = {}, depth = 0) {
 
 export function sanitizeDom(html) {
   let text = String(html ?? '').slice(0, 200000);
+  // The renderer can clip outerHTML in the middle of a quoted attribute.
+  // Consume complete quoted spans first, including any literal '>' in them.
+  // Hide every input value, not just fields with recognizable secret names.
+  text = text.replace(/<input(?=[\s/>])(?:[^<>"']|"[^"]*(?:"|$)|'[^']*(?:'|$))*(?:>|$)/gi,
+    tag => tag.replace(/"[^"]*(?:"|$)|'[^']*(?:'|$)|(\svalue\s*=\s*)(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s>]*)/gi,
+      (match, key) => key ? `${key}"[redacted]"` : match));
+  text = text.replace(/(<textarea\b[^>]*>)[\s\S]*?(?=<\/textarea\s*>|$)/gi, '$1[redacted]');
   text = text.replace(/<\s*(script|style|noscript|template|iframe|object|embed|svg|math)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, '');
   text = text.replace(/<\s*(script|style|noscript|template|iframe|object|embed)\b[\s\S]*$/gi, '');
   text = text.replace(/<\s*\/?\s*(script|style|noscript|template|iframe|object|embed)\b[^>]*>/gi, '');
@@ -83,11 +95,16 @@ export function sanitizeDom(html) {
   text = text.replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
   text = text.replace(/\b(href|src|action|formaction|xlink:href)\s*=\s*(["'])([\s\S]*?)\2/gi, (match, attribute, quote, value) => `${attribute}=${quote}${redactUrl(value)}${quote}`);
   text = text.replace(/\b(href|src|action|formaction|xlink:href)\s*=\s*(?!["'])[^\s>]+/gi, '$1="[redacted-url]"');
-  return redactText(text, 200000);
+  return redact(text, 200000, true);
 }
 
 export function extractDomText(domText) {
-  let text = String(domText ?? '').replace(/<[^>]*>/g, ' ');
+  let text = String(domText ?? '');
+  if (text.length >= 8192 && text.length <= 200000 && (text.includes('<') || text.includes('&'))) {
+    const core = nativeCore();
+    if (core) return core.extractDomText(text);
+  }
+  text = text.replace(/<[^>]*>/g, ' ');
   text = text
     .replace(/&nbsp;/gi, ' ')
     .replace(/&lt;/gi, '<')
@@ -184,10 +201,30 @@ function domLines(domText) {
   return String(domText ?? '').replace(/></g, '>\n<').split('\n').map(line => line.trim()).filter(Boolean);
 }
 
+function domSamples(text, ranges) {
+  const lines = [];
+  for (let i = 0; i < ranges.length; i += 2) lines.push(text.slice(ranges[i], ranges[i + 1]));
+  return lines;
+}
+
+function compareDomLines(before, after, cap) {
+  if (typeof before === 'string' && typeof after === 'string' && before.length + after.length >= 16384
+      && before.length <= 200000 && after.length <= 200000 && Number.isInteger(cap) && cap >= 0 && cap <= 100
+      // A single long line has no split allocation to offset the N-API copies.
+      && (before.includes('><') || after.includes('><') || before.includes('\n') || after.includes('\n'))) {
+    const core = nativeCore();
+    if (core?.diffDom) {
+      const diff = core.diffDom(before, after, cap);
+      diff.added = domSamples(after, diff.added);
+      diff.removed = domSamples(before, diff.removed);
+      return diff;
+    }
+  }
+  return diffMultiset(domLines(before), domLines(after), line => line, cap);
+}
+
 export function diffDom(beforeText, afterText, cap = 20) {
-  const before = domLines(beforeText);
-  const after = domLines(afterText);
-  const diff = diffMultiset(before, after, line => line, cap);
+  const diff = compareDomLines(beforeText, afterText, cap);
   return {
     changed: beforeText !== afterText,
     charsBefore: String(beforeText ?? '').length,

@@ -24,7 +24,18 @@ assert.equal(manifest.host_permissions, undefined);
 assert.equal(manifest.content_scripts, undefined);
 // CSP cannot express address ranges, so the allowed host is enforced in the popup
 // and by the bridge bind address; keep the rest of the policy locked down.
-assert.equal(manifest.content_security_policy.extension_pages, "script-src 'self'; object-src 'none'; connect-src ws:");
+assert.equal(manifest.content_security_policy.extension_pages, "script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; connect-src 'self' ws:");
+assert.equal(manifest.web_accessible_resources, undefined);
+const wasmBytes = await readFile('extension/core.wasm');
+assert.doesNotMatch(wasmBytes.toString('latin1'), /(?:\/Users\/|\/home\/|[A-Za-z]:\\Users\\|\.rustup[\\/])/i,
+  'Rebuild core.wasm with local paths remapped');
+const wasm = new WebAssembly.Module(wasmBytes);
+assert.deepEqual(WebAssembly.Module.imports(wasm), [], 'The packaged Wasm module must be self-contained');
+const core = new WebAssembly.Instance(wasm).exports;
+assert.equal(core.core_abi(), 1);
+assert.equal(core.reserve.length, 1);
+assert.equal(core.mask.length, 5);
+assert.equal(core.match_rows.length, 3);
 assert.ok(pkg.dsh.bundle.patch);
 assert.equal(pkg.engines.dsh, pkg.dsh.engines.dsh, '顶层 engines.dsh 必须与 dsh.engines.dsh 一致');
 // A tracked node_modules (usually a local symlink) breaks the publishing jobs:

@@ -7,6 +7,7 @@ import { isAbsolute, join, sep } from 'node:path';
 import { access, constants, mkdir, realpath, stat, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { Bridge } from './bridge.js';
+import { decodeCanonical } from './base64.js';
 import { storeUrl } from './links.js';
 import { registerChromeUseSkill } from './skill.js';
 import { TOOLS, validateArgs } from '../extension/protocol.js';
@@ -219,7 +220,7 @@ export async function apply(ctx) {
   // Register startup itself with Cordis so shutdown also waits for a pending start.
   await ctx.effect(async () => {
     await bridge.start();
-    return () => { keepAwake.stop(); bridge.stop(); };
+    return () => { keepAwake.stop(); return bridge.stop(); };
   }, 'dsh-chrome-use');
   registerSettings(ctx, bridge);
   // Register the bundled usage guide as a runtime skill. Compositions without
@@ -285,10 +286,10 @@ export async function apply(ctx) {
         }
         if (definition.name === 'chrome_pdf') {
           const data = result.data;
-          if (typeof data !== 'string' || !/^[A-Za-z0-9+/]*={0,2}$/.test(data)) throw new Error('INVALID_PDF');
+          if (typeof data !== 'string') throw new Error('INVALID_PDF');
           if (data.length > 7 * 1024 * 1024) throw new Error('PDF_TOO_LARGE: the encoded PDF exceeds the bridge limit; print a smaller page');
-          const bytes = Buffer.from(data, 'base64');
-          if (bytes.toString('base64') !== data || !bytes.subarray(0, 5).equals(Buffer.from('%PDF-'))) throw new Error('INVALID_PDF');
+          const bytes = decodeCanonical(data);
+          if (!bytes?.subarray(0, 5).equals(Buffer.from('%PDF-'))) throw new Error('INVALID_PDF');
           exec.signal.throwIfAborted();
           const directory = join(stateDir, 'exports');
           await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -304,11 +305,11 @@ export async function apply(ctx) {
         if (definition.name !== 'chrome_screenshot') return result;
         const data = result.data;
         const format = result.format === 'jpeg' ? 'jpeg' : 'png';
-        if (typeof data !== 'string' || !/^[A-Za-z0-9+/]*={0,2}$/.test(data)) throw new Error('INVALID_SCREENSHOT');
+        if (typeof data !== 'string') throw new Error('INVALID_SCREENSHOT');
         if (data.length > 7 * 1024 * 1024) throw new Error('SCREENSHOT_TOO_LARGE: the encoded image exceeds the bridge limit; capture a smaller element or viewport');
-        const bytes = Buffer.from(data, 'base64');
+        const bytes = decodeCanonical(data);
         const signature = format === 'jpeg' ? [0xff, 0xd8, 0xff] : [137,80,78,71,13,10,26,10];
-        if (bytes.toString('base64') !== data || !bytes.subarray(0, signature.length).equals(Buffer.from(signature))) throw new Error('INVALID_SCREENSHOT');
+        if (!bytes?.subarray(0, signature.length).equals(Buffer.from(signature))) throw new Error('INVALID_SCREENSHOT');
         const preview = args.preview ? previewInfo(bytes, result, args.maxWidth) : {};
         exec.signal.throwIfAborted();
         const directory = join(stateDir, 'screenshots');
