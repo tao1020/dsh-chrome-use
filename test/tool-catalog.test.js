@@ -30,7 +30,10 @@ test('tiered tools isolate agents even with equal IDs, preserve definition ident
   await assert.rejects(loader.execute({ tools: names }, { ...exec, signal: AbortSignal.abort() }), /abort/i);
   await assert.rejects(loader.execute({ tools: names }, { signal: exec.signal }), /AGENT_REQUIRED/);
   assert.deepEqual(source.getAll(agent), []);
-  await Promise.all(['batch', 'batch', 'upload'].map(action => loader.execute({ tools: [action] }, exec)));
+  const [result] = await Promise.all(['batch', 'batch', 'upload'].map(action => loader.execute({ tools: [action] }, exec)));
+  assert.deepEqual(Object.keys(result).sort(), [...loader.output.schema.required].sort());
+  assert.deepEqual(result.requested, ['chrome_batch']);
+  assert.match(result.note, /next step/);
   assert.deepEqual(source.getAll(agent).map(t => t.name), ['chrome_batch', 'chrome_upload']);
   assert.deepEqual(source.getAll(other), []);
   await loader.execute({ tools: names }, exec);
