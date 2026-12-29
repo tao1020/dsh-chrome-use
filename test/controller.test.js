@@ -2620,6 +2620,97 @@ test('scrape turns field specs into one object or one object per container', asy
   assert.equal(result.matched, 1);
 });
 
+async function scrapeFixture(document) {
+  const { controller } = fixture({
+    'Runtime.evaluate': ({ expression }) => ({ result: { value: new Function('document', `return ${expression}`)(document) } }),
+  });
+  await controller.execute('claim', { tabId: 7 });
+  return (fields, options) => controller.execute('scrape', { tabId: 7, fields, ...options });
+}
+
+test('scrape keeps direct and breadth-first priority, nulls, and fresh data per call', async () => {
+  let scans = 0;
+  const scope = (values, children = []) => ({
+    querySelector(selector) {
+      if (selector === '[') throw new SyntaxError('bad selector');
+      return Object.hasOwn(values, selector) ? { textContent: values[selector] } : null;
+    },
+    querySelectorAll() { scans++; return children; },
+  });
+  const first = { shadowRoot: scope({ h1: 'shadow', a: 'first' }, [
+    { shadowRoot: scope({ b: 'deep', c: 'nested' }) },
+  ]) };
+  const scrape = await scrapeFixture({ body: scope({ h1: ' light  DOM ' }, [first, { shadowRoot: scope({ b: 'shallow' }) }]) });
+  assert.deepEqual((await scrape(['title: h1', 'other: h1'])).items, [{ title: 'light DOM', other: 'light DOM' }]);
+  assert.equal(scans, 0);
+  const fields = ['first: a', 'invalid: [', 'nested: c', 'level: b', 'direct: h1', 'absent: d', 'again: a'];
+  assert.deepEqual((await scrape(fields)).items, [{ first: 'first', invalid: null, nested: 'nested', level: 'shallow',
+    direct: 'light DOM', absent: null, again: 'first' }]);
+  first.shadowRoot = scope({ a: 'updated' });
+  assert.deepEqual((await scrape(['current: a', 'gone: c'])).items, [{ current: 'updated', gone: null }]);
+});
+
+test('scrape discovers each container once and stops as soon as its fields are found', async () => {
+  let scans = 0, extra = 0;
+  const card = name => ({
+    querySelector: () => null,
+    querySelectorAll() {
+      scans++;
+      const shadowRoot = { querySelector: () => ({ textContent: name, getAttribute: attr => `${name}-${attr}` }) };
+      return [{ shadowRoot }, { get shadowRoot() { extra++; return null; } }];
+    },
+  });
+  const scrape = await scrapeFixture({ querySelectorAll: () => [card('A'), card('B')] });
+  const result = await scrape(['title: h2', 'price: span@price'], { selector: '.card', limit: 2 });
+  assert.deepEqual(result.items, [{ title: 'A', price: 'A-price' }, { title: 'B', price: 'B-price' }]);
+  assert.equal(result.truncated, true);
+  assert.equal(extra, 0);
+  assert.equal(scans, 2);
+});
+
+test('scrape shares the 20000-node discovery budget without extending or repeating it on misses', async () => {
+  let visits = 0;
+  const host = { get shadowRoot() { visits++; return null; } };
+  const at = name => ({ querySelector: selector => selector === name ? { textContent: name } : null, querySelectorAll: () => [] });
+  const nodes = Array(19999).fill(host).concat({ shadowRoot: at('last') }, { shadowRoot: at('outside') });
+  const scrape = await scrapeFixture({ body: { querySelector: () => null, querySelectorAll: () => nodes } });
+  assert.deepEqual((await scrape(['a: missing', 'b: last', 'c: outside'])).items, [{ a: null, b: 'last', c: null }]);
+  assert.equal(visits, 19999);
+});
+
+test('scrape applies one search budget across shadow levels, including the last allowed node', async () => {
+  let beyond = 0;
+  const last = { querySelector: s => s === 'ok' ? { textContent: 'last' } : null, querySelectorAll: () => [] };
+  const child = { querySelector: () => null, querySelectorAll: () => [
+    { shadowRoot: last }, { get shadowRoot() { beyond++; return last; } },
+  ] };
+  const nodes = Array(19998).fill({}).concat({ shadowRoot: child });
+  const scrape = await scrapeFixture({ body: { querySelector: () => null, querySelectorAll: () => nodes } });
+  assert.deepEqual((await scrape(['a: absent', 'b: ok', 'c: absent'])).items, [{ a: null, b: 'last', c: null }]);
+  assert.equal(beyond, 0);
+});
+
+test('scrape does not read a detached shadow tree after a page getter replaces its host', async () => {
+  const fresh = { querySelector: () => ({ textContent: 'fresh' }) };
+  const old = { isConnected: true, querySelector: selector => selector === 'first'
+    ? { get innerText() { old.isConnected = false; host.shadowRoot = fresh; return 'initial'; } }
+    : { textContent: 'detached' } };
+  const host = { shadowRoot: old };
+  const scrape = await scrapeFixture({ body: { querySelector: () => null, querySelectorAll: () => [host] } });
+  assert.deepEqual((await scrape(['a: first', 'b: second'])).items, [{ a: 'initial', b: 'fresh' }]);
+});
+
+test('scrape discards a paused static NodeList when a later host was replaced', async () => {
+  const old = { isConnected: true, querySelector: () => ({ textContent: 'detached' }) };
+  const fresh = { querySelector: () => ({ textContent: 'fresh' }) };
+  let second = { shadowRoot: old };
+  const first = { shadowRoot: { querySelector: selector => selector === 'first'
+    ? { get innerText() { old.isConnected = false; second = { shadowRoot: fresh }; return 'initial'; } }
+    : null } };
+  const scrape = await scrapeFixture({ body: { querySelector: () => null, querySelectorAll: () => [first, second] } });
+  assert.deepEqual((await scrape(['a: first', 'b: second'])).items, [{ a: 'initial', b: 'fresh' }]);
+});
+
 test('doctor works without a tab and reports page health with one', async () => {
   const { controller } = fixture();
   assert.equal((await controller.execute('doctor', {})).attached, false);
