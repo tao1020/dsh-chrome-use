@@ -79,7 +79,9 @@ export async function runBatch(driver, { tabId, steps, stopOnNav = true, plan = 
         if (resume) return resumeClick(driver, tabId, state, input.ref, resume, signal, check);
         // Click and ordered forms acquire their own lock lazily, potentially
         // after a queue delay. Recheck the lease and protections inside it.
-        const stepOptions = plan ? { ...options, strictCheck: true } : options;
+        // A later keystroke relies on the focus established by browser input.
+        const orderedInput = action === 'fill' && steps.slice(index + 1).some(step => step.action === 'key' || step.action === 'paste');
+        const stepOptions = { ...options, ...(plan && { strictCheck: true }), ...(orderedInput && { orderedInput }) };
         const nested = options.withInput ? { ...stepOptions, withInput: work => options.withInput(async () => {
           await authorize();
           if (when) await assertNow(when);

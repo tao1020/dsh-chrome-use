@@ -96,7 +96,9 @@ DSH_CHROME_USE_PORT=18793 DSH_CHROME_USE_NAME=Codex dsh
 
 ### 填写后核对完整值
 
-`chrome_fill` 和逐项填写直接聚焦字段，不再先点击坐标。输入一次后只重复读取，清空也会检查。字段截断、格式转换或延迟过长都可能导致核对失败。请先检查页面，不要直接重放或继续提交。核对只代表读取时的值，不能保证网站稍后不会撤销修改。
+chrome_fill 默认使用 auto。页面没有焦点时，主文档的普通文本框优先后台填写；页面已有焦点、控件需要真实输入、顺序表单或批处理中后续要按键时，保留浏览器输入。后台填写不会聚焦目标，后续不要直接发按键。需要真实键盘事件时，先指定 mode="foreground"。mode="background" 仅用于主文档普通文本框，不抢焦点，不回退到键盘。不确定是否写入时，先核对，不能自动重试。用 chrome_wait 的 readySelector 等待目标稳定且中心未被遮挡，或用 layers=true 查看弹窗与侧栏（最多 20 个，顺序仅供参考）。
+
+使用浏览器输入时，`chrome_fill` 和逐项填写直接聚焦字段，不再先点击坐标。输入一次后只重复读取，清空也会检查。字段截断、格式转换或延迟过长都可能导致核对失败。请先检查页面，不要直接重放或继续提交。核对只代表读取时的值，不能保证网站稍后不会撤销修改。
 
 请先更新扩展。新宿主会拒绝把 `fill`、`fill_many` 或包含它们的批次交给不支持 `verified-fill-v1` 的旧扩展。独立批量模式仍使用原生设置器，遇到需要键盘输入的字段时会在写入前转为逐项填写。
 
@@ -130,11 +132,19 @@ DSH_CHROME_USE_PORT=18793 DSH_CHROME_USE_NAME=Codex dsh
 
 `chrome_click` 可用 ref 或视口 CSS 坐标二选一，例如 `{"tabId":7,"x":120,"y":240}`。坐标走可信鼠标输入，可能激活标签页；不要直接使用缩放截图的像素。滚动或布局变化后重新定位。action_diff 和 test_report 同样支持坐标单击。
 
-`chrome_feishu_bitable` 仅在 Harness 端提供。升级扩展和宿主，白名单允许 feishu_bitable、claim。通过本机安全启动环境配置 DSH_CHROME_USE_FEISHU_USER_ACCESS_TOKEN（飞书开放平台 user_access_token，不是浏览器 Cookie；过期需自行更新，勿粘贴到聊天或提交）。应用和用户须有目标表的记录读取、字段读取及新增权限；知识库地址还需读取节点权限。授权身份可能与网页登录账号不同。先 claim 带 table 参数的中国站 /base/ 或 /wiki/ 标签页。
+`chrome_feishu_bitable` 仅在 Harness 端提供。升级扩展和宿主，白名单允许 feishu_bitable、claim。通过本机安全启动环境配置 DSH_CHROME_USE_FEISHU_USER_ACCESS_TOKEN（飞书开放平台 user_access_token，不是浏览器 Cookie；过期需自行更新，勿粘贴到聊天或提交）。应用和用户须有目标表的记录读取、字段读取权限，写入时还需相应的新增或更新权限；知识库地址还需读取节点权限。授权身份可能与网页登录账号不同。先 claim 带 table 参数的中国站 /base/ 或 /wiki/ 标签页。
 
 1. 每次带 tabId。op=read 按 URL 视图读取（无 view 时读全表），limit 默认 20，最多 100；hasMore 时沿用 pageToken。op=locate 传 recordId、field（准确列名），返回字段 ID、值和可用的记录链接。空单元格返回 null；这是逻辑地址，不会移动鼠标。
+   用 `op=fields` 查看字段类型、公式和关联元信息。筛选示例：`{"op":"read","tabId":7,"filter":{"conjunction":"and","conditions":[{"field":"日期","operator":"is","value":["Today"]}]}}`。人员传 `open_id` 数组。筛选作用于底表，不限于当前视图。
 2. 先检查重复，再传 `{"tabId":7,"op":"preview","records":[{"名称":"示例","数量":2}]}`。最多 100 行、128000 字节，支持文本、数字、日期（毫秒时间戳）、已有单选项和复选框，不支持人员、附件、公式。追加到底表而非插入视图空行，可能触发表内自动化。
-3. 展示预览并获用户明确同意后，60 秒内仅传 tabId、op=apply 和 previewId。预览绑定当前 Agent、标签页、表和字段，仅用一次。按新增 ID 回读比对提交字段；只有 verified 表示通过。mismatch、unknown、unverified 不要重新追加；用 op=verify 传原 records 与对应顺序的 recordIds 只读复核，无 ID 时先查询。新预览不会自动排除已有行。
+   更新时增加 `"recordIds":["recExample"]`，每行对应一个不同的记录 ID。省略此参数就是追加。核对 `operation` 和新旧值。提交前会复查原值，但无法排除复查与提交之间的外部并发修改。
+3. 展示预览并获用户明确同意后，60 秒内仅传 tabId、op=apply 和 previewId。预览绑定当前 Agent、标签页、表和字段，仅用一次。按记录 ID 回读比对提交字段；只有 verified 表示通过。partial、mismatch、unknown、unverified 不要重试；用 op=verify 传原 records 与对应顺序的 recordIds 只读复核，无 ID 时先查询。新预览不会自动排除已有行。
+
+#### 飞书自动化工作流（实验性）
+
+在飞书中国站打开目标工作流并用 chrome_claim 占用标签页。chrome_feishu_workflow 只处理当前工作流，不执行或重跑。list 和 logs 只返回已渲染的条目；inspect 读取可见节点、条件和时间。diagnose 默认查可见的最近一次失败；可传 startTime（YYYY-MM-DD 或 YYYY-MM-DD HH:mm:ss）。找不到唯一记录时，先手动调整日志范围。
+
+只允许调整明确已启用、没有草稿的每日定时。preview 传 time（HH:mm），展示前后时间并获得明确同意。60 秒内用原 tabId 和 previewId 调用 apply 一次。submitted 不是成功。等页面确认保存，确认没有未保存内容再刷新，用同一 previewId 调 verify。只有 verified 表示重新加载后匹配。超时或 unknown 时只核对，不重试。
 
 ### 飞书文档：读取、导出与实验性编辑
 
@@ -371,6 +381,12 @@ For a frozen `chrome_content` read, pass `contentId: "new"` and optionally a sel
 #### Canvas clicks and Feishu Base
 
 Use chrome_click with ref or viewport CSS x/y, never both. Coordinate clicks use trusted input. For chrome_feishu_bitable configure DSH_CHROME_USE_FEISHU_USER_ACCESS_TOKEN securely on the host, claim a China Base/wiki tab with table in its URL and use read or locate (recordId + field, not a visual click). Preview up to 100 scalar records, obtain explicit approval, then apply the previewId once within 60 seconds. Only verified means readback matched. Never replay uncertain writes; verify with records and recordIds. This is not browser-session authorization.
+
+Use `fields` for formula and relation metadata. A `read` filter targets the underlying table, not the current view. Supply distinct `recordIds` in row order for `preview` updates; omitting IDs appends. A pre-write comparison cannot eliminate external races.
+
+`chrome_feishu_workflow` (experimental, Harness only) lists mounted workflows, inspects visible nodes and diagnoses visible failed runs. For a clean, enabled daily timer, preview `time` (HH:mm), obtain approval and apply once. After save confirmation, reload when safe and verify with the same preview ID within 60 seconds. No workflow execution.
+
+Use `chrome_wait` with `readySelector` for an unobstructed stable target or `layers: true` for overlay hints. `chrome_fill` defaults to background native text input on unfocused pages when eligible. Focused pages, ordered forms and fill-before-key chains retain real input. Background fills do not focus a field; request foreground mode up front if trusted events or subsequent keystrokes are needed. Never retry an uncertain write.
 
 #### Feishu documents: reading, export and experimental editing
 

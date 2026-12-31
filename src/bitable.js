@@ -52,11 +52,64 @@ function equalCell(actual, expected) {
     actual.map(v => v.text).join('') === expected;
 }
 
-async function verify(api, ids, rows) {
-  if (ids.length !== rows.length || new Set(ids).size !== ids.length || ids.some(id => !validId(id, 'rec'))) invalid('expected one distinct record ID per row');
+function describeField({ field_id: fieldId, field_name: field, type, ui_type: uiType, is_primary: isPrimary, property }) {
+  const safe = {};
+  // Avoid returning external data-source configuration or embedded URLs.
+  for (const key of ['formula_expression', 'table_id', 'table_name', 'back_field_name', 'back_field_id',
+    'multiple', 'formatter', 'date_formatter', 'auto_fill']) {
+    const value = property?.[key];
+    if (typeof value === 'string') safe[key] = /https?:\/\//i.test(value) ? '[redacted URL]' : value;
+    else if (typeof value === 'boolean') safe[key] = value;
+  }
+  if (Array.isArray(property?.options)) safe.options = property.options.map(({ id, name }) => ({ id, name }));
+  return { fieldId, field, type, uiType, isPrimary, property: safe };
+}
+
+function searchFilter(filter) {
+  if (!['and', 'or'].includes(filter?.conjunction) || !Array.isArray(filter.conditions) ||
+      !filter.conditions.length || filter.conditions.length > 50 || Buffer.byteLength(JSON.stringify(filter)) > 128000) invalid('invalid filter');
+  const operators = ['is', 'isNot', 'contains', 'doesNotContain', 'isEmpty', 'isNotEmpty',
+    'isGreater', 'isGreaterEqual', 'isLess', 'isLessEqual'];
+  const conditions = filter.conditions.map(({ field, operator, value = [] }) => {
+    const empty = operator === 'isEmpty' || operator === 'isNotEmpty';
+    if (typeof field !== 'string' || !field.trim() || field.length > 256 || !operators.includes(operator) ||
+        !Array.isArray(value) || value.length > 50 || empty !== (value.length === 0) ||
+        value.some(v => typeof v !== 'string' || !v.trim())) invalid('invalid filter condition');
+    return { field_name: field, operator, value };
+  });
+  return { conjunction: filter.conjunction, conditions };
+}
+
+function checkIds(ids, rows) {
+  if (!Array.isArray(ids) || ids.length !== rows.length || new Set(ids).size !== ids.length ||
+      ids.some(id => !validId(id, 'rec'))) invalid('expected one distinct record ID per row');
+}
+
+async function readById(api, ids) {
   const result = await api('/records/batch_get', { record_ids: ids });
+  const records = new Map();
   if (!Array.isArray(result.records)) invalid('record readback unavailable');
-  const records = new Map(result.records.map(r => [r.record_id, r.fields]));
+  for (const { record_id: id, fields } of result.records) {
+    if (!ids.includes(id) || records.has(id) || !fields || typeof fields !== 'object' || Array.isArray(fields)) invalid('invalid record readback');
+    records.set(id, fields);
+  }
+  return records;
+}
+
+async function snapshot(api, ids, rows) {
+  const records = await readById(api, ids);
+  if (records.size !== ids.length) invalid('update record missing or inaccessible');
+  const before = rows.map((row, i) => {
+    const fields = records.get(ids[i]);
+    return Object.fromEntries(Object.keys(row).map(key => [key, Object.hasOwn(fields, key) ? fields[key] : null]));
+  });
+  if (Buffer.byteLength(JSON.stringify(before)) > 128000) invalid('old values exceed 128 KB; reduce batch size');
+  return before;
+}
+
+async function verify(api, ids, rows) {
+  checkIds(ids, rows);
+  const records = await readById(api, ids);
   const differences = [];
   ids.forEach((id, i) => {
     const fields = records.get(id);
@@ -66,19 +119,45 @@ async function verify(api, ids, rows) {
   return { status: differences.length ? 'mismatch' : 'verified', recordIds: ids, differences };
 }
 
+async function dispatch(api, plan, previewId) {
+  const { rows, recordIds } = plan;
+  let ids = recordIds;
+  let acknowledged;
+  let partial = false;
+  try {
+    const endpoint = recordIds ? '/records/batch_update' : `/records/batch_create?client_token=${previewId}`;
+    const records = rows.map((fields, i) => recordIds ? { record_id: ids[i], fields } : { fields });
+    const result = await api(endpoint, { records });
+    acknowledged = result.records.map(record => record.record_id);
+    ids ??= acknowledged;
+    partial = !!recordIds && (acknowledged.length !== ids.length || !ids.every(id => acknowledged.includes(id)));
+    const readback = await verify(api, ids, rows);
+    if (partial) {
+      return { ...readback, status: 'partial', readbackStatus: readback.status, acknowledged, actionSent: true,
+        note: 'Incomplete update acknowledgment. Do not replay; inspect each record.' };
+    }
+    return readback;
+  } catch {
+    return { status: partial ? 'partial' : acknowledged ? 'unverified' : 'unknown', recordIds: ids, acknowledged, actionSent: true,
+      note: 'Do not replay. Inspect records before any further write.' };
+  }
+}
+
 export function createBitable(bridge, { send = fetch, env = process.env } = {}) {
   const plans = new Map();
+  const updating = new Set();
   return async (args, { agent, signal }) => {
     const { tabId, op, records, previewId } = args;
     const token = env.DSH_CHROME_USE_FEISHU_USER_ACCESS_TOKEN;
     if (!token) invalid('configure DSH_CHROME_USE_FEISHU_USER_ACCESS_TOKEN on the host, never in chat');
     if (!agent?.id) invalid('agent identity required');
     if (records) checkRows(records);
+    if (op === 'preview' && args.recordIds !== undefined) checkIds(args.recordIds, records);
     for (const [id, plan] of plans) if (plan.expires <= Date.now()) plans.delete(id);
     const target = async () => targetOf((await bridge.call('bitable_target', { tabId }, agent.id, signal)).url);
     const current = await target();
     const binding = JSON.stringify([agent.id, tabId, current]);
-    const plan = plans.get(previewId);
+    const plan = op === 'apply' ? plans.get(previewId) : undefined;
     if (op === 'apply' && plan?.binding !== binding) invalid('missing, expired, consumed or wrong-target preview');
     const call = (path, body) => request(send, token, signal, path, body);
     let app = current.node;
@@ -91,19 +170,30 @@ export function createBitable(bridge, { send = fetch, env = process.env } = {}) 
     if (op === 'read') {
       const params = new URLSearchParams({ page_size: args.limit ?? 20 });
       if (args.pageToken) params.set('page_token', args.pageToken);
-      const data = await api(`/records/search?${params}`, current.view ? { view_id: current.view } : {});
+      // Feishu ignores view_id with explicit filters; never imply a view intersection.
+      const filtered = args.filter !== undefined;
+      if (filtered) params.set('user_id_type', 'open_id');
+      const body = filtered ? { filter: searchFilter(args.filter) } : current.view ? { view_id: current.view } : {};
+      const data = await api(`/records/search?${params}`, body);
       if (!Array.isArray(data.items) || (data.has_more && !data.page_token)) invalid('incomplete record page');
-      return { records: data.items, hasMore: !!data.has_more, pageToken: data.page_token };
+      return { scope: current.view && !filtered ? 'view' : 'table', records: data.items, hasMore: !!data.has_more, pageToken: data.page_token };
     }
     if (op === 'verify') return verify(api, args.recordIds, records);
     const fields = new Map();
     let page = '';
     for (let i = 0; i < 10; i++) {
       const data = await api(`/fields?page_size=100${page}`);
-      for (const f of data.items) fields.set(f.field_name, f);
+      if (!Array.isArray(data.items)) invalid('invalid field metadata');
+      for (const f of data.items) {
+        if (!f?.field_name || fields.has(f.field_name)) invalid('invalid or duplicate field metadata');
+        fields.set(f.field_name, f);
+      }
       if (!data.has_more) break;
       if (!data.page_token || i === 9) invalid('incomplete field metadata');
       page = `&page_token=${encodeURIComponent(data.page_token)}`;
+    }
+    if (op === 'fields') {
+      return { tableId: current.table, fields: [...fields.values()].map(describeField) };
     }
     if (op === 'locate') {
       const field = fields.get(args.field);
@@ -121,30 +211,46 @@ export function createBitable(bridge, { send = fetch, env = process.env } = {}) 
       if (!validId(field?.field_id, 'fld') || typeof value !== expected ||
           (field.type === 5 && !Number.isSafeInteger(value)) ||
           (field.type === 3 && !field.property?.options?.some(o => o.name === value))) invalid('unknown field, unsupported type or invalid value');
-      columns.set(key, [field.field_id, field.type]);
+      columns.set(key, [field.field_id, field.type, field.type === 3 ? field.property.options : null]);
     }
     const schema = JSON.stringify([...columns]);
     if (op === 'apply') {
-      if (schema !== plan.schema || app !== plan.app || JSON.stringify([agent.id, tabId, await target()]) !== binding ||
-          plans.get(previewId) !== plan || plan.expires <= Date.now()) invalid('preview changed or expired');
-      signal.throwIfAborted();
-      plans.delete(previewId);
-      let ids;
+      if (schema !== plan.schema || app !== plan.app) invalid('preview changed or expired');
+      const { keys } = plan;
+      if (keys.some(key => updating.has(key))) invalid('update already in progress; inspect records');
+      keys.forEach(key => updating.add(key));
       try {
-        const result = await api(`/records/batch_create?client_token=${previewId}`, { records: plan.rows.map(fields => ({ fields })) });
-        ids = result.records.map(record => record.record_id);
-        return await verify(api, ids, plan.rows);
-      } catch {
-        return { status: ids ? 'unverified' : 'unknown', recordIds: ids, actionSent: true, note: 'Do not replay. Inspect records before any further write.' };
+        if (plan.recordIds) {
+          const latest = await snapshot(api, plan.recordIds, plan.rows);
+          if (JSON.stringify(latest) !== JSON.stringify(plan.before)) {
+            plans.delete(previewId);
+            invalid('old values changed; preview again');
+          }
+        }
+        if (JSON.stringify([agent.id, tabId, await target()]) !== binding ||
+            plans.get(previewId) !== plan || plan.expires <= Date.now()) invalid('preview changed or expired');
+        signal.throwIfAborted();
+        plans.delete(previewId);
+        // A second approved snapshot must not replay a write whose outcome is uncertain.
+        for (const [id, other] of plans) if (other.keys.some(key => keys.includes(key))) plans.delete(id);
+        return await dispatch(api, plan, previewId);
+      } finally {
+        keys.forEach(key => updating.delete(key));
       }
     }
+    const recordIds = args.recordIds;
+    const keys = recordIds?.map(id => `${app}/${current.table}/${id}`) ?? [];
+    const before = recordIds ? await snapshot(api, recordIds, records) : undefined;
+    if (keys.some(key => updating.has(key))) invalid('update already in progress; inspect records');
     if (plans.size >= 32) invalid('too many active previews');
     const id = randomUUID();
     const expires = Date.now() + 60000;
-    plans.set(id, { binding, app, schema, rows: structuredClone(records), expires });
+    plans.set(id, { binding, app, schema, keys, ...structuredClone({ rows: records, recordIds, before }), expires });
     const timer = setTimeout(() => plans.delete(id), 60000);
     timer.unref();
     return { status: 'preview', previewId: id, expires, tableId: current.table, count: records.length, records,
-      note: 'Append to the underlying table, not just the view. Check for duplicates and obtain explicit approval before apply.' };
+      operation: recordIds ? 'update' : 'append', recordIds, before,
+      note: recordIds ? 'Update the listed records in the underlying table. Review old and new values and obtain explicit approval before apply.' :
+        'Append to the underlying table, not just the view. Check for duplicates and obtain explicit approval before apply.' };
   };
 }

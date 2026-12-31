@@ -897,6 +897,12 @@ async function integration() {
   check(afterDom.clicks.length === 1 && !afterDom.clicks[0].trusted && afterDom.clicks[0].visibility === 'hidden',
     'exactly one DOM click must reach the hidden tab');
   const pickRef = async name => (await action('find', { tabId: backgroundTab, name })).elements[0]?.ref;
+  const hiddenFill = await action('fill', { tabId: backgroundTab, ref: await pickRef('测试姓名'), text: '10:02' });
+  const hiddenValue = (await action('evaluate', { tabId: backgroundTab,
+    expression: `document.visibilityState === 'hidden' && document.querySelector('#name').value === '10:02' && document.activeElement !== document.querySelector('#name')`,
+  })).value;
+  check(hiddenFill.mode === 'background' && hiddenValue && await getActiveTab() === tabId,
+    'default fill must leave a background text field unfocused and the original tab active');
   await action('select', { tabId: backgroundTab, ref: await pickRef('下拉选择'), value: 'b' });
   const scroll = await action('scroll_to', { tabId: backgroundTab, selector: '#scroll-target' });
   await action('upload', { tabId: backgroundTab, ref: await pickRef('普通文件选择'), path: join(root, 'test', 'fixtures', 'page.html') });

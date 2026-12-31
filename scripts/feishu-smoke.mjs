@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { feishuEditPage } from '../extension/feishu-edit-page.js';
+import { feishuFlowPage } from '../extension/feishu-flow-page.js';
 import { feishuPageEntry } from '../extension/feishu.js';
 import { verifyFeishuEdit } from '../extension/feishu-edit.js';
 import { renderFeishuMarkdown } from '../extension/feishu-markdown.js';
@@ -130,6 +131,45 @@ async function exercise(cdp, url) {
   assert.equal(verifyFeishuEdit({ op: 'create', draft, before: [], index: 0 }, snapshot), true, JSON.stringify(snapshot));
   assert.equal((await edit('initial', { title, text: draft.text, html: draft.html })).sent, false);
   assert.equal(await evaluate('events.length'), 5);
+
+  // Exercise the serialized adapter against real DOM events, never a remote tenant.
+  const address = 'https://fixture.feishu.cn/wiki/demo?table=wkf1';
+  const flow = input => evaluate(`(location => (${feishuFlowPage})(${JSON.stringify({ ...input, url: address })}))({href:${JSON.stringify(address)}})`, executionContextId);
+  await evaluate(`{
+    document.body.innerHTML = '<div class=workflow-builder-header><span role=status>已启用</span><button id=save disabled>保存并启用</button></div>' +
+      '<div><div id=timer class=bitable-workflow-builder-canvas-engine-step-node-content-top-main-title>定时触发</div>' +
+      '<div id=summary class=main-descWrapper>2026-10-15 10:00 每天重复</div></div>' +
+      '<div class=workflow-panel hidden>设置触发时间<input placeholder="hh:mm" value="10:00"></div>' +
+      '<button id=logs>运行日志</button><div id=panel hidden><div>运行失败' +
+      '<div class="bitable-automation-flow-log-table-cell bitable-automation-flow-log-table-startTime">2026-12-31 10:00:06</div>' +
+      '<button id=details>详情</button></div><div id=branch hidden>多分支（Switch）</div>' +
+      '<div><div id=leaf hidden>发送飞书群消息</div><div id=reason hidden>接口返回错误：{"code":11233,"msg":"chat rate limit"}</div></div></div>';
+    const get = id => document.getElementById(id);
+    const input = document.querySelector('input');
+    window.saves = 0;
+    get('timer').onclick = () => { input.parentElement.hidden = false; };
+    input.oninput = () => { get('save').disabled = false; };
+    get('save').onclick = () => {
+      window.saves++; get('save').disabled = true; input.parentElement.hidden = true;
+      get('summary').textContent = '2026-10-15 ' + input.value + ' 每天重复';
+    };
+    get('leaf').className = get('branch').className = 'bitable-automation-flow-log-collapse-step-header-container';
+    for (const [id, next] of [['logs','panel'], ['details','branch'], ['branch','leaf'], ['leaf','reason']]) {
+      get(id).onclick = () => { get(next).hidden = false; };
+    }
+  }`);
+  const time = '10:02';
+  const preview = await flow({ op: 'preview', time });
+  assert.equal(preview.before, '10:00', JSON.stringify(preview));
+  const input = { time, expected: preview.expected };
+  assert.equal((await flow({ op: 'apply', ...input })).filled, true);
+  assert.equal(await evaluate('window.saves'), 0);
+  assert.equal((await flow({ op: 'commit', ...input })).dispatched, true);
+  assert.equal((await flow({ op: 'commit', ...input })).ok, false);
+  assert.equal((await flow({ op: 'verify', ...input })).verified, true);
+  const run = await flow({ op: 'diagnose', startTime: '2026-12-31' });
+  assert.equal(run.error?.code, 11233, JSON.stringify(run));
+  assert.equal(await evaluate('window.saves'), 1);
 }
 
 async function endpoint(profile) {
@@ -176,7 +216,7 @@ try {
     }
   }
   await exercise(cdp, `http://127.0.0.1:${server.address().port}/docx/local`);
-  console.log('feishu smoke: conflict, replace, append, ignored paste, create, title, body and readback passed');
+  console.log('feishu smoke: conflict, replace, append, ignored paste, create, title, body readback, workflow timing and diagnosis passed');
 } finally {
   socket?.close();
   server.close();

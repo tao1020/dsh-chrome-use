@@ -10,7 +10,8 @@ import { diffEntries } from './observe-diff.js';
 import { clearBaseline, projectSnapshot } from './ax-delta.js';
 import { clearContent, readContent, readSnapshotText } from './content-pages.js';
 import { pasteOnce } from './paste-once.js';
-import { fillMain, writeOnce } from './verified-fill.js';
+import { canFillBackground, fillBackground, fillMain, writeOnce } from './verified-fill.js';
+import { waitReady } from './wait-ready.js';
 import { remember, secretMask, maskOutput, responsePrefix } from './private-echo.js';
 import { bodyBytes, isTextResponse, responseText } from './network-body.js';
 import { capturePreview } from './visual-preview.js';
@@ -27,6 +28,7 @@ import { readClipboardText } from './tab-reference.js';
 import { t } from './i18n.js';
 import { clearFeishu, feishuPageEntry, parseFeishuPageUrl, pageFeishuRead } from './feishu.js';
 import { editFeishu } from './feishu-edit.js';
+import { runFeishuFlow } from './feishu-flow.js';
 
 export function pageUrl(value) {
   const url = new URL(value);
@@ -334,7 +336,7 @@ export async function bounded(promise, signal, label, milliseconds = 7000) {
 // Feishu reads/exports are in this set because they may scroll a virtualized
 // document and request its images. The guard confirms protected origins and
 // enforces the emergency pause before any of those side effects.
-const MUTATING_ACTIONS = new Set(['click', 'fill', 'fill_many', 'select', 'key', 'paste', 'upload', 'drag', 'batch', 'feishu_read', 'feishu_export', 'feishu_edit', 'bitable_target', 'workflow_page', 'table_page']);
+const MUTATING_ACTIONS = new Set(['click', 'fill', 'fill_many', 'select', 'key', 'paste', 'upload', 'drag', 'batch', 'feishu_read', 'feishu_export', 'feishu_edit', 'feishu_workflow', 'bitable_target', 'workflow_page', 'table_page']);
 const PROTECTION_MS = 15 * 60 * 1000;
 const OBSERVED_ACTIONS = new Set(['click', 'fill', 'fill_many', 'select', 'key', 'upload', 'drag', 'scroll', 'scroll_to', 'evaluate']);
 
@@ -1932,7 +1934,7 @@ export class BrowserController {
       for (const [index, field] of args.fields.entries()) {
         signal.throwIfAborted();
         try {
-          const result = await this.execute('fill', { tabId, ...field }, signal, options);
+          const result = await this.execute('fill', { tabId, ...field }, signal, { ...options, orderedInput: true });
           if (result.dialog) return { tabId, mode: 'ordered', completed: false, fields, stoppedAt: index, dialog: result.dialog };
           fields.push({ index, status: 'filled' });
         } catch (error) {
@@ -2572,7 +2574,18 @@ export class BrowserController {
     if (action === 'click' || action === 'fill') {
       const point = action === 'click' && args.x !== undefined;
       const urlRevision = attachment.urlRevision;
-      if (!point && this.isFrameRef(tabId, args.ref)) return this.frameAct(tabId, action, args, signal, options);
+      const filling = action === 'fill';
+      const auto = filling && (!args.mode || args.mode === 'auto');
+      let background = filling && args.mode === 'background';
+      const frame = !point && this.isFrameRef(tabId, args.ref);
+      if (frame && background) throw new Error('FRAME_UNSUPPORTED: background fill requires a main-frame ref');
+      // Decide before reveal: revealing a hidden tab defeats background input. An
+      // already focused document retains trusted events for controlled editors.
+      const unfocused = auto && (await cdp('Runtime.evaluate', { expression: 'document.hasFocus()', returnByValue: true })).result?.value === false;
+      if ((filling && args.mode === 'foreground') || (frame && unfocused)) {
+        await this.perform('activate', { tabId }, signal);
+      }
+      if (frame) return this.frameAct(tabId, action, args, signal, options);
       // In foreground mode the documented path is a real mouse click: running
       // the in-page click too would make the model's only observe signal a
       // second, invisible click. In background mode it is the whole point.
@@ -2585,22 +2598,44 @@ export class BrowserController {
         if (options.withInput) return options.withInput(() => this.perform(action, args, signal, { ...options, inputLocked: true }));
       }
       // Hidden tabs can acknowledge mouse events without delivering them to the page.
-      await this.reveal(tabId, signal);
+      if (!background && !unfocused) await this.reveal(tabId, signal);
       const objectId = point ? null : await this.element(tabId, args.ref, signal);
       try {
+        if (unfocused) {
+          // This probe cannot write. Once a setter or keyboard action starts,
+          // rejection, timeout or a detached node must never trigger fallback.
+          const probe = await cdp('Runtime.callFunctionOn', { objectId, returnByValue: true,
+            functionDeclaration: `function() {
+              if (!this.isConnected || this.ownerDocument !== document) return 'stale';
+              return (${canFillBackground})(this) ? 'background' : 'typing';
+            }`,
+          });
+          const route = probe.result?.value;
+          if (probe.exceptionDetails || !['background', 'typing'].includes(route)) throw new Error('STALE_ELEMENT: cannot determine fill mode');
+          background = route === 'background' && !options.orderedInput;
+          if (!background) {
+            await this.perform('activate', { tabId }, signal);
+            await this.reveal(tabId, signal);
+          }
+          if (this.attached.get(tabId) !== attachment || attachment.urlRevision !== urlRevision || attachment.revision !== revisionAtLookup) {
+            throw new Error('PAGE_CHANGED: fill target changed before input');
+          }
+        }
         let position;
         if (point) {
           const { cssVisualViewport: viewport } = await cdp('Page.getLayoutMetrics');
           if (!(args.x < viewport?.clientWidth && args.y < viewport?.clientHeight)) throw new Error('INVALID_ARGUMENT: click outside viewport');
           position = { x: args.x, y: args.y };
-        } else {
+        } else if (!background) {
           const location = await cdp('Runtime.callFunctionOn', { objectId, returnByValue: true, functionDeclaration: POINT_FN });
           if (location.exceptionDetails) throw new Error(clip(location.exceptionDetails.exception?.description ?? 'ELEMENT_ERROR'));
           position = location.result.value;
         }
         if (action === 'fill') {
-          const textField = ['INPUT', 'TEXTAREA'].includes(position.tag) && !position.readOnly && !['file', 'checkbox', 'radio', 'submit', 'button', 'hidden'].includes(position.type);
-          if (!textField && !position.editable) throw new Error('NOT_TEXT_INPUT');
+          if (!background) {
+            const textField = ['INPUT', 'TEXTAREA'].includes(position.tag) && !position.readOnly && !['file', 'checkbox', 'radio', 'submit', 'button', 'hidden'].includes(position.type);
+            if (!textField && !position.editable) throw new Error('NOT_TEXT_INPUT');
+          }
           const state = this.attached.get(tabId);
           const saved = state?.refs.get(args.ref);
           const { revision, urlRevision } = state;
@@ -2611,6 +2646,10 @@ export class BrowserController {
           };
           await this.guard(tabId, 'fill', signal);
           check();
+          if (background) {
+            await fillBackground(cdp, objectId, args.text, check, auto);
+            return { tabId, action, mode: 'background', completed: true };
+          }
           if (position.type === 'password') this.rememberSecret(tabId, args.text);
           await fillMain(cdp, objectId, args.text, NATIVE_VALUE_INPUT.has(position.type), check, signal, sleep);
           return { tabId, action, button: 'left', count: 1, completed: true };
@@ -2784,6 +2823,20 @@ export class BrowserController {
       if (args.changed && args.gone) throw new Error('WAIT_CONDITION: changed and gone cannot be combined');
       if (args.changed && !args.selector && !args.ref) throw new Error('WAIT_CONDITION: changed needs selector or ref to know what to watch');
       const conditions = [args.ref, args.selector, args.text, args.urlContains, args.predicate, args.networkIdle ? 'network' : undefined].filter(value => value !== undefined);
+      if (args.readySelector !== undefined || args.layers) {
+        if (asserting || conditions.length || args.gone || args.changed) {
+          throw new Error('WAIT_CONDITION: readySelector/layers cannot be combined with other conditions');
+        }
+        const check = () => {
+          signal.throwIfAborted();
+          if (attachment !== this.attached.get(tabId) || attachment.detached || attachment.revision !== revisionAtLookup || attachment.urlRevision !== urlRevision) {
+            throw new Error('PAGE_CHANGED: take a fresh snapshot');
+          }
+        };
+        const urlRevision = attachment.urlRevision;
+        const release = objectId => this.command(tabId, 'Runtime.releaseObject', { objectId }, AbortSignal.timeout(1000)).catch(() => {});
+        return waitReady(args, cdp, check, release, signal, sleep);
+      }
       if (conditions.length !== 1) throw new Error('WAIT_CONDITION: give exactly one of ref, selector, text, urlContains, predicate or networkIdle');
       const timeout = args.timeoutMs ?? (asserting ? 0 : 5000);
       const started = Date.now();
@@ -2962,6 +3015,7 @@ export class BrowserController {
     if (action === 'feishu_read') return this.readFeishu(tabId, args, cdp, signal, tabInfo, attachment);
     if (action === 'feishu_export') return this.exportFeishu(tabId, args, cdp, signal, tabInfo, attachment);
     if (action === 'feishu_edit') return editFeishu({ controller: this, args, cdp, signal, tabInfo, attachment, options, bounded, sleep });
+    if (action === 'feishu_workflow') return runFeishuFlow({ controller: this, args, cdp, signal, tabInfo, attachment, options });
     if (action === 'scrape') {
       if (!Array.isArray(args.fields) || !args.fields.length) throw new Error('SCRAPE_FIELDS: give 1-30 field specs like "title: h1" or "link: a@href"');
       const specs = args.fields.map(raw => {
