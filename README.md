@@ -88,11 +88,11 @@ DSH_CHROME_USE_PORT=18793 DSH_CHROME_USE_NAME=Codex dsh
 
 增量快照需要显式开启。首次调用 `chrome_snapshot` 传 `baselineId: "new"`，保留完整元素和返回的 `baselineId`。只有手上仍有这些行时，才按原范围传回最新编号。收到 `elements` 就全量替换；收到 `delta` 先核对 `from`，把表格展开成对象数组，按顺序执行 `rows.splice(at, remove, ...insert)`，再核对行数 `count`。其他元数据以新回复为准。编号不匹配、缺行或丢失回复时重新传 `"new"`。每个标签页只保留一份基线，最长 60 秒；旧扩展、超限或页面不完整时可能只返回全量。增量只比较本次可见的行，不代表整页未变。续页用 `snapshotId`，不要同时传 `baselineId`。
 
-### 按需加载工具（可选）
+### 按需查询工具
 
-默认静态注册全部工具。支持按 Agent 查询工具清单的 DSH 原生工具宿主可设置 `DSH_CHROME_USE_TOOL_MODE=tiered`。首次提供 18 个常用工具和 `chrome_load_tools`。加载器的 `tools` 枚举列出其余可选短名。例如，传 `{"tools":["batch","fill_many","select"]}`，从**下一步**开始按原名调用。加载本身不操作浏览器，也不会绕过部署白名单或宿主限制。不同 Agent 互不影响，重新创建 Agent 后需要重新加载。
+默认用 `chrome_help({})` 列出可用操作。传入 `{"name":"snapshot"}` 查看单项说明和参数。用 `chrome_call({name:"snapshot",args:{tabId:123}})` 调用。查询和调用都不会扩大下一步的工具清单。
 
-加载额外工具需要一次调用。经常使用全部工具、宿主清单固定或不支持动态声明时，保留默认模式。缺少 `tools.include` 时自动使用静态注册；取消环境变量也能恢复静态模式。不需要升级扩展。
+默认模式下，外层审批和日志记录的是 `chrome_call`。如果按原工具名分别审批，请设置 `DSH_CHROME_USE_TOOL_MODE=static`。设为 `tiered` 时，首次提供 18 个常用工具和 `chrome_load_tools`，按短名加载的工具从下一步起可用。旧宿主缺少必要接口时，插件自动注册全部原名工具。无需更新浏览器扩展。
 
 ### 填写后核对完整值
 
@@ -405,7 +405,7 @@ Supply either `markdown` or `path`. Use only explicitly authorized absolute file
 
 After explicit approval, apply once within 60 seconds of preview using only `op="apply"`, the original `tabId` and `previewId`. Success requires both a save signal and matching readback. On `partial`, `unknown` or timeout, inspect the document without replaying the edit. Deletion, comments, annotations, moves, attachment downloads, folder and subtree operations remain unsupported. Do not bypass restrictions with `chrome_fill`, `chrome_evaluate`, `chrome_cdp` or `lark-cli`.
 
-Optional native DSH hosts with per-Agent registry queries can set `DSH_CHROME_USE_TOOL_MODE=tiered`. Use `chrome_load_tools` with short names from its enum; the original tools become available on the next step subject to host restrictions. Loading costs a call and does not execute a browser action. Leave unset for static registration, especially on fixed-list hosts. Missing `tools.include` also falls back to static registration.
+By default, use `chrome_help({})` to list actions, `chrome_help({name:"snapshot"})` for one schema and `chrome_call({name:"snapshot",args:{tabId:123}})` to run it. The SDK stays fixed. Set `DSH_CHROME_USE_TOOL_MODE=static` for all original tools (also the default on older hosts without scoped lookup, guards or registry inclusion), or `tiered` for the previous per-Agent `chrome_load_tools` workflow. Outer approvals and logs see `chrome_call`; use static mode for per-tool approval rules.
 
 To narrow the surface, set `DSH_CHROME_USE_ALLOWED_ACTIONS` to a comma-separated list of short tool names, for example `DSH_CHROME_USE_ALLOWED_ACTIONS=snapshot,tabs,click`. Tools outside the list fail with `ACTION_NOT_ALLOWED` (fail-closed: a typo disables the tool); the diagnostics `chrome_setup`, `chrome_status`, `chrome_pair`, `chrome_doctor` and `chrome_report` always stay available. Unset means every tool is available. `chrome_status` and `chrome_doctor` report the effective list.
 
