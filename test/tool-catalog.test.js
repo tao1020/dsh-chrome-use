@@ -47,3 +47,54 @@ test('unavailable actions are not discoverable or loadable in a restricted catal
   await assert.rejects(loader.execute({ tools: ['cdp'] }, { agent: {}, signal: new AbortController().signal }), /INVALID_ARGUMENT/);
   assert.equal(source.get('chrome_cdp'), undefined);
 });
+
+function compact(allowed = () => true) {
+  const core = new Map();
+  let source;
+  const tools = {
+    register: tool => core.set(tool.name, tool),
+    include: registry => { source = registry; },
+    getRegistration: (name, agent) => agent.hidden === name ? undefined : source.get(name, agent),
+    checkGuards: exec => exec.agent.block === exec.name ? { reason: 'blocked' } : undefined,
+  };
+  const definitions = TOOLS.map(tool => ({
+    ...tool,
+    execute: async (args, exec) => ({ args, owner: exec.agent.id, name: exec.name }),
+    output: { render: (args, value) => [tool.name, args, value] },
+    isConcurrencySafe: args => tool.name === 'chrome_snapshot' && args.tabId === 7,
+  }));
+  registerCatalog(tools, definitions, undefined, allowed);
+  const exec = { agent: { id: 42 }, signal: new AbortController().signal };
+  return { core, source, exec, help: core.get('chrome_help'), call: core.get('chrome_call') };
+}
+
+test('compact default keeps SDK fixed and delegates renderer, context and scheduling', async () => {
+  const { core, source, exec, help, call } = compact();
+  assert.deepEqual([...core.keys()], ['chrome_help', 'chrome_call']);
+  assert.equal(source.getAll().length, TOOLS.length);
+  assert.deepEqual(source.getAll(exec.agent), []);
+  assert.equal((await help.execute({}, exec)).actions.length, TOOLS.length);
+  const detail = await help.execute({ name: 'chrome_snapshot' }, exec);
+  assert.deepEqual(detail.parameters, TOOLS.find(t => t.name === detail.name).parameters);
+  const args = { tabId: 7 };
+  assert.equal(call.isConcurrencySafe({ name: 'snapshot', args }), true);
+  assert.equal(call.isConcurrencySafe({ name: 'click', args }), false);
+  assert.deepEqual(await call.execute({ name: 'snapshot', args }, exec), { args, owner: 42, name: detail.name });
+  const image = { image: { attachmentId: 'x' } };
+  assert.deepEqual(call.output.render({ name: 'screenshot', args }, image), ['chrome_screenshot', args, image]);
+  assert.deepEqual(source.getAll(exec.agent), []);
+});
+
+test('compact catalog enforces deployment, scope, guards and cancellation on every call', async () => {
+  const { exec, help, call } = compact(action => action !== 'upload');
+  exec.agent.hidden = 'chrome_cdp';
+  exec.agent.block = 'chrome_click';
+  const { actions } = await help.execute({}, exec);
+  for (const name of ['upload', 'cdp', 'chrome_call', 'constructor']) {
+    assert.ok(!actions.includes(name));
+    for (const tool of [help, call]) await assert.rejects(tool.execute({ name }, exec), /ACTION_NOT_ALLOWED/);
+  }
+  await assert.rejects(call.execute({ name: 'click' }, exec), /blocked/);
+  await assert.rejects(call.execute({ name: 'tabs' }, { ...exec, signal: AbortSignal.abort() }), /abort/i);
+  await assert.rejects(call.execute({ name: 'tabs' }, { signal: exec.signal }), /AGENT_REQUIRED/);
+});

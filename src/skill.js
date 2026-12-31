@@ -46,8 +46,8 @@ export const CAPABILITIES = [
   ['前端操作前后对比与测试报告', 'chrome_action_diff'],
 ];
 
-const invocation = `以当前步骤的工具声明为准。传统模式直接调用 chrome_*。智能体模式（PTC）在 run_code 内调用 SDK，例如 inspect(await tools.chrome_status({}))。直接把原始结果交给 inspect，以保留工具的展示文本。
-若所需工具未列出，但 chrome_load_tools 提供对应短名，先用短名请求加载（例如 { tools: ["batch"] }），结束本步。下一步确认 chrome_batch 已列出再调用。加载不会授予权限。`;
+const invocation = `以本步工具声明为准。默认用 chrome_help({}) 列出短名，用 chrome_help({name:"snapshot"}) 查单项参数和限制。下文的 chrome_* 表示操作名。智能体模式在 run_code 中调用，例如 inspect(await tools.chrome_call({name:"snapshot",args:{tabId:123}}))。直接 inspect 原始结果，保留图片和展示文本。
+兼容模式下，已列出的工具可直接调用。只有看到 chrome_load_tools 时，才用短名加载缺少的工具，下一步确认可见再调用。加载不会授予权限。`;
 
 export const chromeUseSkill = {
   name: 'dsh-chrome-use',

@@ -3,7 +3,7 @@
   "default_locale": "en",
   "name": "dsh-chrome-use",
   "description": "__MSG_extDescription__",
-  "version": "0.35.0",
+  "version": "0.36.0",
   "minimum_chrome_version": "120",
   "permissions": [
     "debugger",
