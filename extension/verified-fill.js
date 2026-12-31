@@ -1,4 +1,46 @@
 import { failureFromError } from './failures.js';
+import { fillIndependentFields } from './form-batch.js';
+
+// Serialized independently for preflight and again inside the write task.
+export function canFillBackground(el) {
+  const native = el instanceof HTMLTextAreaElement || (el instanceof HTMLInputElement &&
+    ['text', 'search', 'tel', 'url', 'email'].includes(el.type) && !el.multiple);
+  return native && !(el.maxLength >= 0) && !el.matches('[pattern], [list], [role="combobox"], [aria-autocomplete]') &&
+    !/(?:password|one-time-code|cc-)/i.test(el.autocomplete || '');
+}
+
+// No focus, scrolling, or fallback to keyboard input. Check eligibility again in
+// the same renderer task as the setter; do not send text back in the result.
+export async function fillBackground(command, objectId, text, check, auto = false) {
+  check();
+  let reply;
+  try {
+    reply = await command('Runtime.callFunctionOn', {
+      objectId, awaitPromise: true, returnByValue: true,
+      functionDeclaration: `function(text, auto) {
+        if (!this.isConnected || this.ownerDocument !== document || this.closest('[inert], [aria-disabled="true"]') ||
+            !this.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return { unavailable: true };
+        if (auto && !(${canFillBackground})(this)) return { unavailable: true };
+        return (${fillIndependentFields})([text], this);
+      }`,
+      arguments: [{ value: text }, { value: auto }],
+    });
+    check();
+    if (reply.exceptionDetails || !reply.result?.value) throw new Error();
+  } catch {
+    const error = new Error('INPUT_OUTCOME_UNKNOWN: cannot verify background fill; do not replay');
+    error.failure = { code: 'INPUT_OUTCOME_UNKNOWN', actionSent: null, retry: 'inspect' };
+    throw error;
+  }
+  const result = reply.result.value;
+  if (result.requiresTyping) throw new Error('NOT_TEXT_INPUT: background fill requires a single native text field or textarea');
+  if (result.unavailable || result.fields?.[0]?.status === 'unavailable') throw new Error('ELEMENT_DISABLED: field unavailable for background fill');
+  if (result.completed !== true) {
+    const error = new Error('INPUT_SYNTHETIC_REJECTED: background fill not verified; do not replay');
+    error.failure = { code: 'INPUT_SYNTHETIC_REJECTED', actionSent: true, retry: 'inspect' };
+    throw error;
+  }
+}
 
 // Delayed editors may catch up. Only repeat the read, never an input event.
 export async function writeOnce(command, text, read, attempt, signal, sleep) {

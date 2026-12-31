@@ -1014,6 +1014,9 @@ test('Feishu actions are refused before dispatch to an old extension', async t =
       else await assert.rejects(call, /ACTION_NOT_ALLOWED: upgrade the extension for Feishu document access; no request sent/);
     }
     await assert.rejects(bridge.call('feishu_edit', { tabId: 7, op: 'append', markdown: 'private' }, 'a'), /upgrade the extension for Feishu edits/);
+    await assert.rejects(bridge.call('feishu_workflow', { tabId: 7, op: 'inspect' }, 'a'), /upgrade the extension for Feishu workflows/);
+    await assert.rejects(bridge.call('wait', { tabId: 7, readySelector: 'input' }, 'a'), /upgrade the extension for interaction modes/);
+    await assert.rejects(bridge.call('batch', { tabId: 7, steps: [{ action: 'fill', args: { mode: 'background' } }] }, 'a'), /ACTION_NOT_ALLOWED/);
     assert.deepEqual(sent.map(item => item.action), supported ? ['claim', 'feishu_read', 'feishu_export'] : ['claim']);
   }
 });
